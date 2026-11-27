@@ -98,6 +98,28 @@ function script(body) {
       ]
     return [{ type: 'text', text: '四项检查都已完成。（模拟回复）' }]
   }
+  // 长内容：复现“确认内容很多时，允许 / 拒绝按钮被挤到可视区域外”
+  if (/长命令/.test(prompt)) {
+    if (step === 0) {
+      const lines = Array.from({ length: 46 }, (_, i) => `s=s.replace('第 ${i + 1} 段旧文案：这里是一行很长的说明文字，用来把命令撑得足够长', '第 ${i + 1} 段新文案：归并到本目录（不含 build/、toolchain、venv、交付 zip）')`)
+      return [{ type: 'tool_use', name: 'Bash', input: { description: 'Update CLAUDE.md sections 5 and 7', command: `cd /Users/demo/Documents/Claude\\ Code/感知算法; python3 - <<'EOF'\np='CLAUDE.md';s=open(p,encoding='utf-8').read()\n${lines.join('\n')}\nopen(p,'w',encoding='utf-8').write(s)\nEOF` } }]
+    }
+    return [{ type: 'text', text: '已更新。（模拟回复）' }]
+  }
+  if (/长计划/.test(prompt)) {
+    if (step === 0) {
+      const plan = '## 迁移方案\n\n' + Array.from({ length: 22 }, (_, i) => `${i + 1}. 第 ${i + 1} 步：把对应模块拆分、补测试并更新文档，保证每一步都可回滚。`).join('\n')
+      return [{ type: 'tool_use', name: 'ExitPlanMode', input: { plan } }]
+    }
+    return [{ type: 'text', text: '计划已确认。（模拟回复）' }]
+  }
+  if (/长提问/.test(prompt)) {
+    if (step === 0) {
+      const qs = [1, 2, 3, 4].map((n) => ({ question: `第 ${n} 个问题：你希望怎么处理第 ${n} 类文件？`, header: `问题${n}`, multiSelect: n % 2 === 0, options: [1, 2, 3].map((k) => ({ label: `方案 ${n}-${k}`, description: `方案 ${n}-${k} 的说明：这是一段比较长的描述，用来撑高卡片。` })) }))
+      return [{ type: 'tool_use', name: 'AskUserQuestion', input: { questions: qs } }]
+    }
+    return [{ type: 'text', text: '收到。（模拟回复）' }]
+  }
   if (/重构|refactor/i.test(prompt)) {
     if (step === 0)
       return [

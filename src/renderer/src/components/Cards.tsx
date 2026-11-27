@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, ShieldAlert } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, ShieldAlert } from 'lucide-react'
 import type { PermissionRequestInfo } from '@shared/types'
 import { DiffView, Markdown } from './Markdown'
 import { targetOf } from './Timeline'
@@ -72,6 +72,43 @@ function Preview({ req, cwd }: { req: PermissionRequestInfo; cwd?: string }) {
   }
 }
 
+/**
+ * 卡片正文：内容再长也只在正文里滚动，标题和下面的“允许 / 拒绝”按钮始终固定在卡片上下沿，不会被挤出可视区域。
+ * 内容没看完时，在底部给一个“还有内容，向下查看”的提示，避免没看完就点了允许。
+ */
+function AskBody({ className, children }: { className?: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const inner = useRef<HTMLDivElement>(null)
+  const [more, setMore] = useState(false)
+  const measure = useCallback(() => {
+    const el = ref.current
+    if (el) setMore(el.scrollHeight - el.scrollTop - el.clientHeight > 6)
+  }, [])
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    if (inner.current) ro.observe(inner.current)
+    return () => ro.disconnect()
+  }, [measure])
+  return (
+    <div className="ask-body-wrap">
+      <div ref={ref} className={cx('ask-body', className)} onScroll={measure}>
+        <div ref={inner} className="ask-inner">
+          {children}
+        </div>
+      </div>
+      {more && (
+        <button className="ask-more" onClick={() => ref.current?.scrollTo({ top: ref.current.scrollHeight, behavior: 'smooth' })}>
+          <ChevronDown size={13} /> 还有内容，向下查看
+        </button>
+      )}
+    </div>
+  )
+}
+
 export function PermissionCard({ req, cwd }: { req: PermissionRequestInfo; cwd?: string }) {
   const respond = useStore((s) => s.respondPerm)
   const [denying, setDenying] = useState(false)
@@ -84,11 +121,11 @@ export function PermissionCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
         <b>Claude 想要{verb}</b>
         <span className="ask-tag">需要你确认</span>
       </div>
-      <div className="ask-body">
+      <AskBody>
         <Preview req={req} cwd={cwd} />
         {req.blockedPath && <div className="perm-note">涉及目录：{req.blockedPath}</div>}
         {req.decisionReason && <div className="perm-note">{req.decisionReason}</div>}
-      </div>
+      </AskBody>
       {denying ? (
         <div className="ask-foot col">
           <input
@@ -169,7 +206,7 @@ export function QuestionCard({ req }: { req: PermissionRequestInfo }) {
         <b>Claude 想先问你几个问题</b>
         <span className="ask-tag">等你回答</span>
       </div>
-      <div className="ask-body">
+      <AskBody>
         {questions.map((q, qi) => (
           <div className="q-block" key={qi}>
             <div className="q-title">
@@ -214,7 +251,7 @@ export function QuestionCard({ req }: { req: PermissionRequestInfo }) {
             </div>
           </div>
         ))}
-      </div>
+      </AskBody>
       <div className="ask-foot">
         <button className="btn primary" disabled={!complete} onClick={submit}>
           提交回答
@@ -244,9 +281,9 @@ export function PlanCard({ req }: { req: PermissionRequestInfo }) {
         <b>Claude 给出了执行计划</b>
         <span className="ask-tag">等你确认</span>
       </div>
-      <div className="ask-body plan-body">
+      <AskBody className="plan-body">
         <Markdown text={planText ?? '（计划内容未能读取，请查看上方对话中的计划）'} />
-      </div>
+      </AskBody>
       {revising ? (
         <div className="ask-foot col">
           <input

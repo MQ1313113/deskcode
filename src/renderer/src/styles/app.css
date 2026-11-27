@@ -278,10 +278,9 @@ html[data-platform='darwin'] .sidebar-top { height: 50px; }
 .dots i:nth-child(3) { animation-delay: 0.4s; }
 .hint-line { margin: 18px 0 4px; text-align: center; color: var(--text-3); font-size: 12px; }
 .jump { position: absolute; left: 50%; bottom: 150px; transform: translateX(-50%); z-index: 20; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 13px; border-radius: 15px; border: 1px solid var(--border-strong); background: var(--bg-elev); box-shadow: var(--shadow); font-size: 12.5px; }
-.pending { display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px; max-height: 52vh; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.pending { display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px; }
 /* 卡片自带 overflow:hidden，在 flex 容器里会被无限压缩，导致按钮被裁掉；必须禁止收缩，由容器滚动 */
 .pending > * { flex: none; }
-.pending.multi .ask-body { max-height: 32vh; }
 .pending.multi .ask-card { box-shadow: 0 2px 10px color-mix(in srgb, var(--warn) 12%, transparent); }
 .pending-bar { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: 12px; border: 1.5px solid color-mix(in srgb, var(--warn) 55%, var(--border)); background: color-mix(in srgb, var(--warn) 12%, var(--bg-elev)); color: var(--warn); }
 .pending-bar b { color: var(--text); font-weight: 650; }
@@ -430,7 +429,21 @@ i.a { color: var(--ok); font-style: normal; } i.d { color: var(--err); font-styl
 .ask-tag { color: var(--bg); background: var(--warn); }
 .ask-card.question .ask-tag { background: var(--info); }
 .ask-card.plan .ask-tag { background: var(--accent); color: var(--accent-fg); }
-.ask-body { padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; max-height: 44vh; overflow: auto; }
+/* 卡片整体限高；标题和按钮固定，只有正文滚动 —— 内容再长，“允许 / 拒绝”也一直看得见、点得到 */
+.stack-card > .ask-card { display: flex; flex-direction: column; max-height: clamp(220px, 50vh, 560px); }
+.ask-head, .ask-foot { flex: none; }
+.ask-body-wrap { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.ask-body { flex: 1 1 auto; min-height: 0; padding: 10px 14px; overflow-y: auto; overscroll-behavior: contain;
+  background:
+    linear-gradient(var(--bg-elev) 30%, transparent) top / 100% 22px no-repeat local,
+    linear-gradient(transparent, var(--bg-elev) 70%) bottom / 100% 22px no-repeat local,
+    radial-gradient(farthest-side at 50% 0, color-mix(in srgb, var(--text) 22%, transparent), transparent) top / 100% 9px no-repeat scroll,
+    radial-gradient(farthest-side at 50% 100%, color-mix(in srgb, var(--text) 22%, transparent), transparent) bottom / 100% 9px no-repeat scroll; }
+.ask-inner { display: flex; flex-direction: column; gap: 8px; }
+.ask-inner > * { flex: none; }
+.ask-body .term, .ask-body .out { max-height: none; overflow: visible; }
+.ask-more { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 11px; border-radius: 13px; border: 1px solid var(--border-strong); background: var(--bg-elev); color: var(--text-2); font-size: 12px; box-shadow: var(--shadow); }
+.ask-more:hover { color: var(--text); background: var(--hover); }
 .ask-foot { display: flex; align-items: center; gap: 8px; padding: 10px 14px 12px; flex-wrap: wrap; }
 .ask-foot.col { flex-direction: column; align-items: stretch; }
 .perm-desc { color: var(--text-2); }
