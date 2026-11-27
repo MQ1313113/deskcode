@@ -67,6 +67,23 @@ const api = {
   fs: {
     search: (cwd: string, q: string) => invoke('fs:search', cwd, q)
   },
+  files: {
+    stat: (paths: string[]) => invoke('files:stat', paths),
+    preview: (p: string) => invoke('files:preview', p),
+    htmlUrl: (p: string, root?: string) => invoke('files:htmlUrl', p, root),
+    thumb: (p: string, w?: number, h?: number) => invoke('files:thumb', p, w, h),
+    open: (p: string, taskId?: string) => invoke('files:open', p, taskId),
+    reveal: (p: string, taskId?: string) => invoke('files:reveal', p, taskId),
+    saveAs: (paths: string[], taskId?: string) => invoke('files:saveAs', paths, taskId),
+    zipSave: (paths: string[], taskId?: string) => invoke('files:zipSave', paths, taskId),
+    copy: (paths: string[], taskId?: string) => invoke('files:copy', paths, taskId),
+    share: (paths: string[], target: string, taskId?: string) => invoke('files:share', paths, target, taskId),
+    outputs: (taskId: string) => invoke('outputs:list', taskId)
+  },
+  search: {
+    query: (q: any) => invoke('search:query', q),
+    stats: () => invoke('search:stats')
+  },
   git: {
     info: (cwd: string) => invoke('git:info', cwd)
   },

@@ -17,7 +17,18 @@ export function SettingsDialog() {
   const [base, setBase] = useState(settings.apiBaseUrl)
   const [extra, setExtra] = useState(settings.extraEnv)
   const [cpath, setCpath] = useState(settings.claudePath)
-  const close = () => useStore.setState({ settingsOpen: false })
+  const close = () => useStore.setState({ settingsOpen: false, settingsSection: null })
+  const section = useStore((s) => s.settingsSection)
+  useEffect(() => {
+    if (!section) return
+    const t = setTimeout(() => {
+      const el = document.getElementById(`settings-${section}`)
+      el?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      el?.classList.add('flash')
+      setTimeout(() => el?.classList.remove('flash'), 1600)
+    }, 60)
+    return () => clearTimeout(t)
+  }, [section])
 
   const saveNet = async () => {
     await save({ proxy: proxy.trim(), apiBaseUrl: base.trim(), extraEnv: extra, claudePath: cpath.trim(), ...(keyDraft ? { apiKeyPlain: keyDraft } : {}) })

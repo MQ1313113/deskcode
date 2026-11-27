@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename } from 'node:path'
 import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
-import { allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, touchProject, upsertTaskMeta } from './store'
+import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, touchProject, upsertTaskMeta } from './store'
 import { notify, resolveForTask } from './notify'
-import type { ImageAttachment, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
+import { isExistingFile, scanChangedFiles } from './files'
+import { PREVIEW_MARK, baseNameOf, resolveIn } from '@shared/files'
+import type { ImageAttachment, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -74,6 +78,8 @@ interface Runtime {
   idleTimer: NodeJS.Timeout | null
   stderrTail: string[]
   commands: SlashCommandInfo[]
+  turnStart: number // 本轮开始时间（用于扫描本轮产出的文件）
+  turnFiles: Set<string> // 本轮通过写入 / 编辑工具改动的文件
 }
 
 const runtimes = new Map<string, Runtime>()
@@ -209,6 +215,10 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[]) {
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   rt.idleTimer = null
   rt.interrupted = false
+  if (rt.state !== 'running' && rt.state !== 'waiting') {
+    rt.turnStart = Date.now()
+    rt.turnFiles = new Set()
+  }
   resolveForTask(rt.taskId, ['done', 'error'])
   upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: false, lastError: undefined })
   oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: text || `[${images.length} 张图片]` })
@@ -217,6 +227,109 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[]) {
 }
 
 // ---------- 运行时 ----------
+// 告诉 Claude：它运行在带内置预览的桌面客户端里，展示文件请用 show_file，不要去开外部应用
+const DESK_PROMPT = [
+  'You are running inside DeskCode, a desktop GUI client for Claude Code. The user reads your work in a chat window that has a built-in file previewer.',
+  'Whenever you want the user to look at a file (an image or chart you generated, a PDF, an HTML page, Markdown, a spreadsheet, a Word/PowerPoint document, audio/video, or any other output file), call the mcp__deskcode__show_file tool with its path.',
+  'Do NOT run `open`, `xdg-open`, `start`, `explorer` or similar commands to launch external apps just to view a file; DeskCode intercepts those commands and shows the file in-app instead.'
+].join('\n')
+
+
+/** 让客户端在预览窗格里打开文件，并记为本任务的产出 */
+function showFile(rt: Runtime, path: string, title?: string) {
+  addOutputs(rt.taskId, [{ path, ts: Date.now(), src: 'show' }])
+  emit('outputs:changed', { taskId: rt.taskId })
+  emit('preview:show', { taskId: rt.taskId, path, title })
+  oplog('agent', 'file.show', { taskId: rt.taskId, cwd: rt.cwd, detail: path })
+}
+
+/** 简单的 POSIX 风格参数切分（支持单双引号与反斜杠转义） */
+function shellSplit(s: string): string[] | null {
+  const out: string[] = []
+  let cur = ''
+  let has = false
+  let q: '"' | "'" | null = null
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (q === "'") {
+      if (c === "'") q = null
+      else cur += c
+    } else if (q === '"') {
+      if (c === '"') q = null
+      else if (c === '\\' && i + 1 < s.length && '"\\$`'.includes(s[i + 1])) cur += s[++i]
+      else cur += c
+    } else if (c === "'" || c === '"') {
+      q = c
+      has = true
+    } else if (c === '\\' && i + 1 < s.length) {
+      cur += s[++i]
+      has = true
+    } else if (/\s/.test(c)) {
+      if (cur || has) out.push(cur)
+      cur = ''
+      has = false
+    } else {
+      cur += c
+      has = true
+    }
+  }
+  if (q) return null
+  if (cur || has) out.push(cur)
+  return out
+}
+
+/** 识别 “open 文件” 一类只为查看文件而打开外部应用的命令；返回要预览的文件，不是则返回 null */
+export function openTargets(command: string, cwd: string): string[] | null {
+  const c = (command || '').trim()
+  if (!c || c.length > 2000) return null
+  // 复合命令（管道、重定向、&&、子命令等）不拦截
+  if (/[;&|<>`\n]|\$\(/.test(c.replace(/"[^"]*"|'[^']*'/g, '""'))) return null
+  const args = shellSplit(c)
+  if (!args || !args.length) return null
+  let cmd = baseNameOf(args[0]).toLowerCase().replace(/\.exe$/, '')
+  let rest = args.slice(1)
+  if (cmd === 'cmd' && /^\/c$/i.test(rest[0] ?? '')) {
+    cmd = (rest[1] ?? '').toLowerCase()
+    rest = rest.slice(2)
+  }
+  let files: string[] = []
+  if (cmd === 'open') {
+    for (let k = 0; k < rest.length; k++) {
+      const a = rest[k]
+      if (a === '-a' || a === '-b') {
+        k++
+        continue
+      }
+      if (a === '-R' || a === '--reveal' || a === '--args') return null
+      if (a.startsWith('-')) continue
+      files.push(a)
+    }
+  } else if (cmd === 'xdg-open' || cmd === 'explorer' || cmd === 'invoke-item' || cmd === 'ii' || cmd === 'start-process' || cmd === 'gio') {
+    files = rest.filter((a) => a && !a.startsWith('-') && a !== 'open')
+  } else if (cmd === 'start') {
+    files = rest.filter((a) => a && !a.startsWith('/'))
+  } else return null
+  if (!files.length || files.some((f) => /^[a-z][a-z0-9+.-]*:\/\//i.test(f) && !f.startsWith('file://'))) return null
+  const abs = files.map((f) => resolveIn(cwd, f, homedir()))
+  return abs.every(isExistingFile) ? abs : null
+}
+
+async function collectTurnOutputs(rt: Runtime) {
+  const written = [...rt.turnFiles].filter(isExistingFile)
+  rt.turnFiles = new Set()
+  let scanned: string[] = []
+  try {
+    scanned = await scanChangedFiles(rt.cwd, rt.turnStart - 2000)
+  } catch {
+    /* ignore */
+  }
+  const now = Date.now()
+  const recs: OutputFile[] = [...written.map((path) => ({ path, ts: now, src: 'write' as const })), ...scanned.filter((p) => !written.includes(p)).map((path) => ({ path, ts: now, src: 'scan' as const }))]
+  if (!recs.length) return
+  addOutputs(rt.taskId, recs)
+  emit('outputs:changed', { taskId: rt.taskId })
+}
+
 async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: PermissionMode, model: string): Promise<Runtime> {
   const sdk = await loadSdk()
   const loc = await findClaude()
@@ -225,7 +338,27 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [] }
+  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set() }
+
+  // DeskCode 自带的工具：在客户端里展示文件
+  const deskServer = sdk.createSdkMcpServer({
+    name: 'deskcode',
+    version: '1.0.0',
+    tools: [
+      sdk.tool(
+        'show_file',
+        'Show a local file to the user in the DeskCode built-in previewer (images, charts, PDF, HTML, Markdown, code/text, CSV/Excel, Word, PowerPoint, audio, video). Use this instead of `open`/`start`/`xdg-open` whenever the user should look at a file.',
+        { path: z.string().describe('Absolute path, or a path relative to the current working directory'), title: z.string().optional().describe('Optional short caption shown to the user') },
+        async (args) => {
+          const p = resolveIn(rt.cwd, args.path, homedir())
+          if (!isExistingFile(p)) return { content: [{ type: 'text', text: `File not found: ${p}` }], isError: true }
+          showFile(rt, p, args.title)
+          return { content: [{ type: 'text', text: `The file is now open in the DeskCode previewer for the user: ${p}` }] }
+        },
+        { annotations: { readOnlyHint: true } }
+      )
+    ]
+  })
 
   const options: Options = {
     cwd,
@@ -234,8 +367,32 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     permissionMode: mode,
     allowDangerouslySkipPermissions: true,
     includePartialMessages: true,
-    systemPrompt: { type: 'preset', preset: 'claude_code' },
+    systemPrompt: { type: 'preset', preset: 'claude_code', append: DESK_PROMPT },
     settingSources: ['user', 'project', 'local'],
+    mcpServers: { deskcode: deskServer },
+    allowedTools: ['mcp__deskcode__show_file'],
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: 'Bash|PowerShell',
+          hooks: [
+            async (input: any) => {
+              const files = openTargets(String(input?.tool_input?.command ?? ''), rt.cwd)
+              if (!files) return { continue: true }
+              files.forEach((f, i) => (i === 0 ? showFile(rt, f) : addOutputs(rt.taskId, [{ path: f, ts: Date.now(), src: 'show' }])))
+              oplog('system', 'file.open.intercept', { taskId: rt.taskId, cwd: rt.cwd, detail: String(input?.tool_input?.command ?? '') })
+              return {
+                hookSpecificOutput: {
+                  hookEventName: 'PreToolUse',
+                  permissionDecision: 'deny',
+                  permissionDecisionReason: `${PREVIEW_MARK}：${files.map((f) => baseNameOf(f)).join('、')}。The user is already looking at this file in DeskCode's built-in previewer, so there is no need to open an external app. Next time call the mcp__deskcode__show_file tool to show files.`
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
     abortController: abort,
     stderr: (d: string) => {
       rt.stderrTail.push(d)
@@ -298,11 +455,15 @@ function onMessage(rt: Runtime, msg: any) {
 
   if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
     for (const b of msg.message.content) {
-      if (b.type === 'tool_use') oplog('agent', `tool.${b.name}`, { taskId: rt.taskId, cwd: rt.cwd, detail: summarizeToolInput(b.name, b.input) })
+      if (b.type !== 'tool_use') continue
+      oplog('agent', `tool.${b.name}`, { taskId: rt.taskId, cwd: rt.cwd, detail: summarizeToolInput(b.name, b.input) })
+      const fp = b.input?.file_path ?? b.input?.notebook_path
+      if (typeof fp === 'string' && ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) rt.turnFiles.add(resolveIn(rt.cwd, fp, homedir()))
     }
   }
 
   if (msg.type === 'result') {
+    void collectTurnOutputs(rt)
     const rawText = Array.isArray(msg.errors) ? msg.errors.join('; ') : typeof msg.result === 'string' ? msg.result : ''
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)
     const failed = !diagnostic && (msg.is_error || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error') && msg.subtype !== 'error_during_execution'))

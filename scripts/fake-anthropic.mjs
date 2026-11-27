@@ -163,6 +163,20 @@ function script(body) {
     if (step === 0) return [{ type: 'text', text: '好的，我来创建文件。' }, { type: 'tool_use', name: 'Write', input: { file_path: `${cwd}/notes.md`, content: '# 笔记\n\n这是由 DeskCode 测试创建的文件。\n' } }]
     return [{ type: 'text', text: '文件已创建完成。' }]
   }
+  // 出图：写一张 SVG 图 → 习惯性地用 open 打开（会被 DeskCode 拦截改为应用内预览）→ 回复里引用图片
+  if (/出图|画图|chart/i.test(prompt)) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><rect width="640" height="360" fill="#fff"/><text x="24" y="40" font-size="22" fill="#19191c">访问量趋势</text>${[60, 90, 75, 130, 160, 140, 210, 240].map((v, i) => `<rect x="${50 + i * 70}" y="${330 - v}" width="40" height="${v}" rx="4" fill="#cc5f3f"/>`).join('')}</svg>`
+    if (step === 0) return [{ type: 'text', text: '我先把图画出来。' }, { type: 'tool_use', name: 'Write', input: { file_path: `${cwd}/trend.svg`, content: svg } }]
+    if (step === 1) return [{ type: 'tool_use', name: 'Bash', input: { command: `open ${cwd}/trend.svg`, description: '打开图片查看效果' } }]
+    return [{ type: 'text', text: `图已经画好了：\n\n![访问量趋势](trend.svg)\n\n数据说明见 [README](/tmp/samples/README.md)。` }]
+  }
+  // 展示文件：用 DeskCode 自带的 show_file 工具展示多种格式
+  if (/展示文件|show files/i.test(prompt)) {
+    const S = '/tmp/samples'
+    const list = ['sales-chart.png', 'logo.png', '合同示例.pdf', 'sales.xlsx', '客户名单.csv', '季度报告.docx', '发布会.pptx', 'index.html', 'README.md', 'main.py', 'demo.mp4', 'tone.mp3']
+    if (step === 0) return [{ type: 'text', text: '下面把这次生成的文件都展示给你。' }, ...list.map((f) => ({ type: 'tool_use', name: 'mcp__deskcode__show_file', input: { path: `${S}/${f}` } }))]
+    return [{ type: 'text', text: '以上就是全部 12 个文件，可以直接在右侧预览、另存为或分享。' }]
+  }
   if (/慢|long/i.test(prompt)) {
     return [{ type: 'text', text: Array.from({ length: 40 }, (_, i) => `第 ${i + 1} 行：这是一段很长的流式输出，用来测试中途停止按钮。\n`).join('') }]
   }

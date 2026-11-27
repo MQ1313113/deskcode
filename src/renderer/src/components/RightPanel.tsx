@@ -7,6 +7,7 @@ import { useStore, type RightTab } from '../store'
 import { actionLabel, cx, fmtTime, shortPath } from '../utils'
 import { DiffView, diffStat } from './Markdown'
 import { Spinner } from './ui'
+import { FilesTab } from './Files'
 
 function Changes({ items, cwd }: { items: TItem[]; cwd: string }) {
   const changes = useMemo(() => collectFileChanges(items), [items])
@@ -104,6 +105,7 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
   const nChanges = useMemo(() => collectFileChanges(items).length, [items])
   const tabs: { id: RightTab; label: string; n?: number }[] = [
     { id: 'changes', label: '改动', n: nChanges },
+    { id: 'files', label: '文件' },
     { id: 'plan', label: '进度' },
     { id: 'activity', label: '记录' }
   ]
@@ -124,6 +126,7 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
       </div>
       <div className="right-body">
         {tab === 'changes' && <Changes items={items} cwd={cwd} />}
+        {tab === 'files' && <FilesTab taskId={taskId} items={items} cwd={cwd} />}
         {tab === 'plan' && <Plan items={items} />}
         {tab === 'activity' && <Activity taskId={taskId} />}
       </div>

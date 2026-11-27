@@ -167,6 +167,79 @@ export interface FileHit {
   isDir: boolean
 }
 
+// ---------- 文件预览 / 产出文件 ----------
+export type FileKind = 'image' | 'pdf' | 'html' | 'markdown' | 'csv' | 'excel' | 'word' | 'ppt' | 'audio' | 'video' | 'code' | 'text' | 'archive' | 'other'
+
+export interface FileStat {
+  path: string
+  name: string
+  ext: string
+  kind: FileKind
+  exists: boolean
+  isDir: boolean
+  size: number
+  mtime: number
+}
+
+/** 任务里产出的文件（写入 / 修改 / 每轮结束扫描到的新文件 / Claude 主动展示的文件） */
+export interface OutputFile {
+  path: string
+  ts: number
+  src: 'write' | 'scan' | 'show'
+}
+
+export interface SheetData {
+  name: string
+  rows: string[][]
+  totalRows: number
+  totalCols: number
+  truncated: boolean
+}
+
+export type PreviewData =
+  | { type: 'text'; text: string; truncated: boolean; encoding: string; size: number }
+  | { type: 'sheet'; sheets: SheetData[] }
+  | { type: 'word'; html: string; warnings: number }
+  | { type: 'slides'; thumb?: string; slides: { n: number; texts: string[] }[] }
+  | { type: 'thumb'; thumb?: string }
+  | { type: 'error'; error: string }
+
+export type ShareTarget = 'wechat' | 'feishu' | 'system'
+
+// ---------- 历史搜索 ----------
+/** u = 我说的，a = Claude 回复，c = 命令，f = 文件，task = 任务标题 */
+export type SearchKind = 'task' | 'u' | 'a' | 'c' | 'f'
+
+export interface SearchQuery {
+  q: string
+  kind?: SearchKind | 'all'
+  cwd?: string
+  since?: number
+}
+
+export interface SearchHit {
+  kind: SearchKind
+  sid: string
+  cwd: string
+  title: string
+  ts: number
+  snippet: string
+  id?: string // 消息 uuid / tool_use_id，用于定位
+  path?: string
+  op?: string // 文件：write / edit / read
+  count?: number // 任务：消息条数
+}
+
+export interface SearchResult {
+  q: string
+  counts: Record<SearchKind, number>
+  hits: SearchHit[]
+  sessions: number
+  indexing: boolean
+  progress?: { done: number; total: number }
+  ms: number
+}
+
 export const MODEL_OPTIONS: { value: string; label: string }[] = [
   { value: '', label: '默认模型' },
   { value: 'opus', label: 'Opus' },

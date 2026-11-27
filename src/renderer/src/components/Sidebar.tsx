@@ -1,11 +1,12 @@
 import { useMemo, useRef, useState } from 'react'
-import { Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FolderOpen, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SquareTerminal, Trash2, Cpu } from 'lucide-react'
+import { Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FolderOpen, History, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SquareTerminal, Trash2, Cpu } from 'lucide-react'
 import type { TaskListItem } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
 import { baseName, copyText, cx, relTime, resumeCommand } from '../utils'
 import { ContextMenu, Modal, Spinner } from './ui'
-import { UpdatePill } from './Update'
+import { VersionChip } from './Update'
+import { modKey } from './SearchPalette'
 
 type Filter = 'all' | 'active' | 'todo'
 
@@ -163,7 +164,17 @@ export function Sidebar() {
         </button>
         <div className="search">
           <Search size={14} />
-          <input placeholder="搜索任务 / 项目" value={q} onChange={(e) => setQ(e.target.value)} />
+          <input
+            placeholder="搜索任务、对话内容…"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'Enter') (e.preventDefault(), useStore.getState().openSearch(q.trim()))
+              else if (e.key === 'Escape') setQ('')
+            }}
+          />
+          <button className="kbd" title="在全部历史记录中搜索" onClick={() => useStore.getState().openSearch(q.trim())}>{modKey()}K</button>
         </div>
         <div className="filters">
           <button className={cx(filter === 'all' && 'on')} onClick={() => setFilter('all')}>全部</button>
@@ -173,6 +184,11 @@ export function Sidebar() {
       </div>
 
       <div className="task-scroll">
+        {q.trim() && (
+          <button className="hist-search" onClick={() => useStore.getState().openSearch(q.trim())}>
+            <History size={13} /> 在全部历史中搜索「{q.trim()}」<small>Enter</small>
+          </button>
+        )}
         {pinned.length > 0 && (
           <div className="group">
             <div className="group-head static"><Pin size={12} /> 置顶</div>
@@ -224,12 +240,12 @@ export function Sidebar() {
         <button className="foot-btn" onClick={() => (useStore.setState({ envOpen: true }), void checkEnv())} title="环境检测">
           <Cpu size={16} />
         </button>
-        <span className="foot-spacer" />
-        {perms.length > 0 && <span className="foot-hint hot">{perms.length} 项待确认</span>}
-        <UpdatePill />
-        <button className="foot-btn" onClick={() => useStore.setState({ settingsOpen: true })} title="设置">
+        <button className="foot-btn" onClick={() => useStore.getState().openSettings()} title="设置">
           <Settings size={16} />
         </button>
+        <span className="foot-spacer" />
+        {perms.length > 0 && <span className="foot-hint hot">{perms.length} 项待确认</span>}
+        <VersionChip />
       </div>
       <div className="resizer" onMouseDown={startDrag} />
 

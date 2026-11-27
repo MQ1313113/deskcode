@@ -3,13 +3,19 @@ import type {
   EnvLogLine,
   EnvReport,
   FileHit,
+  FileStat,
   ImageAttachment,
   OpLogEntry,
+  OutputFile,
   PermissionDecision,
   PermissionMode,
   PermissionRequestInfo,
+  PreviewData,
   ProjectInfo,
+  SearchQuery,
+  SearchResult,
   Settings,
+  ShareTarget,
   SlashCommandInfo,
   TaskListItem,
   TaskMeta,
@@ -41,7 +47,16 @@ export interface Events {
   'oplog:new': OpLogEntry
   'app:focus': null
   'update:state': UpdateState
+  'outputs:changed': { taskId: string }
+  'preview:show': { taskId: string; path: string; title?: string }
+  'search:progress': { done: number; total: number }
+  'search:indexed': { sessions: number }
+  'ui:menu': string
 }
+
+export type SaveResult = { ok: boolean; dest?: string; count?: number; error?: string }
+export type ShareResult = { ok: boolean; copied: 'files' | 'path' | 'fail'; launched: boolean; zipped?: string; error?: string }
+export type SearchStats = { sessions: number; indexing: boolean; progress?: { done: number; total: number }; lastScan: number }
 
 export interface Api {
   app: { info(): Promise<AppInfo>; openExternal(url: string): Promise<void> }
@@ -90,6 +105,20 @@ export interface Api {
     open(p: string): Promise<void>
   }
   fs: { search(cwd: string, q: string): Promise<FileHit[]> }
+  files: {
+    stat(paths: string[]): Promise<FileStat[]>
+    preview(p: string): Promise<PreviewData>
+    htmlUrl(p: string, root?: string): Promise<string>
+    thumb(p: string, w?: number, h?: number): Promise<string | undefined>
+    open(p: string, taskId?: string): Promise<string>
+    reveal(p: string, taskId?: string): Promise<void>
+    saveAs(paths: string[], taskId?: string): Promise<SaveResult>
+    zipSave(paths: string[], taskId?: string): Promise<SaveResult>
+    copy(paths: string[], taskId?: string): Promise<'files' | 'path' | 'fail'>
+    share(paths: string[], target: ShareTarget, taskId?: string): Promise<ShareResult>
+    outputs(taskId: string): Promise<OutputFile[]>
+  }
+  search: { query(q: SearchQuery): Promise<SearchResult>; stats(): Promise<SearchStats> }
   git: { info(cwd: string): Promise<{ branch: string; dirty: number } | null> }
   notify: { list(): Promise<AppNotification[]>; read(id: string): Promise<void>; readAll(): Promise<void>; clear(): Promise<void> }
   oplog: { list(q: { taskId?: string; actor?: string; search?: string; limit?: number }): Promise<OpLogEntry[]>; export(): Promise<string | null> }

@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { DEFAULT_SETTINGS, type AppNotification, type Settings, type TaskMeta } from '@shared/types'
+import { DEFAULT_SETTINGS, type AppNotification, type OutputFile, type Settings, type TaskMeta } from '@shared/types'
 
 function dataDir(): string {
   const dir = join(app.getPath('userData'), 'data')
@@ -52,12 +52,14 @@ let settingsFile: JsonFile<Settings>
 let tasksFile: JsonFile<Record<string, TaskMeta>>
 let projectsFile: JsonFile<{ recent: { path: string; lastUsed: number }[]; trusted: string[] }>
 let notifFile: JsonFile<AppNotification[]>
+let outputsFile: JsonFile<Record<string, OutputFile[]>>
 
 export function initStore() {
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
   projectsFile = new JsonFile('projects.json', { recent: [], trusted: [] })
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
+  outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
 }
 
 export function flushStore() {
@@ -65,6 +67,7 @@ export function flushStore() {
   tasksFile?.save(true)
   projectsFile?.save(true)
   notifFile?.save(true)
+  outputsFile?.save(true)
 }
 
 // ---------- 设置 ----------
@@ -109,6 +112,35 @@ export function upsertTaskMeta(id: string, p: Partial<TaskMeta>): TaskMeta {
 export function deleteTaskMeta(id: string) {
   delete tasksFile.data[id]
   tasksFile.save()
+  if (outputsFile.data[id]) {
+    delete outputsFile.data[id]
+    outputsFile.save()
+  }
+}
+
+// ---------- 产出文件 ----------
+export const getOutputs = (taskId: string): OutputFile[] => outputsFile.data[taskId] ?? []
+/** 记录产出文件；同一路径 10 秒内重复出现只保留一条（同一轮里写入后又被扫描到） */
+export function addOutputs(taskId: string, files: OutputFile[]): OutputFile[] {
+  if (!files.length) return getOutputs(taskId)
+  const list = [...getOutputs(taskId)]
+  for (const f of files) {
+    const dup = list.findIndex((x) => x.path === f.path && Math.abs(x.ts - f.ts) < 10_000)
+    if (dup >= 0) {
+      // 主动展示优先级最高，其次是写入
+      const rank = { show: 3, write: 2, scan: 1 } as const
+      if (rank[f.src] > rank[list[dup].src]) list[dup] = { ...list[dup], src: f.src }
+    } else list.push(f)
+  }
+  list.sort((a, b) => a.ts - b.ts)
+  outputsFile.data[taskId] = list.slice(-300)
+  const keys = Object.keys(outputsFile.data)
+  if (keys.length > 400) {
+    const last = (k: string) => outputsFile.data[k].at(-1)?.ts ?? 0
+    for (const k of keys.sort((a, b) => last(a) - last(b)).slice(0, keys.length - 400)) delete outputsFile.data[k]
+  }
+  outputsFile.save()
+  return outputsFile.data[taskId]
 }
 
 // ---------- 项目 / 工作区信任 ----------

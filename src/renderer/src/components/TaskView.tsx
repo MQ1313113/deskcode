@@ -1,16 +1,37 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, FolderOpen, GitBranch, ListChecks, PanelRight, ScrollText, SquareTerminal, FilePen } from 'lucide-react'
+import { ArrowDown, FolderOpen, GitBranch, ListChecks, PanelRight, Paperclip, ScrollText, SquareTerminal, FilePen } from 'lucide-react'
 import { collectFileChanges } from '@shared/timeline'
 import { api } from '../api'
 import { EMPTY_ITEMS, selectActiveTask, useStore } from '../store'
 import { baseName, cx, homeShort, resumeCommand } from '../utils'
+import { clearHighlight, collectRanges, setHighlight, tokensOf } from '../highlight'
 import { PendingCards } from './Cards'
 import { Composer } from './Composer'
+import { MdCtx } from './Markdown'
+import { PreviewPane } from './Preview'
 import { RightPanel } from './RightPanel'
+import { FindBar } from './SearchPalette'
 import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
 
 const STATE_LABEL: Record<string, string> = { idle: '空闲', running: '运行中', waiting: '等待你确认', error: '出错' }
+
+/** 搜索跳转：按消息 id 找，找不到再按文字找 */
+function findTarget(root: HTMLElement, id: string | undefined, kind: string, q: string): HTMLElement | null {
+  if (id) {
+    const esc = CSS.escape(id)
+    const el = root.querySelector<HTMLElement>(`[data-tid="${esc}"]`) ?? (id.includes(':') ? null : root.querySelector<HTMLElement>(`[data-tid^="${esc}:"]`))
+    if (el) return el
+  }
+  const toks = tokensOf(q)
+  if (!toks.length) return null
+  const sel = kind === 'u' ? '.msg-user' : kind === 'a' ? '.msg-ai' : kind === 'c' || kind === 'f' ? '.tool' : '[data-tid]'
+  for (const el of root.querySelectorAll<HTMLElement>(sel)) {
+    const t = (el.textContent ?? '').toLowerCase()
+    if (toks.every((x) => t.includes(x))) return el
+  }
+  return null
+}
 
 export function TaskView() {
   const task = useStore(selectActiveTask)
@@ -28,6 +49,11 @@ export function TaskView() {
   const setModel = useStore((s) => s.setModel)
   const refresh = useStore((s) => s.refreshTasks)
   const nPending = useStore((s) => s.perms.filter((p) => p.taskId === task?.id).length)
+  const preview = useStore((s) => (task && s.preview?.taskId === task.id ? s.preview : null))
+  const findOpen = useStore((s) => s.findOpen)
+  const jump = useStore((s) => s.jump)
+  const openPreview = useStore((s) => s.openPreview)
+  const nFiles = useStore((s) => (task ? new Set((s.outputs[task.id] ?? []).map((o) => o.path)).size : 0))
 
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -52,6 +78,36 @@ export function TaskView() {
   useEffect(() => {
     setEditing(false)
   }, [task?.id])
+
+  // 历史搜索跳转：滚动到目标消息并高亮关键词
+  useEffect(() => {
+    if (!jump || !task || jump.taskId !== task.id || loading || !items.length) return
+    let tries = 0
+    let timer: ReturnType<typeof setTimeout>
+    const run = () => {
+      const root = scroller.current
+      if (!root) return
+      const el = jump.kind === 'task' ? null : findTarget(root, jump.id, jump.kind, jump.q)
+      if (!el) {
+        if (jump.kind !== 'task' && tries++ < 8) return void (timer = setTimeout(run, 150))
+        if (jump.kind !== 'task') useStore.getState().toast('没在这个会话里找到这条内容，可能已被压缩')
+        useStore.setState({ jump: null })
+        return
+      }
+      stick.current = false
+      setShowJump(true)
+      el.scrollIntoView({ block: 'center' })
+      el.classList.remove('flash')
+      void el.offsetWidth
+      el.classList.add('flash')
+      setHighlight('dc-hit', collectRanges(el, tokensOf(jump.q), 200))
+      setTimeout(() => el.classList.remove('flash'), 2000)
+      setTimeout(() => clearHighlight('dc-hit'), 8000)
+      useStore.setState({ jump: null })
+    }
+    timer = setTimeout(run, 80)
+    return () => clearTimeout(timer)
+  }, [jump, task, loading, items])
 
   if (!task) return null
   const nChanges = collectFileChanges(items).length
@@ -103,9 +159,13 @@ export function TaskView() {
             <button className="icon-btn" title="在终端中继续这个会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
               <SquareTerminal size={16} />
             </button>
-            <button className={cx('icon-btn', rightOpen && rightTab === 'changes' && 'on')} title="改动" onClick={() => toggleRight('changes')}>
+            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'changes' && 'on')} title="改动" onClick={() => toggleRight('changes')}>
               <FilePen size={16} />
               {nChanges > 0 && <i className="mini-badge">{nChanges}</i>}
+            </button>
+            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'files' && 'on')} title="文件（产出、修改和展示过的文件）" onClick={() => toggleRight('files')}>
+              <Paperclip size={16} />
+              {nFiles > 0 && <i className="mini-badge">{nFiles}</i>}
             </button>
             <button className="icon-btn" title="进度" onClick={() => toggleRight('plan')}>
               <ListChecks size={16} />
@@ -113,36 +173,41 @@ export function TaskView() {
             <button className="icon-btn" title="操作记录" onClick={() => toggleRight('activity')}>
               <ScrollText size={16} />
             </button>
-            <button className={cx('icon-btn', rightOpen && 'on')} title="侧栏" onClick={() => toggleRight()}>
+            <button className={cx('icon-btn', (rightOpen || !!preview) && 'on')} title="侧栏" onClick={() => toggleRight()}>
               <PanelRight size={16} />
             </button>
           </div>
         </div>
 
-        <div
-          className="scroller"
-          ref={scroller}
-          onScroll={(e) => {
-            const el = e.currentTarget
-            const near = el.scrollHeight - el.scrollTop - el.clientHeight < 90
-            stick.current = near
-            setShowJump(!near)
-          }}
-        >
-          <div className="column">
-            {loading && (
-              <div className="loading-hist">
-                <Spinner size={16} /> 正在载入历史记录…
-              </div>
-            )}
-            {!loading && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
-            <TimelineList items={items} cwd={task.cwd} />
-            {showWorking && (
-              <div className="working">
-                <span className="dots"><i /><i /><i /></span> Claude 正在工作…
-              </div>
-            )}
-            {task.source === 'terminal' && items.length > 0 && !running && <div className="hint-line">这是在终端中创建的会话 · 在下方继续对话会沿用同一份历史</div>}
+        <div className="scroll-wrap">
+          {findOpen && <FindBar scroller={scroller} deps={items} />}
+          <div
+            className="scroller"
+            ref={scroller}
+            onScroll={(e) => {
+              const el = e.currentTarget
+              const near = el.scrollHeight - el.scrollTop - el.clientHeight < 90
+              stick.current = near
+              setShowJump(!near)
+            }}
+          >
+            <div className="column">
+              {loading && (
+                <div className="loading-hist">
+                  <Spinner size={16} /> 正在载入历史记录…
+                </div>
+              )}
+              {!loading && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
+              <MdCtx.Provider value={{ base: task.cwd, home: app.home, openFile: (p) => openPreview(p, { taskId: task.id }) }}>
+                <TimelineList items={items} cwd={task.cwd} taskId={task.id} />
+              </MdCtx.Provider>
+              {showWorking && (
+                <div className="working">
+                  <span className="dots"><i /><i /><i /></span> Claude 正在工作…
+                </div>
+              )}
+              {task.source === 'terminal' && items.length > 0 && !running && <div className="hint-line">这是在终端中创建的会话 · 在下方继续对话会沿用同一份历史</div>}
+            </div>
           </div>
         </div>
         {showJump && (
@@ -175,7 +240,7 @@ export function TaskView() {
           </div>
         </div>
       </div>
-      {rightOpen && <RightPanel taskId={task.id} items={items} cwd={task.cwd} />}
+      {preview ? <PreviewPane taskId={task.id} cwd={task.cwd} items={items} /> : rightOpen && <RightPanel taskId={task.id} items={items} cwd={task.cwd} />}
     </div>
   )
 }

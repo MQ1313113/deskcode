@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { ArrowUpCircle, CircleAlert, ExternalLink, RefreshCw } from 'lucide-react'
+import changelog from '../../../../CHANGELOG.md?raw'
 import { api } from '../api'
 import { useStore } from '../store'
 import { cx } from '../utils'
 import { Markdown } from './Markdown'
-import { Modal, Segmented, Spinner, Toggle } from './ui'
+import { Modal, Segmented, Spinner, Toggle, useOutside } from './ui'
 
 const mb = (n?: number) => (n ? `${(n / 1048576).toFixed(n > 10485760 ? 0 : 1)} MB` : '')
 const pct = (p?: { received: number; total: number }) => (p && p.total ? Math.min(100, Math.floor((p.received / p.total) * 100)) : 0)
@@ -192,7 +193,7 @@ export function UpdateSettings() {
   else if (u?.status === 'error') line = u.error || '检查失败'
 
   return (
-    <section>
+    <section id="settings-update">
       <h4>关于与更新</h4>
       <div className="field row">
         <div>
@@ -268,15 +269,75 @@ export function UpdateSettings() {
   )
 }
 
-// ---------------- 侧栏底部的小药丸 ----------------
-export function UpdatePill() {
+// ---------------- 侧栏底部常驻的版本号 ----------------
+const hm = (ts?: number) => (ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '')
+
+export function VersionChip() {
   const u = useStore((s) => s.update)
-  if (!u?.info || !['available', 'downloading', 'ready', 'error'].includes(u.status)) return null
-  const label = u.status === 'ready' ? '重启更新' : u.status === 'downloading' ? `下载中 ${pct(u.progress)}%` : u.status === 'error' ? '更新出错，点此重试' : `新版本 v${u.info.version}`
+  const version = useStore((s) => s.app.version)
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  useOutside(ref, () => setOpen(false), open)
+  const hasNew = !!u?.info && ['available', 'downloading', 'ready', 'error'].includes(u.status)
+  const checking = u?.status === 'checking'
+  const label = !hasNew || !u?.info ? `v${u?.current || version}` : u.status === 'ready' ? '重启更新' : u.status === 'downloading' ? `下载中 ${pct(u.progress)}%` : `新版本 v${u.info.version}`
+  let badge: React.ReactNode = <span className="vc-badge idle">未检查</span>
+  if (checking) badge = <span className="vc-badge idle"><Spinner size={10} /> 检查中</span>
+  else if (hasNew) badge = <span className="vc-badge new">有新版本</span>
+  else if (u?.status === 'uptodate') badge = <span className="vc-badge ok">已是最新</span>
+  else if (u?.status === 'error') badge = <span className="vc-badge bad">检查失败</span>
   return (
-    <button className={cx('upd-pill', u.status)} onClick={() => useStore.setState({ updateOpen: true })} title={`发现新版本 v${u.info.version}`}>
-      {u.status === 'downloading' ? <Spinner size={11} /> : <ArrowUpCircle size={13} />} {label}
-    </button>
+    <div className="vc-wrap" ref={ref}>
+      <button className={cx('vchip', hasNew && 'new', u?.status === 'downloading' && 'dl')} onClick={() => setOpen((o) => !o)} title={hasNew ? '有新版本，点击查看' : '版本与更新'}>
+        {u?.status === 'downloading' ? <Spinner size={10} /> : <i className="vc-dot" />}
+        {label}
+      </button>
+      {open && (
+        <div className="vc-pop">
+          <div className="vc-h">
+            DeskCode v{u?.current || version} {badge}
+          </div>
+          <div className="vc-sub">
+            {[u?.lastCheck ? `上次检查 ${hm(u.lastCheck)}` : '尚未检查', u?.repo ? `更新源 ${u.repo}` : '未配置更新源'].join(' · ')}
+          </div>
+          {hasNew && u?.info && (
+            <button className="vc-new" onClick={() => (setOpen(false), useStore.setState({ updateOpen: true }))}>
+              <ArrowUpCircle size={14} />
+              <span>{u.status === 'ready' ? `v${u.info.version} 已下载好，点此重启更新` : u.status === 'downloading' ? `正在下载 v${u.info.version}（${pct(u.progress)}%）` : u.status === 'error' ? `v${u.info.version} 更新出错，点此查看` : `发现新版本 v${u.info.version}，点此查看`}</span>
+            </button>
+          )}
+          {!hasNew && u?.status === 'error' && u.error && <div className="vc-err">{u.error}</div>}
+          <div className="vc-acts">
+            <button className="btn sm primary" disabled={checking} onClick={() => void api.update.check()}>
+              {checking ? <Spinner size={12} /> : <RefreshCw size={12} />} 检查更新
+            </button>
+            <button className="btn sm" onClick={() => (setOpen(false), useStore.setState({ changelogOpen: true }))}>更新记录</button>
+            <button className="btn sm" onClick={() => (setOpen(false), useStore.getState().openSettings('update'))}>更新设置</button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ---------------- 更新记录 ----------------
+export function ChangelogDialog() {
+  const close = () => useStore.setState({ changelogOpen: false })
+  const text = changelog.replace(/^#\s+[^\n]*\n+/, '')
+  return (
+    <Modal
+      title="更新记录"
+      width={620}
+      onClose={close}
+      footer={
+        <>
+          <button className="btn" onClick={() => void api.update.openPage()}><ExternalLink size={13} /> 在 GitHub 查看</button>
+          <button className="btn primary" onClick={close}>关闭</button>
+        </>
+      }
+    >
+      <div className="changelog"><Markdown text={text} /></div>
+    </Modal>
   )
 }
 

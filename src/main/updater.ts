@@ -608,6 +608,10 @@ goto wait
 echo [%date% %time%] copy start >> "%DC_LOG%"
 robocopy "%DC_NEW%" "%DC_TARGET%" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS >> "%DC_LOG%" 2>&1
 if errorlevel 8 echo robocopy failed >> "%DC_LOG%"
+rem setup.exe installs register an uninstall entry; keep its version in sync (only if it exists)
+set "DC_UNKEY=HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\449b313d-1c20-4c5e-8cdd-2c697cb3c01e"
+reg query "%DC_UNKEY%" /v DisplayVersion >nul 2>&1
+if not errorlevel 1 if not "%DC_VER%"=="" reg add "%DC_UNKEY%" /v DisplayVersion /t REG_SZ /d "%DC_VER%" /f >> "%DC_LOG%" 2>&1
 start "" "%DC_TARGET%\\DeskCode.exe"
 `
 }
@@ -622,7 +626,7 @@ export function installUpdate(): { ok: boolean; error?: string } {
   try {
     writeFileSync(pendingFile(), JSON.stringify({ from: app.getVersion(), to: state.info.version, ts: Date.now(), target, backup: process.platform === 'darwin' || DRY_RUN() ? `${target}.old` : '', dir: join(updatesDir(), state.info.version) }), 'utf8')
     writeFileSync(logFile(), `\n=== ${new Date().toISOString()} v${app.getVersion()} -> v${state.info.version}\n`, { flag: 'a' })
-    const env = { ...process.env, DC_PID: String(process.pid), DC_NEW: newPath, DC_TARGET: target, DC_LOG: logFile(), ...(DRY_RUN() ? { DC_NO_OPEN: '1' } : {}) }
+    const env = { ...process.env, DC_PID: String(process.pid), DC_NEW: newPath, DC_TARGET: target, DC_LOG: logFile(), DC_VER: state.info.version, ...(DRY_RUN() ? { DC_NO_OPEN: '1' } : {}) }
     resolveUpdateNotifs()
     setState({ status: 'installing' })
     if (DRY_RUN()) {

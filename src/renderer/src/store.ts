@@ -6,10 +6,12 @@ import {
   type EnvLogLine,
   type EnvReport,
   type ImageAttachment,
+  type OutputFile,
   type PermissionDecision,
   type PermissionMode,
   type PermissionRequestInfo,
   type ProjectInfo,
+  type SearchKind,
   type Settings,
   type SlashCommandInfo,
   type TaskListItem,
@@ -19,7 +21,24 @@ import { api, type AppInfo, type SettingsPatch } from './api'
 import { beep, baseName } from './utils'
 
 export type View = 'new' | 'task' | 'inbox' | 'oplog'
-export type RightTab = 'changes' | 'plan' | 'activity'
+export type RightTab = 'changes' | 'files' | 'plan' | 'activity'
+
+/** 右侧预览窗格：list 为可用「上一个 / 下一个」切换的文件 */
+export interface PreviewState {
+  taskId: string
+  path: string
+  title?: string
+  list?: string[]
+}
+
+/** 从历史搜索跳到某个任务里的某条消息 */
+export interface JumpTarget {
+  taskId: string
+  id?: string
+  q: string
+  kind: SearchKind
+  seq: number
+}
 
 export interface TaskInfo {
   model?: string
@@ -66,6 +85,16 @@ interface State {
   toastMsg: string | null
   commands: SlashCommandInfo[]
 
+  preview: PreviewState | null
+  previewFull: boolean
+  outputs: Record<string, OutputFile[]>
+  paletteOpen: boolean
+  paletteQ: string
+  findOpen: boolean
+  jump: JumpTarget | null
+  changelogOpen: boolean
+  settingsSection: string | null
+
   init(): Promise<void>
   refreshTasks(): Promise<void>
   refreshProjects(): Promise<void>
@@ -87,6 +116,12 @@ interface State {
   toggleRight(tab?: RightTab): void
   markNotifRead(id: string): Promise<void>
   clearEnvLogs(): void
+  openPreview(path: string, opts?: { taskId?: string; list?: string[]; title?: string }): void
+  closePreview(): void
+  loadOutputs(taskId: string): Promise<void>
+  jumpTo(t: Omit<JumpTarget, 'seq'>): Promise<void>
+  openSettings(section?: string): void
+  openSearch(q?: string): void
 }
 
 // 时间线构建器放在 store 之外（体量大、更新频繁），仅把 items 同步进 store
@@ -97,6 +132,7 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null
 let listTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
+let jumpSeq = 0
 
 function builderFor(id: string): TimelineBuilder {
   let b = builders.get(id)
@@ -157,6 +193,16 @@ export const useStore = create<State>((set, get) => ({
   toastMsg: null,
   commands: [],
 
+  preview: null,
+  previewFull: false,
+  outputs: {},
+  paletteOpen: false,
+  paletteQ: '',
+  findOpen: false,
+  jump: null,
+  changelogOpen: false,
+  settingsSection: null,
+
   async init() {
     if (inited) return
     inited = true
@@ -210,6 +256,31 @@ export const useStore = create<State>((set, get) => ({
       if (l.text === '__DONE__') return void get().checkEnv()
       set((s) => ({ envLogs: [...s.envLogs.slice(-400), l] }))
     })
+    // 产出文件 / Claude 主动展示文件
+    api.on('outputs:changed', ({ taskId }) => {
+      if (get().outputs[taskId] || get().activeId === taskId) void get().loadOutputs(taskId)
+    })
+    // Claude 连续展示多个文件时（同一轮里几秒内），停留在第一个，其余的用「上一个 / 下一个」切换
+    let lastShow = { taskId: '', at: 0 }
+    api.on('preview:show', ({ taskId, path, title }) => {
+      const s = get()
+      if (s.view !== 'task' || s.activeId !== taskId) return
+      const now = Date.now()
+      const burst = lastShow.taskId === taskId && now - lastShow.at < 4000 && s.preview?.taskId === taskId
+      lastShow = { taskId, at: now }
+      if (!burst) s.openPreview(path, { taskId, title })
+    })
+    // 应用菜单
+    api.on('ui:menu', (cmd) => {
+      const s = get()
+      if (cmd === 'checkUpdate') {
+        set({ updateOpen: true })
+        void api.update.check()
+      } else if (cmd === 'settings') s.openSettings()
+      else if (cmd === 'newTask') s.openNew()
+      else if (cmd === 'search') s.openSearch()
+      else if (cmd === 'find' && s.view === 'task') set({ findOpen: true })
+    })
 
     // ---- 初始数据 ----
     const [perms, notifs, commands] = await Promise.all([api.tasks.pending(), api.notify.list(), api.tasks.commands()])
@@ -244,10 +315,11 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async openTask(id) {
-    set({ view: 'task', activeId: id })
+    set((s) => ({ view: 'task', activeId: id, findOpen: s.activeId === id ? s.findOpen : false, ...(s.preview && s.preview.taskId !== id ? { preview: null, previewFull: false } : {}) }))
     void api.ui.setActiveTask(id)
     const t = get().tasks.find((x) => x.id === id)
     if (t?.cwd) void get().refreshGit(t.cwd)
+    void get().loadOutputs(id)
     if (!loaded.has(id)) {
       set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true } }))
       try {
@@ -423,7 +495,11 @@ export const useStore = create<State>((set, get) => ({
   },
 
   toggleRight(tab) {
-    set((s) => (tab && (!s.rightOpen || s.rightTab !== tab) ? { rightOpen: true, rightTab: tab } : { rightOpen: !s.rightOpen }))
+    set((s) => {
+      // 预览占着右侧时：带页签 → 关掉预览并显示该页；侧栏开关 → 直接收起右侧
+      if (s.preview) return tab ? { preview: null, previewFull: false, rightOpen: true, rightTab: tab } : { preview: null, previewFull: false, rightOpen: false }
+      return tab && (!s.rightOpen || s.rightTab !== tab) ? { rightOpen: true, rightTab: tab } : { rightOpen: !s.rightOpen }
+    })
   },
 
   async markNotifRead(id) {
@@ -433,6 +509,37 @@ export const useStore = create<State>((set, get) => ({
 
   clearEnvLogs() {
     set({ envLogs: [] })
+  },
+
+  openPreview(path, opts) {
+    const taskId = opts?.taskId ?? get().activeId
+    if (!taskId) return
+    set({ preview: { taskId, path, title: opts?.title, list: opts?.list } })
+  },
+
+  closePreview() {
+    set({ preview: null, previewFull: false })
+  },
+
+  async loadOutputs(taskId) {
+    const list = await api.files.outputs(taskId)
+    set((s) => ({ outputs: { ...s.outputs, [taskId]: list } }))
+  },
+
+  async jumpTo(t) {
+    set({ paletteOpen: false })
+    if (!get().tasks.some((x) => x.id === t.taskId)) await get().refreshTasks()
+    if (!get().tasks.some((x) => x.id === t.taskId)) return get().toast('这个会话已无法打开（可能已被删除）')
+    await get().openTask(t.taskId)
+    set({ jump: { ...t, seq: ++jumpSeq } })
+  },
+
+  openSettings(section) {
+    set({ settingsOpen: true, settingsSection: section ?? null })
+  },
+
+  openSearch(q) {
+    set({ paletteOpen: true, paletteQ: q ?? '' })
   }
 }))
 

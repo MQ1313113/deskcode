@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   Bot,
   Brain,
@@ -8,6 +8,7 @@ import {
   CircleX,
   ClipboardList,
   Copy,
+  Eye,
   FileText,
   FilePen,
   FilePlus,
@@ -21,8 +22,11 @@ import {
   X
 } from 'lucide-react'
 import type { TItem } from '@shared/timeline'
+import { resolveIn } from '@shared/files'
 import { DiffView, Markdown, diffStat } from './Markdown'
 import { Spinner } from './ui'
+import { FileChip, ImageCard, OutputsBlock, isIntercepted, segmentFiles, useStats } from './Files'
+import { useStore } from '../store'
 import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
 
 type Tool = Extract<TItem, { kind: 'tool' }>
@@ -48,7 +52,8 @@ const META: Record<string, { icon: ReactNode; verb: string }> = {
   ExitPlanMode: { icon: <ClipboardList size={14} />, verb: '提交计划' },
   EnterPlanMode: { icon: <ClipboardList size={14} />, verb: '进入计划模式' },
   AskUserQuestion: { icon: <MessageCircleQuestion size={14} />, verb: '向你提问' },
-  Skill: { icon: <Wrench size={14} />, verb: '使用技能' }
+  Skill: { icon: <Wrench size={14} />, verb: '使用技能' },
+  mcp__deskcode__show_file: { icon: <Eye size={14} />, verb: '展示文件' }
 }
 
 function metaOf(name: string) {
@@ -96,6 +101,8 @@ export function targetOf(t: { name: string; input: any }, cwd?: string): string 
       return i.skill ?? i.command ?? ''
     case 'AskUserQuestion':
       return i.questions?.[0]?.question ?? ''
+    case 'mcp__deskcode__show_file':
+      return i.title || shortPath(i.path, cwd)
     default: {
       const first = Object.values(i).find((v) => typeof v === 'string') as string | undefined
       return first ? first.slice(0, 80) : ''
@@ -124,9 +131,34 @@ function Todos({ todos }: { todos: { content: string; status: string; activeForm
   )
 }
 
+/** show_file：直接展示文件卡片 */
+function ShownFile({ path, cwd }: { path: string; cwd?: string }) {
+  const taskId = useStore((s) => s.activeId) ?? ''
+  const home = useStore((s) => s.app.home)
+  const full = resolveIn(cwd ?? '', path, home)
+  const stats = useStats(full ? [full] : [])
+  const st = stats?.[0]
+  if (!st) return null
+  if (!st.exists) return <div className="out err">文件不存在：{full}</div>
+  return st.kind === 'image' ? <ImageCard st={st} taskId={taskId} /> : <div className="fchips"><FileChip st={st} taskId={taskId} cwd={cwd} /></div>
+}
+
 function Body({ t, cwd }: { t: Tool; cwd?: string }) {
   const i = t.input ?? {}
+  if (isIntercepted(t)) {
+    return (
+      <>
+        <pre className="term">
+          <span className="prompt">$ </span>
+          {i.command}
+        </pre>
+        <div className="intercept-note"><Eye size={13} /> 这条命令只是想用外部应用打开文件，DeskCode 已改为在右侧预览中直接显示，不会再弹出其它应用。</div>
+      </>
+    )
+  }
   switch (t.name) {
+    case 'mcp__deskcode__show_file':
+      return typeof i.path === 'string' ? <ShownFile path={i.path} cwd={cwd} /> : null
     case 'Bash':
     case 'PowerShell':
       return (
@@ -205,15 +237,22 @@ function Body({ t, cwd }: { t: Tool; cwd?: string }) {
 const AUTO_OPEN = new Set(['Edit', 'MultiEdit', 'Write', 'ExitPlanMode', 'TodoWrite'])
 
 export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: string }) {
-  const meta = metaOf(t.name)
+  const intercepted = isIntercepted(t)
+  const meta = intercepted ? { icon: <Eye size={14} />, verb: '在应用内预览' } : metaOf(t.name)
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
-  const auto = (AUTO_OPEN.has(t.name) && t.status !== 'running') || t.status === 'error' || ((t.name === 'Task' || t.name === 'Agent') && t.status === 'running')
+  // 从历史搜索跳转过来时强制展开
+  const forced = useStore((s) => (s.jump?.id === t.id ? s.jump.seq : 0))
+  useEffect(() => {
+    if (forced) setUserOpen(true)
+  }, [forced])
+  const status = intercepted ? 'done' : t.status
+  const auto = (AUTO_OPEN.has(t.name) && t.status !== 'running') || status === 'error' || ((t.name === 'Task' || t.name === 'Agent') && t.status === 'running')
   const open = userOpen ?? auto
   const target = targetOf(t, cwd)
   const stat = t.name === 'Edit' ? diffStat(t.input?.old_string ?? '', t.input?.new_string ?? '') : t.name === 'Write' ? diffStat('', t.input?.content ?? '') : t.name === 'MultiEdit' ? (t.input?.edits ?? []).reduce((a: any, e: any) => { const s = diffStat(e.old_string ?? '', e.new_string ?? ''); return { add: a.add + s.add, del: a.del + s.del } }, { add: 0, del: 0 }) : null
   const dur = t.endTs ? fmtDuration(t.endTs - t.ts) : ''
   return (
-    <div className={cx('tool', t.status, open && 'open')}>
+    <div className={cx('tool', status, open && 'open', intercepted && 'intercepted')} data-tid={t.id}>
       <button className="tool-head" onClick={() => setUserOpen(!open)}>
         <ChevronRight size={13} className="tool-caret" />
         <span className="tool-icon">{meta.icon}</span>
@@ -226,7 +265,7 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
           </span>
         )}
         <span className="tool-dur">{dur}</span>
-        <span className="tool-status">{t.status === 'running' ? <Spinner size={13} /> : t.status === 'error' ? <CircleX size={14} /> : <CircleCheck size={14} />}</span>
+        <span className="tool-status">{status === 'running' ? <Spinner size={13} /> : status === 'error' ? <CircleX size={14} /> : <CircleCheck size={14} />}</span>
       </button>
       {open && (
         <div className="tool-body">
@@ -240,7 +279,7 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
 // ---------- 其它条目 ----------
 const UserMsg = memo(function UserMsg({ it }: { it: Extract<TItem, { kind: 'user' }> }) {
   return (
-    <div className="msg-user">
+    <div className="msg-user" data-tid={it.id}>
       <div className="bubble">
         {it.images.length > 0 && (
           <div className="bubble-imgs">
@@ -263,7 +302,7 @@ const UserMsg = memo(function UserMsg({ it }: { it: Extract<TItem, { kind: 'user
 
 const AssistantText = memo(function AssistantText({ it }: { it: Extract<TItem, { kind: 'text' }> }) {
   return (
-    <div className={cx('msg-ai', it.streaming && 'streaming')}>
+    <div className={cx('msg-ai', it.streaming && 'streaming')} data-tid={it.id}>
       <Markdown text={it.text} />
       {!it.streaming && (
         <div className="msg-actions">
@@ -302,24 +341,39 @@ const Turn = memo(function Turn({ it }: { it: Extract<TItem, { kind: 'turn' }> }
   return <div className="turn-line"><span />{parts.join(' · ') || '已完成'}<span /></div>
 })
 
-export function TimelineList({ items, cwd, nested }: { items: TItem[]; cwd?: string; nested?: boolean }) {
+function Item({ it, cwd }: { it: TItem; cwd?: string }) {
+  switch (it.kind) {
+    case 'user':
+      return <UserMsg it={it} />
+    case 'text':
+      return <AssistantText it={it} />
+    case 'thinking':
+      return <Thinking it={it} />
+    case 'tool':
+      return <ToolCard t={it} cwd={cwd} />
+    case 'notice':
+      return <Notice it={it} />
+    case 'turn':
+      return <Turn it={it} />
+  }
+}
+
+export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; cwd?: string; nested?: boolean; taskId?: string }) {
+  const outputs = useStore((s) => (taskId ? s.outputs[taskId] : undefined))
+  const home = useStore((s) => s.app.home)
+  // 每段对话（以你的一条消息开头）末尾展示这一段里产出 / 修改 / 展示过的文件
+  const segs = useMemo(() => {
+    const m = new Map<number, { start: number; paths: string[] }>()
+    if (nested || !taskId || !cwd) return m
+    for (const s of segmentFiles(items, cwd, home, outputs)) m.set(s.end, s)
+    return m
+  }, [items, cwd, home, outputs, nested, taskId])
   return (
     <div className={cx('timeline', nested && 'nested-tl')}>
-      {items.map((it) => {
-        switch (it.kind) {
-          case 'user':
-            return <UserMsg key={it.id} it={it} />
-          case 'text':
-            return <AssistantText key={it.id} it={it} />
-          case 'thinking':
-            return <Thinking key={it.id} it={it} />
-          case 'tool':
-            return <ToolCard key={it.id} t={it} cwd={cwd} />
-          case 'notice':
-            return <Notice key={it.id} it={it} />
-          case 'turn':
-            return <Turn key={it.id} it={it} />
-        }
+      {items.flatMap((it, i) => {
+        const el = <Item key={it.id} it={it} cwd={cwd} />
+        const seg = segs.get(i)
+        return seg ? [el, <OutputsBlock key={`out-${seg.start}`} paths={seg.paths} taskId={taskId!} cwd={cwd!} />] : [el]
       })}
     </div>
   )

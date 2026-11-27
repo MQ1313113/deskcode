@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron'
 import { join, basename } from 'node:path'
 import { existsSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -9,10 +9,13 @@ import { initNotify, refreshBadge, setActiveTask } from './notify'
 import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './updater'
 import { cancelLogin, checkEnv, installClaude, installGit, openInTerminal, startLogin } from './env'
 import { findClaude, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
-import type { EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, Settings } from '@shared/types'
+import * as files from './files'
+import { initSearch, search, searchStats } from './search'
+import type { EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
 
 if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
 app.setName('DeskCode')
+files.registerFileScheme()
 
 let win: BrowserWindow | null = null
 const emit = (channel: string, payload: any) => {
@@ -47,7 +50,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      spellcheck: false
+      spellcheck: false,
+      plugins: true // 内置 PDF 预览
     }
   })
   win.on('ready-to-show', () => win?.show())
@@ -71,6 +75,74 @@ function createWindow() {
   })
   if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else win.loadFile(join(__dirname, '../renderer/index.html'))
+}
+
+// ---------- 应用菜单（mac 菜单栏；Windows 上隐藏，仅保留编辑快捷键） ----------
+function buildMenu() {
+  const isMac = process.platform === 'darwin'
+  const send = (cmd: string) => () => emit('ui:menu', cmd)
+  // 快捷键由页面自己处理（registerAccelerator: false 只在菜单里显示提示），避免触发两次
+  const acc = (a: string) => ({ accelerator: a, registerAccelerator: false })
+  const checkUpdate: MenuItemConstructorOptions = { label: '检查更新…', click: send('checkUpdate') }
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: 'DeskCode',
+            submenu: [
+              { role: 'about', label: '关于 DeskCode' },
+              checkUpdate,
+              { type: 'separator' },
+              { label: '设置…', ...acc('Cmd+,'), click: send('settings') },
+              { type: 'separator' },
+              { role: 'services', label: '服务' },
+              { type: 'separator' },
+              { role: 'hide', label: '隐藏 DeskCode' },
+              { role: 'hideOthers', label: '隐藏其他' },
+              { role: 'unhide', label: '全部显示' },
+              { type: 'separator' },
+              { role: 'quit', label: '退出 DeskCode' }
+            ]
+          } as MenuItemConstructorOptions
+        ]
+      : []),
+    {
+      label: '文件',
+      submenu: [
+        { label: '新任务', ...acc('CmdOrCtrl+N'), click: send('newTask') },
+        { label: '搜索历史…', ...acc('CmdOrCtrl+K'), click: send('search') },
+        { label: '在对话中查找…', ...acc('CmdOrCtrl+F'), click: send('find') },
+        ...(isMac ? [] : ([{ type: 'separator' }, checkUpdate, { label: '设置…', ...acc('Ctrl+,'), click: send('settings') }, { type: 'separator' }, { role: 'quit', label: '退出' }] as MenuItemConstructorOptions[]))
+      ]
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' },
+        { role: 'redo', label: '重做' },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '复制' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'selectAll', label: '全选' }
+      ]
+    },
+    {
+      label: '视图',
+      submenu: [
+        ...(app.isPackaged ? [] : [{ role: 'reload', label: '重新载入' } as MenuItemConstructorOptions]),
+        { role: 'toggleDevTools', label: '开发者工具' },
+        { type: 'separator' },
+        { role: 'resetZoom', label: '实际大小' },
+        { role: 'zoomIn', label: '放大' },
+        { role: 'zoomOut', label: '缩小' },
+        { type: 'separator' },
+        { role: 'togglefullscreen', label: '切换全屏' }
+      ]
+    },
+    { role: 'windowMenu', label: '窗口' }
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
 // ---------- 文件搜索（@ 提及） ----------
@@ -241,6 +313,52 @@ function registerIpc() {
   })
   h('projects:open', (p: string) => existsSync(p) && shell.openPath(p))
   h('fs:search', (cwd: string, q: string) => searchFiles(cwd, q))
+
+  // 文件预览 / 文件操作 / 分享
+  h('files:stat', (paths: string[]) => files.statFiles(paths))
+  h('files:preview', (p: string) => files.readPreview(p))
+  h('files:htmlUrl', (p: string, root?: string) => files.htmlPreviewUrl(p, root))
+  h('files:thumb', (p: string, w?: number, hgt?: number) => files.thumbOf(p, w, hgt))
+  h('files:open', async (p: string, taskId?: string) => {
+    const err = await files.openWithDefault(p)
+    oplog('user', 'file.open', { taskId, detail: p + (err ? ` · ${err}` : '') })
+    return err
+  })
+  h('files:reveal', (p: string, taskId?: string) => {
+    files.reveal(p)
+    oplog('user', 'file.reveal', { taskId, detail: p })
+  })
+  h('files:saveAs', async (paths: string[], taskId?: string) => {
+    const r = await files.saveAs(win, paths)
+    if (r.ok) oplog('user', 'file.saveAs', { taskId, detail: `${paths.length > 1 ? `${paths.length} 个文件` : paths[0]} → ${r.dest}` })
+    return r
+  })
+  h('files:zipSave', async (paths: string[], taskId?: string) => {
+    try {
+      const zip = await files.zipFiles(paths)
+      const r = await files.saveAs(win, [zip])
+      if (r.ok) oplog('user', 'file.zip', { taskId, detail: `${paths.length} 个文件 → ${r.dest}` })
+      return r
+    } catch (e: any) {
+      return { ok: false, error: String(e?.message || e) }
+    }
+  })
+  h('files:copy', async (paths: string[], taskId?: string) => {
+    const r = await files.copyFilesToClipboard(paths)
+    oplog('user', 'file.copy', { taskId, detail: `${paths.join(', ')} · ${r}` })
+    return r
+  })
+  h('files:share', async (paths: string[], target: ShareTarget, taskId?: string) => {
+    const r = await files.share(win, paths, target)
+    oplog('user', `file.share.${target}`, { taskId, detail: `${paths.join(', ')}${r.ok ? '' : ' · ' + (r.error || '失败')}` })
+    return r
+  })
+  h('outputs:list', (taskId: string) => store.getOutputs(taskId))
+
+  // 历史搜索
+  h('search:query', (q: SearchQuery) => search(q))
+  h('search:stats', () => searchStats())
+
   h('git:info', async (cwd: string) => {
     const env = await loadShellEnv()
     const r = await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, env, timeout: 4000 })
@@ -290,10 +408,13 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     store.initStore()
     nativeTheme.themeSource = store.getSettings().theme
+    files.installFileProtocol()
     engine.setEmitter(emit)
     initNotify(() => win, emit)
     initUpdater({ emit, getWin: () => win })
+    initSearch(emit)
     registerIpc()
+    buildMenu()
     createWindow()
     oplog('system', 'app.start', { detail: `v${app.getVersion()} ${process.platform}/${process.arch}` })
     refreshBadge()

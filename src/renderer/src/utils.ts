@@ -18,6 +18,7 @@ export function fmtTime(ts: number): string {
 
 export function fmtDuration(ms?: number): string {
   if (!ms && ms !== 0) return ''
+  ms = Math.max(0, Math.round(ms))
   if (ms < 1000) return `${ms}ms`
   const s = ms / 1000
   if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)}s`
@@ -150,7 +151,17 @@ const ACTIONS: Record<string, string> = {
   'update.installed': '更新完成',
   'update.install.fail': '更新未完成',
   'update.skip': '跳过此版本',
-  'update.openPage': '打开发布页'
+  'update.openPage': '打开发布页',
+  'file.show': '展示文件',
+  'file.open.intercept': '拦截外部打开，改为应用内预览',
+  'file.open': '用默认应用打开文件',
+  'file.reveal': '在文件夹中显示',
+  'file.saveAs': '另存文件',
+  'file.zip': '打包另存',
+  'file.copy': '复制文件',
+  'file.share.wechat': '分享到微信',
+  'file.share.feishu': '分享到飞书',
+  'file.share.system': '系统分享'
 }
 
 export function actionLabel(a: string): string {

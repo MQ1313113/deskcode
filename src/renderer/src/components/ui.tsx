@@ -99,6 +99,7 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
             {it.icon}
             <span className="pop-main">
               <span className="pop-label">{it.label}</span>
+              {it.hint && <span className="pop-hint">{it.hint}</span>}
             </span>
           </button>
         )

@@ -1,11 +1,27 @@
-import { memo, useState, type ReactNode } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { createContext, memo, useContext, useState, type ReactNode } from 'react'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import { diffLines } from 'diff'
 import { Check, Copy } from 'lucide-react'
+import { fileUrl, resolveIn } from '@shared/files'
 import { api } from '../api'
 import { copyText } from '../utils'
+
+/** Markdown 所在的目录（解析相对路径的图片 / 链接）与点击本地文件时的处理 */
+export const MdCtx = createContext<{ base?: string; home?: string; openFile?: (path: string) => void }>({})
+
+const isRemote = (u: string) => /^(https?:|mailto:|data:|blob:|dcfile:|#)/i.test(u)
+const localOf = (u: string, base?: string, home?: string) => {
+  if (!base || !u || isRemote(u)) return ''
+  let s = u.startsWith('file:') ? u : u.split('#')[0].split('?')[0]
+  try {
+    s = decodeURIComponent(s)
+  } catch {
+    /* ignore */
+  }
+  return resolveIn(base, s, home)
+}
 
 function textOf(node: ReactNode): string {
   if (node == null || typeof node === 'boolean') return ''
@@ -41,24 +57,37 @@ function Pre({ children }: { children?: ReactNode }) {
 }
 
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const ctx = useContext(MdCtx)
   return (
     <div className="md">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
+        urlTransform={(u) => (/^file:/i.test(u) ? u : defaultUrlTransform(u))}
         components={{
           pre: Pre as any,
           a: ({ href, children }) => (
             <a
               href={href}
+              title={href && !isRemote(href) && ctx.openFile ? '在 DeskCode 中预览' : href}
               onClick={(e) => {
                 e.preventDefault()
                 if (href && /^https?:\/\//.test(href)) void api.app.openExternal(href)
+                else if (href && ctx.openFile) {
+                  const p = localOf(href, ctx.base, ctx.home)
+                  if (p) ctx.openFile(p)
+                }
               }}
             >
               {children}
             </a>
           ),
+          img: ({ src, alt }) => {
+            const s = typeof src === 'string' ? src : ''
+            const p = localOf(s, ctx.base, ctx.home)
+            const click = p && ctx.openFile ? () => ctx.openFile!(p) : undefined
+            return <img src={p ? fileUrl(p) : s} alt={alt ?? ''} className={click ? 'md-img local' : 'md-img'} onClick={click} />
+          },
           table: ({ children }) => (
             <div className="md-table">
               <table>{children}</table>

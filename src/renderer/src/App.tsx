@@ -7,7 +7,8 @@ import { TaskView } from './components/TaskView'
 import { Inbox, OpLogView } from './components/Pages'
 import { AlertBanner, EnvWizard, SettingsDialog, TrustDialog } from './components/Dialogs'
 import { Toast } from './components/ui'
-import { UpdateBanner, UpdateDialog } from './components/Update'
+import { ChangelogDialog, UpdateBanner, UpdateDialog } from './components/Update'
+import { SearchPalette } from './components/SearchPalette'
 
 export default function App() {
   const ready = useStore((s) => s.ready)
@@ -15,6 +16,8 @@ export default function App() {
   const envOpen = useStore((s) => s.envOpen)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const updateOpen = useStore((s) => s.updateOpen)
+  const paletteOpen = useStore((s) => s.paletteOpen)
+  const changelogOpen = useStore((s) => s.changelogOpen)
   const toast = useStore((s) => s.toastMsg)
   const init = useStore((s) => s.init)
 
@@ -22,12 +25,21 @@ export default function App() {
     void init()
   }, [init])
 
-  // 键盘快捷键：Cmd/Ctrl+N 新任务，Cmd/Ctrl+, 设置
+  // 键盘快捷键：Cmd/Ctrl+N 新任务，Cmd/Ctrl+, 设置，Cmd/Ctrl+K 搜索历史，Cmd/Ctrl+F 在对话中查找
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 'n') (e.preventDefault(), useStore.getState().openNew())
-      if (mod && e.key === ',') (e.preventDefault(), useStore.setState({ settingsOpen: true }))
+      if (!mod || e.altKey) return
+      const k = e.key.toLowerCase()
+      const s = useStore.getState()
+      if (k === 'n' && !e.shiftKey) (e.preventDefault(), s.openNew())
+      else if (e.key === ',') (e.preventDefault(), s.openSettings())
+      else if (k === 'k' && !e.shiftKey) (e.preventDefault(), s.paletteOpen ? useStore.setState({ paletteOpen: false }) : s.openSearch())
+      else if (k === 'f' && !e.shiftKey && s.view === 'task') {
+        e.preventDefault()
+        if (s.findOpen) window.dispatchEvent(new Event('dc:find-focus'))
+        else useStore.setState({ findOpen: true })
+      }
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
@@ -60,6 +72,8 @@ export default function App() {
       {envOpen && <EnvWizard />}
       {settingsOpen && <SettingsDialog />}
       {updateOpen && <UpdateDialog />}
+      {changelogOpen && <ChangelogDialog />}
+      {paletteOpen && <SearchPalette />}
       <TrustDialog />
       <Toast msg={toast} />
     </div>
