@@ -576,7 +576,7 @@ export function macScript(): string {
 # DeskCode 更新脚本：等待旧进程退出 -> 备份旧版本 -> 拷入新版本 -> 清除隔离标记 -> 重新打开；失败则回滚。
 exec >>"$DC_LOG" 2>&1
 echo "[$(date '+%F %T')] 开始更新 pid=$DC_PID"
-for i in $(seq 1 120); do kill -0 "$DC_PID" 2>/dev/null || break; sleep 0.5; done
+for i in $(seq 1 360); do kill -0 "$DC_PID" 2>/dev/null || break; sleep 0.5; done
 BACKUP="$DC_TARGET.old"
 rm -rf "$BACKUP"
 if [ -d "$DC_TARGET" ]; then
@@ -599,7 +599,7 @@ rem DeskCode updater: wait for the old process to exit, copy the new files over,
 set "N=0"
 :wait
 set /a N+=1
-if %N% GTR 90 goto copy
+if %N% GTR 180 goto copy
 tasklist /FI "PID eq %DC_PID%" 2>nul | find "%DC_PID%" >nul
 if errorlevel 1 goto copy
 timeout /t 1 /nobreak >nul

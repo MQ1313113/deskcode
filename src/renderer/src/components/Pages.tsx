@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Bell, CheckCheck, CircleCheck, CircleX, Download, MessageCircleQuestion, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react'
+import { Bell, CheckCheck, CircleCheck, CircleX, Download, MessageCircleQuestion, RefreshCw, Server, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
 import type { AppNotification, OpLogEntry } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
-import { actionLabel, cx, fmtTime, relTime } from '../utils'
+import { actionLabel, ago, cx, fmtTime } from '../utils'
 import { Segmented } from './ui'
 
 const KIND: Record<AppNotification['kind'], { icon: React.ReactNode; label: string }> = {
@@ -11,7 +11,8 @@ const KIND: Record<AppNotification['kind'], { icon: React.ReactNode; label: stri
   question: { icon: <MessageCircleQuestion size={16} />, label: '待回答' },
   done: { icon: <CircleCheck size={16} />, label: '已完成' },
   error: { icon: <CircleX size={16} />, label: '出错' },
-  system: { icon: <Bell size={16} />, label: '系统' }
+  system: { icon: <Bell size={16} />, label: '系统' },
+  service: { icon: <Server size={16} />, label: '服务' }
 }
 
 export function Inbox() {
@@ -19,6 +20,8 @@ export function Inbox() {
   const tasks = useStore((s) => s.tasks)
   const openTask = useStore((s) => s.openTask)
   const markRead = useStore((s) => s.markNotifRead)
+  const services = useStore((s) => s.services)
+  const askClaude = useStore((s) => s.askClaudeAboutService)
   const [tab, setTab] = useState<'all' | 'todo' | 'unread'>('all')
 
   const list = useMemo(() => {
@@ -40,7 +43,7 @@ export function Inbox() {
       </div>
       <div className="page-body">
         <div className="page-col">
-          <div className="page-intro">任务流转到你手上时（需要确认、需要回答、完成或出错），会在这里留下强提醒，并同步弹出系统通知。</div>
+          <div className="page-intro">任务流转到你手上时（需要确认、需要回答、完成或出错）、服务启动或异常退出时，会在这里留下提醒，并同步弹出系统通知。</div>
           <Segmented
             value={tab}
             onChange={setTab}
@@ -56,6 +59,9 @@ export function Inbox() {
               const k = KIND[n.kind]
               const t = tasks.find((x) => x.id === n.taskId)
               const pending = n.level === 'strong' && !n.handled
+              const svcId = n.ref?.startsWith('service:') ? n.ref.slice(8) : undefined
+              const svc = svcId ? services.find((x) => x.id === svcId) : undefined
+              const crashed = !!svc && n.title.startsWith('服务异常退出') && svc.run.status === 'crashed'
               return (
                 <div key={n.id} className={cx('notif', n.kind, !n.read && 'unread', pending && 'todo')}>
                   <span className="notif-icon">{k.icon}</span>
@@ -64,11 +70,33 @@ export function Inbox() {
                       <b>{n.title}</b>
                       {pending && <span className="tag hot">待处理</span>}
                       {!pending && n.level === 'strong' && <span className="tag">已处理</span>}
-                      <small>{relTime(n.ts)}前 · {fmtTime(n.ts).slice(5, 16)}</small>
+                      <small>{ago(n.ts)} · {fmtTime(n.ts).slice(5, 16)}</small>
                     </div>
                     <div className="notif-body">{n.body}</div>
                   </div>
                   <div className="notif-act">
+                    {crashed && t && (
+                      <button
+                        className="btn sm ai"
+                        onClick={() => {
+                          void markRead(n.id)
+                          void askClaude(svc.id, { taskId: t.id })
+                        }}
+                      >
+                        <Sparkles size={13} /> 让 Claude 看看
+                      </button>
+                    )}
+                    {svc && (
+                      <button
+                        className={cx('btn sm', pending && !crashed && 'primary')}
+                        onClick={() => {
+                          void markRead(n.id)
+                          void (t ? openTask(t.id) : Promise.resolve()).then(() => useStore.getState().openServices(svc.id))
+                        }}
+                      >
+                        查看服务
+                      </button>
+                    )}
                     {n.ref?.startsWith('update:') && (
                       <button
                         className={cx('btn sm', pending && 'primary')}
@@ -80,7 +108,7 @@ export function Inbox() {
                         {pending ? '查看更新' : '查看'}
                       </button>
                     )}
-                    {t && (
+                    {t && !svc && (
                       <button
                         className={cx('btn sm', pending && 'primary')}
                         onClick={() => {
@@ -178,4 +206,3 @@ export function OpLogView() {
     </div>
   )
 }
-

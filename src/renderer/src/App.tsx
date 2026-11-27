@@ -9,6 +9,16 @@ import { AlertBanner, EnvWizard, SettingsDialog, TrustDialog } from './component
 import { Toast } from './components/ui'
 import { ChangelogDialog, UpdateBanner, UpdateDialog } from './components/Update'
 import { SearchPalette } from './components/SearchPalette'
+import { DetectDialog, ServiceEditDialog } from './components/Services'
+
+// 每次打开编辑对话框都是一个新对象：用它给对话框分配 key，保证表单状态按次重置
+const editKeys = new WeakMap<object, number>()
+let editSeq = 0
+const keyOf = (o: object) => {
+  let k = editKeys.get(o)
+  if (k === undefined) editKeys.set(o, (k = ++editSeq))
+  return k
+}
 
 export default function App() {
   const ready = useStore((s) => s.ready)
@@ -18,6 +28,8 @@ export default function App() {
   const updateOpen = useStore((s) => s.updateOpen)
   const paletteOpen = useStore((s) => s.paletteOpen)
   const changelogOpen = useStore((s) => s.changelogOpen)
+  const svcEdit = useStore((s) => s.svcEdit)
+  const svcDetect = useStore((s) => s.svcDetect)
   const toast = useStore((s) => s.toastMsg)
   const init = useStore((s) => s.init)
 
@@ -74,6 +86,8 @@ export default function App() {
       {updateOpen && <UpdateDialog />}
       {changelogOpen && <ChangelogDialog />}
       {paletteOpen && <SearchPalette />}
+      {svcEdit && <ServiceEditDialog key={keyOf(svcEdit)} />}
+      {svcDetect && <DetectDialog key={svcDetect} />}
       <TrustDialog />
       <Toast msg={toast} />
     </div>

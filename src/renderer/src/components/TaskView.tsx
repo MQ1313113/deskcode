@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, FolderOpen, GitBranch, ListChecks, PanelRight, Paperclip, ScrollText, SquareTerminal, FilePen } from 'lucide-react'
+import { ArrowDown, FolderOpen, GitBranch, ListChecks, PanelRight, Paperclip, ScrollText, Server, SquareTerminal, FilePen } from 'lucide-react'
 import { collectFileChanges } from '@shared/timeline'
+import { isLive } from '@shared/services'
 import { api } from '../api'
-import { EMPTY_ITEMS, selectActiveTask, useStore } from '../store'
+import { EMPTY_ITEMS, projectServices, selectActiveTask, useStore } from '../store'
 import { baseName, cx, homeShort, resumeCommand } from '../utils'
 import { clearHighlight, collectRanges, setHighlight, tokensOf } from '../highlight'
 import { PendingCards } from './Cards'
@@ -11,6 +12,7 @@ import { MdCtx } from './Markdown'
 import { PreviewPane } from './Preview'
 import { RightPanel } from './RightPanel'
 import { FindBar } from './SearchPalette'
+import { ServicePills } from './Services'
 import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
 
@@ -54,6 +56,9 @@ export function TaskView() {
   const jump = useStore((s) => s.jump)
   const openPreview = useStore((s) => s.openPreview)
   const nFiles = useStore((s) => (task ? new Set((s.outputs[task.id] ?? []).map((o) => o.path)).size : 0))
+  const services = useStore((s) => s.services)
+  const svcCrashed = task ? projectServices(services, task.cwd).some((v) => v.run.status === 'crashed') : false
+  const nSvc = task ? projectServices(services, task.cwd).filter((v) => isLive(v.run.status)).length : 0
 
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -159,6 +164,10 @@ export function TaskView() {
             <button className="icon-btn" title="在终端中继续这个会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
               <SquareTerminal size={16} />
             </button>
+            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'services' && 'on')} title="服务（开发服务器、API 等长期运行的进程）" onClick={() => toggleRight('services')}>
+              <Server size={16} />
+              {(nSvc > 0 || svcCrashed) && <i className={cx('mini-badge', svcCrashed ? 'bad' : 'live')}>{svcCrashed ? '!' : nSvc}</i>}
+            </button>
             <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'changes' && 'on')} title="改动" onClick={() => toggleRight('changes')}>
               <FilePen size={16} />
               {nChanges > 0 && <i className="mini-badge">{nChanges}</i>}
@@ -218,6 +227,7 @@ export function TaskView() {
 
         <div className="dock">
           <div className="column">
+            <ServicePills cwd={task.cwd} />
             <PendingCards key={task.id} taskId={task.id} cwd={task.cwd} />
             <Composer
               draftKey={task.id}

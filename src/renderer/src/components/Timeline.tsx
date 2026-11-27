@@ -17,6 +17,7 @@ import {
   ListChecks,
   MessageCircleQuestion,
   Search,
+  Server,
   SquareTerminal,
   Wrench,
   X
@@ -26,6 +27,7 @@ import { resolveIn } from '@shared/files'
 import { DiffView, Markdown, diffStat } from './Markdown'
 import { Spinner } from './ui'
 import { FileChip, ImageCard, OutputsBlock, isIntercepted, segmentFiles, useStats } from './Files'
+import { findServiceIn } from './Services'
 import { useStore } from '../store'
 import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
 
@@ -53,7 +55,13 @@ const META: Record<string, { icon: ReactNode; verb: string }> = {
   EnterPlanMode: { icon: <ClipboardList size={14} />, verb: '进入计划模式' },
   AskUserQuestion: { icon: <MessageCircleQuestion size={14} />, verb: '向你提问' },
   Skill: { icon: <Wrench size={14} />, verb: '使用技能' },
-  mcp__deskcode__show_file: { icon: <Eye size={14} />, verb: '展示文件' }
+  mcp__deskcode__show_file: { icon: <Eye size={14} />, verb: '展示文件' },
+  mcp__deskcode__service_list: { icon: <Server size={14} />, verb: '查看服务' },
+  mcp__deskcode__service_logs: { icon: <Server size={14} />, verb: '读取服务输出' },
+  mcp__deskcode__service_add: { icon: <Server size={14} />, verb: '添加服务' },
+  mcp__deskcode__service_start: { icon: <Server size={14} />, verb: '启动服务' },
+  mcp__deskcode__service_stop: { icon: <Server size={14} />, verb: '停止服务' },
+  mcp__deskcode__service_restart: { icon: <Server size={14} />, verb: '重启服务' }
 }
 
 function metaOf(name: string) {
@@ -103,6 +111,15 @@ export function targetOf(t: { name: string; input: any }, cwd?: string): string 
       return i.questions?.[0]?.question ?? ''
     case 'mcp__deskcode__show_file':
       return i.title || shortPath(i.path, cwd)
+    case 'mcp__deskcode__service_add':
+      return [i.name, i.command].filter(Boolean).join(' · ')
+    case 'mcp__deskcode__service_list':
+      return ''
+    case 'mcp__deskcode__service_logs':
+    case 'mcp__deskcode__service_start':
+    case 'mcp__deskcode__service_stop':
+    case 'mcp__deskcode__service_restart':
+      return i.service ?? ''
     default: {
       const first = Object.values(i).find((v) => typeof v === 'string') as string | undefined
       return first ? first.slice(0, 80) : ''
@@ -117,6 +134,37 @@ function Result({ text, error }: { text?: string; error?: boolean }) {
   const clean = text.replace(/<\/?tool_use_error>/g, '').trim()
   return <pre className={cx('out', error && 'err')}>{clip(clean)}</pre>
 }
+
+/** 跳到右侧“服务”面板里的那一项（服务或 Claude 的后台命令） */
+function OpenInServices({ id, label = '在服务面板查看' }: { id?: string; label?: string }) {
+  const open = useStore((s) => s.openServices)
+  return (
+    <button className="btn sm svc-jump" onClick={() => open(id)}>
+      <Server size={13} /> {label}
+    </button>
+  )
+}
+
+function ServiceToolBody({ t, cwd }: { t: Tool; cwd?: string }) {
+  const i = t.input ?? {}
+  const services = useStore((s) => s.services)
+  const ref = t.name === 'mcp__deskcode__service_add' ? i.name : i.service
+  const v = findServiceIn(services, cwd, typeof ref === 'string' ? ref : undefined)
+  return (
+    <>
+      {t.name === 'mcp__deskcode__service_add' && i.command && (
+        <pre className="term">
+          <span className="prompt">$ </span>
+          {i.command}
+        </pre>
+      )}
+      <Result text={t.result} error={t.status === 'error'} />
+      {(v || t.name === 'mcp__deskcode__service_list') && <OpenInServices id={v?.id} />}
+    </>
+  )
+}
+
+const bgIdOf = (t: Tool) => (t.input?.run_in_background ? /running in background with ID:\s*([\w-]+)/i.exec(t.result ?? '')?.[1] : undefined)
 
 function Todos({ todos }: { todos: { content: string; status: string; activeForm?: string }[] }) {
   return (
@@ -159,8 +207,16 @@ function Body({ t, cwd }: { t: Tool; cwd?: string }) {
   switch (t.name) {
     case 'mcp__deskcode__show_file':
       return typeof i.path === 'string' ? <ShownFile path={i.path} cwd={cwd} /> : null
+    case 'mcp__deskcode__service_list':
+    case 'mcp__deskcode__service_logs':
+    case 'mcp__deskcode__service_add':
+    case 'mcp__deskcode__service_start':
+    case 'mcp__deskcode__service_stop':
+    case 'mcp__deskcode__service_restart':
+      return <ServiceToolBody t={t} cwd={cwd} />
     case 'Bash':
-    case 'PowerShell':
+    case 'PowerShell': {
+      const bg = bgIdOf(t)
       return (
         <>
           <pre className="term">
@@ -168,8 +224,10 @@ function Body({ t, cwd }: { t: Tool; cwd?: string }) {
             {i.command}
           </pre>
           <Result text={t.result} error={t.status === 'error'} />
+          {bg && <OpenInServices id={'bg:' + bg} label="在服务面板查看输出 / 停止" />}
         </>
       )
+    }
     case 'Edit':
       return (
         <>

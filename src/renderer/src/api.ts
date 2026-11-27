@@ -22,6 +22,7 @@ import type {
   TaskState,
   UpdateState
 } from '@shared/types'
+import type { BgTaskView, DetectedService, ServiceInput, ServiceLogLine, ServiceView } from '@shared/services'
 
 export interface AppInfo {
   version: string
@@ -52,6 +53,8 @@ export interface Events {
   'search:progress': { done: number; total: number }
   'search:indexed': { sessions: number }
   'ui:menu': string
+  'services:changed': { services: ServiceView[]; bg: BgTaskView[] }
+  'services:log': { id: string; runId?: string; lines: ServiceLogLine[] }
 }
 
 export type SaveResult = { ok: boolean; dest?: string; count?: number; error?: string }
@@ -122,7 +125,29 @@ export interface Api {
   git: { info(cwd: string): Promise<{ branch: string; dirty: number } | null> }
   notify: { list(): Promise<AppNotification[]>; read(id: string): Promise<void>; readAll(): Promise<void>; clear(): Promise<void> }
   oplog: { list(q: { taskId?: string; actor?: string; search?: string; limit?: number }): Promise<OpLogEntry[]>; export(): Promise<string | null> }
+  services: {
+    list(): Promise<{ services: ServiceView[]; bg: BgTaskView[] }>
+    add(p: ServiceInput & { project: string; origin?: 'user' | 'detected'; taskId?: string }): Promise<ServiceView>
+    update(id: string, p: Partial<ServiceInput>): Promise<ServiceView>
+    remove(id: string): Promise<void>
+    start(id: string, taskId?: string): Promise<ServiceView>
+    stop(id: string, taskId?: string): Promise<ServiceView | null>
+    restart(id: string, taskId?: string): Promise<ServiceView>
+    input(id: string, text: string): Promise<boolean>
+    interrupt(id: string): Promise<'sent' | 'stopped' | 'none'>
+    logs(id: string, runId?: string): Promise<{ runId?: string; lines: ServiceLogLine[] }>
+    logText(id: string, runId?: string, errorsOnly?: boolean): Promise<string>
+    watch(ids: string[]): Promise<void>
+    detect(cwd: string): Promise<DetectedService[]>
+    bgStop(id: string): Promise<boolean>
+    saveLog(id: string, runId?: string, errorsOnly?: boolean): Promise<string | null>
+    openLogDir(id: string): Promise<void>
+    openUrl(url: string, inApp?: boolean): Promise<void>
+  }
   on<K extends keyof Events>(ch: K, cb: (p: Events[K]) => void): () => void
 }
 
 export const api: Api = (window as any).api
+
+/** IPC 抛出的错误去掉 “Error invoking remote method …: Error:” 前缀 */
+export const errMsg = (e: any) => String(e?.message ?? e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')

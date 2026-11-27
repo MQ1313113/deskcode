@@ -97,6 +97,25 @@ const api = {
     list: (q: any) => invoke('oplog:list', q),
     export: () => invoke('oplog:export')
   },
+  services: {
+    list: () => invoke('services:list'),
+    add: (p: any) => invoke('services:add', p),
+    update: (id: string, p: any) => invoke('services:update', id, p),
+    remove: (id: string) => invoke('services:remove', id),
+    start: (id: string, taskId?: string) => invoke('services:start', id, taskId),
+    stop: (id: string, taskId?: string) => invoke('services:stop', id, taskId),
+    restart: (id: string, taskId?: string) => invoke('services:restart', id, taskId),
+    input: (id: string, text: string) => invoke('services:input', id, text),
+    interrupt: (id: string) => invoke('services:interrupt', id),
+    logs: (id: string, runId?: string) => invoke('services:logs', id, runId),
+    logText: (id: string, runId?: string, errorsOnly?: boolean) => invoke('services:logText', id, runId, errorsOnly),
+    watch: (ids: string[]) => invoke('services:watch', ids),
+    detect: (cwd: string) => invoke('services:detect', cwd),
+    bgStop: (id: string) => invoke('services:bgStop', id),
+    saveLog: (id: string, runId?: string, errorsOnly?: boolean) => invoke('services:saveLog', id, runId, errorsOnly),
+    openLogDir: (id: string) => invoke('services:openLogDir', id),
+    openUrl: (url: string, inApp?: boolean) => invoke('services:openUrl', url, inApp)
+  },
   on
 }
 

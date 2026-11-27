@@ -10,6 +10,12 @@ export function relTime(ts: number): string {
   return `${Math.round(d / (86_400_000 * 365))} 年`
 }
 
+/** “3 分钟前”；不足一分钟就是“刚刚” */
+export function ago(ts: number): string {
+  const r = relTime(ts)
+  return r === '刚刚' ? r : `${r}前`
+}
+
 export function fmtTime(ts: number): string {
   const d = new Date(ts)
   const p = (n: number) => String(n).padStart(2, '0')
@@ -161,7 +167,26 @@ const ACTIONS: Record<string, string> = {
   'file.copy': '复制文件',
   'file.share.wechat': '分享到微信',
   'file.share.feishu': '分享到飞书',
-  'file.share.system': '系统分享'
+  'file.share.system': '系统分享',
+  'app.quit.cancel': '取消退出',
+  'service.add': '添加服务',
+  'service.update': '修改服务',
+  'service.remove': '删除服务',
+  'service.start': '启动服务',
+  'service.ready': '服务已就绪',
+  'service.stop': '停止服务',
+  'service.stopped': '服务已停止',
+  'service.crash': '服务异常退出',
+  'service.exit': '服务已退出',
+  'service.restart': '重启服务',
+  'service.input': '向服务输入',
+  'service.interrupt': '向服务发送 Ctrl+C',
+  'service.keep': '退出时保持服务运行',
+  'service.adopt': '重新接管服务',
+  'service.saveLog': '保存服务日志',
+  'service.bg.start': '后台命令开始',
+  'service.bg.end': '后台命令结束',
+  'service.bg.stop': '停止后台命令'
 }
 
 export function actionLabel(a: string): string {

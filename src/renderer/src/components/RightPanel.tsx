@@ -8,6 +8,9 @@ import { actionLabel, cx, fmtTime, shortPath } from '../utils'
 import { DiffView, diffStat } from './Markdown'
 import { Spinner } from './ui'
 import { FilesTab } from './Files'
+import { ServicesTab } from './Services'
+import { projectServices } from '../store'
+import { isLive } from '@shared/services'
 
 function Changes({ items, cwd }: { items: TItem[]; cwd: string }) {
   const changes = useMemo(() => collectFileChanges(items), [items])
@@ -103,14 +106,17 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
   const tab = useStore((s) => s.rightTab)
   const toggle = useStore((s) => s.toggleRight)
   const nChanges = useMemo(() => collectFileChanges(items).length, [items])
+  const services = useStore((s) => s.services)
+  const nSvc = useMemo(() => projectServices(services, cwd).filter((v) => isLive(v.run.status)).length, [services, cwd])
   const tabs: { id: RightTab; label: string; n?: number }[] = [
+    { id: 'services', label: '服务', n: nSvc },
     { id: 'changes', label: '改动', n: nChanges },
     { id: 'files', label: '文件' },
     { id: 'plan', label: '进度' },
     { id: 'activity', label: '记录' }
   ]
   return (
-    <aside className="right-panel">
+    <aside className={cx('right-panel', tab === 'services' && 'wide')}>
       <div className="right-head">
         <div className="tabs">
           {tabs.map((t) => (
@@ -124,7 +130,8 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
           <X size={15} />
         </button>
       </div>
-      <div className="right-body">
+      <div className={cx('right-body', tab === 'services' && 'fill')}>
+        {tab === 'services' && <ServicesTab taskId={taskId} cwd={cwd} />}
         {tab === 'changes' && <Changes items={items} cwd={cwd} />}
         {tab === 'files' && <FilesTab taskId={taskId} items={items} cwd={cwd} />}
         {tab === 'plan' && <Plan items={items} />}

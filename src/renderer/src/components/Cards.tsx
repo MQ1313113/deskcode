@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, ShieldAlert } from 'lucide-react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, Play, Server, ShieldAlert } from 'lucide-react'
 import type { PermissionRequestInfo } from '@shared/types'
+import { envToText, readyFromToolInput, readyLabel } from '@shared/services'
 import { DiffView, Markdown } from './Markdown'
 import { targetOf } from './Timeline'
+import { StatusBadge, findServiceIn } from './Services'
 import { useStore } from '../store'
 import { cx, shortPath } from '../utils'
+
+export const SVC_ADD = 'mcp__deskcode__service_add'
 
 const VERB: Record<string, string> = {
   Bash: '运行命令',
@@ -19,12 +23,47 @@ const VERB: Record<string, string> = {
   WebFetch: '访问网页',
   WebSearch: '联网搜索',
   Task: '启动子任务',
-  Agent: '启动子任务'
+  Agent: '启动子任务',
+  mcp__deskcode__service_add: '添加服务',
+  mcp__deskcode__service_start: '启动服务',
+  mcp__deskcode__service_stop: '停止服务',
+  mcp__deskcode__service_restart: '重启服务',
+  mcp__deskcode__service_list: '查看服务列表',
+  mcp__deskcode__service_logs: '读取服务输出'
+}
+
+/** 卡片里展示 Claude 要操作的那个服务（启动 / 停止 / 重启） */
+function ServiceRefPreview({ name, cwd }: { name?: string; cwd?: string }) {
+  const services = useStore((s) => s.services)
+  const v = findServiceIn(services, cwd, name)
+  if (!v)
+    return (
+      <div className="perm-path">
+        <Server size={13} /> {name || '（未指定服务）'}
+      </div>
+    )
+  return (
+    <div className="svc-ref">
+      <div className="svc-ref-top">
+        <Server size={13} />
+        <b>{v.name}</b>
+        <StatusBadge v={v} />
+      </div>
+      <pre className="term">
+        <span className="prompt">$ </span>
+        {v.command}
+      </pre>
+    </div>
+  )
 }
 
 function Preview({ req, cwd }: { req: PermissionRequestInfo; cwd?: string }) {
   const i = req.input ?? {}
   switch (req.toolName) {
+    case 'mcp__deskcode__service_start':
+    case 'mcp__deskcode__service_stop':
+    case 'mcp__deskcode__service_restart':
+      return <ServiceRefPreview name={i.service} cwd={cwd} />
     case 'Bash':
     case 'PowerShell':
       return (
@@ -157,6 +196,90 @@ export function PermissionCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
               本会话内始终允许
             </button>
           )}
+          <button className="btn ghost" onClick={() => setDenying(true)}>
+            拒绝
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Claude 想把一个长期运行的进程加入服务面板：添加并启动 / 只添加，不启动 / 拒绝 */
+export function ServiceAddCard({ req, cwd }: { req: PermissionRequestInfo; cwd?: string }) {
+  const respond = useStore((s) => s.respondPerm)
+  const home = useStore((s) => s.app.home)
+  const [denying, setDenying] = useState(false)
+  const [reason, setReason] = useState('')
+  const i = req.input ?? {}
+  const env = i.env && typeof i.env === 'object' ? envToText(i.env) : typeof i.env === 'string' ? i.env : ''
+  const dir = i.cwd ? shortPath(String(i.cwd), cwd) : cwd ? shortPath(cwd, home) : '项目目录'
+  const replaces = i.replaces && typeof i.replaces === 'object' ? (i.replaces as { id?: string; command?: string }) : undefined
+  const deny = () => void respond(req.requestId, { behavior: 'deny', message: reason.trim() || undefined })
+  return (
+    <div className="ask-card perm svc-add">
+      <div className="ask-head">
+        <Server size={16} />
+        <b>{replaces ? 'Claude 想更新服务' : 'Claude 想添加服务'}</b>
+        <span className="ask-tag">需要你确认</span>
+      </div>
+      <AskBody>
+        <div className="svc-add-grid">
+          <span>名称</span>
+          <b>{i.name || '（未命名）'}</b>
+          <span>命令</span>
+          <pre className="term">
+            <span className="prompt">$ </span>
+            {i.command}
+          </pre>
+          {replaces?.command && replaces.command !== i.command && (
+            <>
+              <span>原命令</span>
+              <code className="svc-old">{replaces.command}</code>
+            </>
+          )}
+          <span>目录</span>
+          <code>{dir}</code>
+          <span>就绪判断</span>
+          <span>{readyLabel(readyFromToolInput(i))}</span>
+          {env && (
+            <>
+              <span>环境变量</span>
+              <pre className="out">{env}</pre>
+            </>
+          )}
+        </div>
+        <div className="perm-note">{replaces ? '同名服务已存在，确认后会用新命令替换它（正在运行的会重启）。' : '添加后会出现在右侧“服务”面板，之后可以一键启动、停止、查看输出，不必再通过对话。'}</div>
+      </AskBody>
+      {denying ? (
+        <div className="ask-foot col">
+          <input
+            autoFocus
+            className="input"
+            placeholder="告诉 Claude 为什么拒绝，或让它换个做法（可留空）"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) deny()
+            }}
+          />
+          <div className="row">
+            <button className="btn danger" onClick={deny}>
+              确认拒绝
+            </button>
+            <button className="btn ghost" onClick={() => setDenying(false)}>
+              返回
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="ask-foot">
+          <button className="btn primary" onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: true } })}>
+            <Play size={13} /> {replaces ? '更新并启动' : '添加并启动'}
+          </button>
+          <button className="btn" onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: false } })}>
+            {replaces ? '只更新，不启动' : '只添加，不启动'}
+          </button>
           <button className="btn ghost" onClick={() => setDenying(true)}>
             拒绝
           </button>
@@ -341,7 +464,8 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
   const perms = allPerms.filter((p) => p.taskId === taskId)
   const n = perms.length
   // 只有“命令 / 文件操作”这类审批可以批量处理；提问和计划必须逐个回答
-  const batchable = perms.filter((p) => p.toolName !== 'AskUserQuestion' && p.toolName !== 'ExitPlanMode')
+  // 添加服务需要选“添加并启动 / 只添加”，也不参与批量
+  const batchable = perms.filter((p) => p.toolName !== 'AskUserQuestion' && p.toolName !== 'ExitPlanMode' && p.toolName !== SVC_ADD)
   const [armed, setArmed] = useState(false)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [dir, setDir] = useState<'l' | 'r'>('r')
@@ -439,7 +563,15 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
       <div className={cx('stack', `behind-${behind}`)} data-dir={dir}>
         {perms.map((p, i) => (
           <div key={p.requestId} className={cx('stack-card', i === idx && 'active')} hidden={i !== idx}>
-            {p.toolName === 'AskUserQuestion' ? <QuestionCard req={p} /> : p.toolName === 'ExitPlanMode' ? <PlanCard req={p} /> : <PermissionCard req={p} cwd={cwd} />}
+            {p.toolName === 'AskUserQuestion' ? (
+              <QuestionCard req={p} />
+            ) : p.toolName === 'ExitPlanMode' ? (
+              <PlanCard req={p} />
+            ) : p.toolName === SVC_ADD ? (
+              <ServiceAddCard req={p} cwd={cwd} />
+            ) : (
+              <PermissionCard req={p} cwd={cwd} />
+            )}
           </div>
         ))}
       </div>

@@ -96,6 +96,13 @@ export function summarizeToolInput(name: string, input: any): string {
       return String(input.url ?? '')
     case 'WebSearch':
       return String(input.query ?? '')
+    case 'mcp__deskcode__service_start':
+    case 'mcp__deskcode__service_stop':
+    case 'mcp__deskcode__service_restart':
+    case 'mcp__deskcode__service_logs':
+      return String(input.service ?? '')
+    case 'mcp__deskcode__service_add':
+      return `${String(input.name ?? '')} · ${String(input.command ?? '')}`.slice(0, 300)
     default:
       try {
         return JSON.stringify(input).slice(0, 200)

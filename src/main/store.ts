@@ -194,5 +194,18 @@ export function resolveTaskNotifications(taskId: string, kinds: AppNotification[
   }
   if (changed) notifFile.save()
 }
+/** 按关联对象处理掉强提醒（例如服务重新启动后，之前的“异常退出”提醒就算处理过了） */
+export function resolveNotificationsByRef(ref: string): boolean {
+  let changed = false
+  for (const n of notifFile.data) {
+    if (n.ref === ref && !n.handled && n.level === 'strong') {
+      n.handled = true
+      n.read = true
+      changed = true
+    }
+  }
+  if (changed) notifFile.save()
+  return changed
+}
 
 export { dataDir }

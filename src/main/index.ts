@@ -11,7 +11,10 @@ import { cancelLogin, checkEnv, installClaude, installGit, openInTerminal, start
 import { findClaude, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
 import * as files from './files'
 import { initSearch, search, searchStats } from './search'
+import * as services from './services'
+import { detectServices } from './detect'
 import type { EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
+import type { ServiceInput } from '@shared/services'
 
 if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
 app.setName('DeskCode')
@@ -391,6 +394,87 @@ function registerIpc() {
     return r.filePath
   })
   onOpLog((e) => emit('oplog:new', e))
+
+  // 服务面板
+  h('services:list', () => ({ services: services.listServices(), bg: services.listBgTasks() }))
+  h('services:add', (p: ServiceInput & { project: string; origin?: 'user' | 'detected'; taskId?: string }) => services.addService({ ...p, origin: p.origin ?? 'user' }, 'user'))
+  h('services:update', (id: string, p: Partial<ServiceInput>) => services.updateService(id, p, 'user'))
+  h('services:remove', (id: string) => services.removeService(id))
+  h('services:start', (id: string, taskId?: string) => services.startService(id, 'user', taskId))
+  h('services:stop', (id: string, taskId?: string) => services.stopService(id, 'user', false, taskId))
+  h('services:restart', (id: string, taskId?: string) => services.restartService(id, 'user', taskId))
+  h('services:input', (id: string, text: string) => services.sendInput(id, text))
+  h('services:interrupt', (id: string) => services.interruptService(id))
+  h('services:logs', (id: string, runId?: string) => services.getLogs(id, runId))
+  h('services:logText', (id: string, runId?: string, errorsOnly?: boolean) => services.logText(id, runId, !!errorsOnly))
+  h('services:watch', (ids: string[]) => services.setWatched(Array.isArray(ids) ? ids : []))
+  h('services:detect', (cwd: string) => detectServices(cwd))
+  h('services:bgStop', (id: string) => services.stopBgTask(id))
+  h('services:saveLog', async (id: string, runId?: string, errorsOnly?: boolean) => {
+    const def = services.getService(id.startsWith('bg:') ? '' : id)
+    const name = (def?.name ?? (id.startsWith('bg:') ? '后台命令' : 'service')).replace(/[\\/:*?"<>|\s]+/g, '-')
+    const r = await dialog.showSaveDialog(win!, { title: '保存日志', defaultPath: `${name}-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}${errorsOnly ? '-errors' : ''}.log`, filters: [{ name: '日志', extensions: ['log', 'txt'] }] })
+    if (r.canceled || !r.filePath) return null
+    writeFileSync(r.filePath, services.logText(id, runId, !!errorsOnly) + '\n', 'utf8')
+    oplog('user', 'service.saveLog', { cwd: def?.cwd, detail: `${def?.name ?? id} → ${r.filePath}` })
+    return r.filePath
+  })
+  h('services:openLogDir', (id: string) => {
+    const d = services.logDirOf(id)
+    void shell.openPath(d)
+  })
+  h('services:openUrl', (url: string, inApp?: boolean) => {
+    if (!/^https?:\/\//.test(url)) return
+    if (!inApp) return void shell.openExternal(url)
+    const w = new BrowserWindow({ width: 1200, height: 820, title: url, backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff', autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } })
+    w.webContents.setWindowOpenHandler(({ url: u }) => {
+      if (/^https?:\/\//.test(u)) shell.openExternal(u)
+      return { action: 'deny' }
+    })
+    void w.loadURL(url)
+  })
+}
+
+// ---------- 退出时还有服务在运行 ----------
+let quitReady = false
+let quitAsking = false
+async function quitWithServices(live: ReturnType<typeof services.liveServices>) {
+  if (quitAsking) return
+  quitAsking = true
+  try {
+    let mode = store.getSettings().servicesOnQuit ?? 'ask'
+    const updating = getUpdateState().status === 'installing'
+    if (mode === 'ask') {
+      if (win && !win.isDestroyed()) win.show()
+      const buttons = updating ? ['停止服务并退出', '保持运行并退出'] : ['停止服务并退出', '保持运行并退出', '取消']
+      const opts = {
+        type: 'question' as const,
+        buttons,
+        defaultId: 0,
+        cancelId: updating ? 1 : 2,
+        noLink: true,
+        title: 'DeskCode',
+        message: `还有 ${live.length} 个服务在运行`,
+        detail: live.slice(0, 8).map((s) => `· ${s.name}${s.run.pid ? `（PID ${s.run.pid}）` : ''}`).join('\n') + (live.length > 8 ? `\n…等 ${live.length} 个` : '') + '\n\n选择“保持运行”，退出 DeskCode 后服务会继续运行，下次打开时自动接管。',
+        checkboxLabel: '记住我的选择（可在设置里修改）',
+        checkboxChecked: false
+      }
+      const r = win && !win.isDestroyed() ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+      if (!updating && r.response === 2) {
+        oplog('user', 'app.quit.cancel', { detail: `${live.length} 个服务在运行` })
+        if (BrowserWindow.getAllWindows().length === 0) createWindow()
+        return
+      }
+      mode = r.response === 0 ? 'stop' : 'keep'
+      if (r.checkboxChecked) store.patchSettings({ servicesOnQuit: mode })
+    }
+    if (mode === 'stop') await Promise.race([services.stopAll(), new Promise((res) => setTimeout(res, 12_000))])
+    else services.detachAll()
+    quitReady = true
+    app.quit()
+  } finally {
+    quitAsking = false
+  }
 }
 
 const gotLock = app.requestSingleInstanceLock()
@@ -411,6 +495,7 @@ if (!gotLock) {
     files.installFileProtocol()
     engine.setEmitter(emit)
     initNotify(() => win, emit)
+    services.initServices(emit)
     initUpdater({ emit, getWin: () => win })
     initSearch(emit)
     registerIpc()
@@ -430,9 +515,22 @@ if (!gotLock) {
     if (process.platform !== 'darwin') app.quit()
   })
 
-  app.on('before-quit', () => {
+  let quitDone = false
+  app.on('before-quit', (e) => {
+    if (!quitReady) {
+      const live = services.liveServices()
+      if (live.length) {
+        e.preventDefault()
+        void quitWithServices(live)
+        return
+      }
+    }
+    // 关窗口后 window-all-closed 还会再触发一次 app.quit()，收尾只做一次
+    if (quitDone) return
+    quitDone = true
     oplog('system', 'app.quit')
     engine.shutdownAll()
+    services.flushServices()
     store.flushStore()
   })
 }

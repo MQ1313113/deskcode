@@ -5,7 +5,7 @@ import { baseNameOf, kindOf } from '@shared/files'
 import { api } from '../api'
 import { useStore } from '../store'
 import { collectRanges, clearHighlight, scrollRangeIntoView, setHighlight, tokensOf } from '../highlight'
-import { cx, fmtTime, relTime } from '../utils'
+import { ago, cx, fmtTime, relTime } from '../utils'
 import { KindBadge } from './Files'
 import { Select, Spinner } from './ui'
 
@@ -84,7 +84,7 @@ const shortTime = (ts: number) => {
   const d = Date.now() - ts
   if (d < 86_400_000 && new Date(ts).getDate() === new Date().getDate()) return `今天 ${fmtTime(ts).slice(11, 16)}`
   if (d < 2 * 86_400_000) return `昨天 ${fmtTime(ts).slice(11, 16)}`
-  return relTime(ts) + '前'
+  return ago(ts)
 }
 
 export function SearchPalette() {

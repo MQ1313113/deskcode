@@ -17,11 +17,20 @@ import {
   type TaskListItem,
   type UpdateState
 } from '@shared/types'
-import { api, type AppInfo, type SettingsPatch } from './api'
+import { api, errMsg, type AppInfo, type SettingsPatch } from './api'
+import { STATUS_LABEL, projectKey, type BgTaskView, type ServiceView } from '@shared/services'
 import { beep, baseName } from './utils'
 
 export type View = 'new' | 'task' | 'inbox' | 'oplog'
-export type RightTab = 'changes' | 'files' | 'plan' | 'activity'
+export type RightTab = 'services' | 'changes' | 'files' | 'plan' | 'activity'
+
+/** 服务的添加 / 编辑对话框 */
+export interface SvcEditState {
+  id?: string // 有 id 为编辑
+  initial?: Partial<{ name: string; command: string; cwd: string; envText: string; readyKind: 'port' | 'log' | 'delay' | 'none'; port: string; pattern: string; delay: string }>
+  origin?: 'user' | 'detected'
+  project: string
+}
 
 /** 右侧预览窗格：list 为可用「上一个 / 下一个」切换的文件 */
 export interface PreviewState {
@@ -95,6 +104,12 @@ interface State {
   changelogOpen: boolean
   settingsSection: string | null
 
+  services: ServiceView[]
+  bgTasks: BgTaskView[]
+  svcSel: string | null // 服务页里展开控制台的服务（bg: 开头为 Claude 的后台命令）
+  svcEdit: SvcEditState | null
+  svcDetect: string | null // 正在识别服务的项目目录
+
   init(): Promise<void>
   refreshTasks(): Promise<void>
   refreshProjects(): Promise<void>
@@ -122,6 +137,9 @@ interface State {
   jumpTo(t: Omit<JumpTarget, 'seq'>): Promise<void>
   openSettings(section?: string): void
   openSearch(q?: string): void
+  openServices(id?: string | null): void
+  svcAction(id: string, act: 'start' | 'stop' | 'restart'): Promise<void>
+  askClaudeAboutService(id: string, opts?: { errorsOnly?: boolean; taskId?: string }): Promise<void>
 }
 
 // 时间线构建器放在 store 之外（体量大、更新频繁），仅把 items 同步进 store
@@ -203,6 +221,12 @@ export const useStore = create<State>((set, get) => ({
   changelogOpen: false,
   settingsSection: null,
 
+  services: [],
+  bgTasks: [],
+  svcSel: null,
+  svcEdit: null,
+  svcDetect: null,
+
   async init() {
     if (inited) return
     inited = true
@@ -246,7 +270,10 @@ export const useStore = create<State>((set, get) => ({
     api.on('notify:open', ({ taskId, id }) => {
       const n = get().notifs.find((x) => x.id === id)
       if (n?.ref?.startsWith('update:')) set({ updateOpen: true })
-      else if (taskId) void get().openTask(taskId)
+      else if (n?.ref?.startsWith('service:')) {
+        const sid = n.ref.slice(8)
+        void (taskId ? get().openTask(taskId) : Promise.resolve()).then(() => get().openServices(sid))
+      } else if (taskId) void get().openTask(taskId)
       else get().setView('inbox')
     })
     // 版本校验与更新
@@ -282,9 +309,12 @@ export const useStore = create<State>((set, get) => ({
       else if (cmd === 'find' && s.view === 'task') set({ findOpen: true })
     })
 
+    // 服务面板
+    api.on('services:changed', ({ services, bg }) => set({ services, bgTasks: bg }))
+
     // ---- 初始数据 ----
-    const [perms, notifs, commands] = await Promise.all([api.tasks.pending(), api.notify.list(), api.tasks.commands()])
-    set({ perms, notifs: notifs.slice().sort((a, b) => b.ts - a.ts), commands })
+    const [perms, notifs, commands, svc] = await Promise.all([api.tasks.pending(), api.notify.list(), api.tasks.commands(), api.services.list()])
+    set({ perms, notifs: notifs.slice().sort((a, b) => b.ts - a.ts), commands, services: svc.services, bgTasks: svc.bg })
     await Promise.all([get().refreshTasks(), get().refreshProjects()])
     const proj = get().projects
     if (proj.length && !get().draft.cwd) set((s) => ({ draft: { ...s.draft, cwd: proj[0].path } }))
@@ -540,6 +570,50 @@ export const useStore = create<State>((set, get) => ({
 
   openSearch(q) {
     set({ paletteOpen: true, paletteQ: q ?? '' })
+  },
+
+  openServices(id) {
+    set((s) => ({ preview: null, previewFull: false, rightOpen: true, rightTab: 'services', svcSel: id === undefined ? s.svcSel : id }))
+  },
+
+  async svcAction(id, act) {
+    const taskId = get().activeId ?? undefined
+    try {
+      if (act === 'start') await api.services.start(id, taskId)
+      else if (act === 'stop') await api.services.stop(id, taskId)
+      else await api.services.restart(id, taskId)
+    } catch (e) {
+      get().toast(errMsg(e))
+    }
+  },
+
+  /** 把服务最近的输出发到会话里，让 Claude 分析 */
+  async askClaudeAboutService(id, opts) {
+    const s = get()
+    const isBg = id.startsWith('bg:')
+    const svc = isBg ? undefined : s.services.find((x) => x.id === id)
+    const bg = isBg ? s.bgTasks.find((x) => 'bg:' + x.id === id) : undefined
+    if (!svc && !bg) return s.toast('服务不存在')
+    // 目标会话：指定的 → 当前打开的同项目会话 → 该项目最近的会话
+    const proj = svc?.project ?? bg!.project
+    let taskId = opts?.taskId
+    const cur = s.view === 'task' ? s.tasks.find((t) => t.id === s.activeId) : undefined
+    if (!taskId && cur && projectKey(cur.cwd) === proj) taskId = cur.id
+    if (!taskId && bg) taskId = bg.taskId
+    if (!taskId) taskId = s.tasks.filter((t) => projectKey(t.cwd) === proj).sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id
+    if (!taskId) return s.toast('这个项目还没有会话，先新建一个任务再发送')
+    const { lines } = await api.services.logs(id)
+    const pick = lines.filter((l) => !opts?.errorsOnly || l.lv === 'error' || l.lv === 'warn').slice(opts?.errorsOnly ? -60 : -80)
+    const body = pick.map((l) => (l.s === 'in' ? '> ' : l.s === 'sys' ? '# ' : '') + l.text).join('\n')
+    let head: string
+    if (svc) {
+      const r = svc.run
+      const st = r.status === 'crashed' || r.status === 'exited' ? `${STATUS_LABEL[r.status]}（${r.signal ? '信号 ' + r.signal : '退出码 ' + (r.exitCode ?? '未知')}）` : STATUS_LABEL[r.status]
+      head = `服务「${svc.name}」当前状态：${st}。\n命令：\`${svc.command}\`\n目录：${svc.cwd}`
+    } else head = `后台命令：\`${bg!.command || bg!.description}\`（${bg!.status === 'running' ? '运行中' : '已结束'}）`
+    const text = `${head}\n\n下面是最近 ${pick.length} 行${opts?.errorsOnly ? '错误 / 警告' : ''}输出，请帮我分析原因，需要的话直接修复：\n\n\`\`\`text\n${body || '（没有输出）'}\n\`\`\``
+    if (s.activeId !== taskId || s.view !== 'task') await get().openTask(taskId)
+    await get().sendMessage(text, [])
   }
 }))
 
@@ -547,3 +621,6 @@ export const useStore = create<State>((set, get) => ({
 export const selectActiveTask = (s: State) => s.tasks.find((t) => t.id === s.activeId) ?? null
 export const projectNameOf = (cwd: string) => baseName(cwd)
 export const EMPTY_ITEMS: TItem[] = []
+
+/** 当前任务所在项目的服务 */
+export const projectServices = (services: ServiceView[], cwd?: string) => (cwd ? services.filter((x) => x.project === projectKey(cwd)) : [])

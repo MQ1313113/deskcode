@@ -25,6 +25,8 @@ export interface Settings {
   updateTokenEnc: string // 私有仓库用的只读 Token（加密保存，可选）
   updateMirror: string // 下载加速前缀（可选），例如 https://ghfast.top/
   skippedVersion: string // 用户选择“跳过此版本”
+  // —— 服务面板 ——
+  servicesOnQuit: 'ask' | 'stop' | 'keep' // 退出时还有服务在运行：每次询问 / 全部停止 / 保持运行
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -46,7 +48,8 @@ export const DEFAULT_SETTINGS: Settings = {
   updateRepo: '',
   updateTokenEnc: '',
   updateMirror: '',
-  skippedVersion: ''
+  skippedVersion: '',
+  servicesOnQuit: 'ask'
 }
 
 /** 每个任务（= 一个 Claude Code 会话）在客户端侧的元数据 */
@@ -98,14 +101,14 @@ export type PermissionDecision =
 export interface AppNotification {
   id: string
   ts: number
-  kind: 'approval' | 'question' | 'done' | 'error' | 'system'
+  kind: 'approval' | 'question' | 'done' | 'error' | 'system' | 'service'
   level: 'strong' | 'normal'
   taskId?: string
   title: string
   body: string
   read: boolean
   handled?: boolean // 强提醒类事项是否已处理
-  ref?: string // 关联的审批请求 id
+  ref?: string // 关联的审批请求 id；服务通知为 service:<服务 id>
 }
 
 export interface OpLogEntry {

@@ -9,6 +9,8 @@ import { oplog, summarizeToolInput } from './oplog'
 import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, touchProject, upsertTaskMeta } from './store'
 import { notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
+import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
+import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools } from './serviceTools'
 import { PREVIEW_MARK, baseNameOf, resolveIn } from '@shared/files'
 import type { ImageAttachment, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
 
@@ -80,11 +82,25 @@ interface Runtime {
   commands: SlashCommandInfo[]
   turnStart: number // 本轮开始时间（用于扫描本轮产出的文件）
   turnFiles: Set<string> // 本轮通过写入 / 编辑工具改动的文件
+  bgCmds: Map<string, { command: string; description: string }> // 后台运行的 Bash：tool_use_id → 命令
+  toolIds: Map<string, string[]> // 工具名 + 参数 → tool_use_id（工具内确认卡片关联到时间线）
 }
 
 const runtimes = new Map<string, Runtime>()
 let lastCommands: SlashCommandInfo[] = []
 export const getKnownCommands = () => lastCommands
+
+// 面板里点“停止”时，通过会话停止 Claude 的后台命令
+setBgStopper(async (taskId, bgId) => {
+  const rt = runtimes.get(taskId)
+  if (!rt) return false
+  try {
+    await rt.q.stopTask(bgId)
+    return true
+  } catch {
+    return false
+  }
+})
 
 function setState(rt: Runtime, state: TaskState) {
   if (rt.state === state) return
@@ -231,7 +247,8 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[]) {
 const DESK_PROMPT = [
   'You are running inside DeskCode, a desktop GUI client for Claude Code. The user reads your work in a chat window that has a built-in file previewer.',
   'Whenever you want the user to look at a file (an image or chart you generated, a PDF, an HTML page, Markdown, a spreadsheet, a Word/PowerPoint document, audio/video, or any other output file), call the mcp__deskcode__show_file tool with its path.',
-  'Do NOT run `open`, `xdg-open`, `start`, `explorer` or similar commands to launch external apps just to view a file; DeskCode intercepts those commands and shows the file in-app instead.'
+  'Do NOT run `open`, `xdg-open`, `start`, `explorer` or similar commands to launch external apps just to view a file; DeskCode intercepts those commands and shows the file in-app instead.',
+  SERVICE_PROMPT
 ].join('\n')
 
 
@@ -338,7 +355,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set() }
+  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map() }
 
   // DeskCode 自带的工具：在客户端里展示文件
   const deskServer = sdk.createSdkMcpServer({
@@ -356,7 +373,15 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
           return { content: [{ type: 'text', text: `The file is now open in the DeskCode previewer for the user: ${p}` }] }
         },
         { annotations: { readOnlyHint: true } }
-      )
+      ),
+      ...buildServiceTools(sdk, {
+        taskId,
+        cwd: () => rt.cwd,
+        confirm: (toolName, toolInput, signal) => {
+          const id = rt.toolIds.get(toolKey(toolName, toolInput))?.shift() ?? rt.toolIds.get(toolName)?.pop() ?? randomUUID()
+          return handleCanUse(rt, toolName, toolInput, { signal: signal ?? new AbortController().signal, toolUseID: id, forced: true })
+        }
+      })
     ]
   })
 
@@ -370,7 +395,8 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     systemPrompt: { type: 'preset', preset: 'claude_code', append: DESK_PROMPT },
     settingSources: ['user', 'project', 'local'],
     mcpServers: { deskcode: deskServer },
-    allowedTools: ['mcp__deskcode__show_file'],
+    // service_add 在工具内部自己弹确认卡片（任何权限模式下都要用户确认），所以这里放行，避免问两次
+    allowedTools: ['mcp__deskcode__show_file', ...SERVICE_READONLY, 'mcp__deskcode__service_add'],
     hooks: {
       PreToolUse: [
         {
@@ -423,6 +449,7 @@ async function consume(rt: Runtime) {
   for (const [, p] of rt.pending) p.resolve({ behavior: 'deny', message: '会话已结束' })
   rt.pending.clear()
   runtimes.delete(rt.taskId)
+  bgEndForTask(rt.taskId)
   if (failed) {
     const tail = rt.stderrTail.join('').trim().split('\n').slice(-6).join('\n')
     const msg = tail ? `${failed}\n${tail}` : failed
@@ -439,8 +466,85 @@ async function consume(rt: Runtime) {
 
 const titleOf = (id: string) => getTaskMeta(id)?.title || '任务'
 
+/** 工具内确认卡片关联到时间线上的 tool_use：按工具名 + 名称 + 命令匹配 */
+const toolKey = (name: string, i: Record<string, any>) => `${name}\n${String(i?.name ?? '')}\n${String(i?.command ?? '')}`
+
+/** 站内信 / 系统通知里“需要你确认：…”用的中文操作名 */
+const PERM_VERB: Record<string, string> = {
+  Bash: '运行命令',
+  Write: '写入文件',
+  Edit: '修改文件',
+  MultiEdit: '修改文件',
+  NotebookEdit: '修改笔记本',
+  WebFetch: '访问网页',
+  WebSearch: '搜索网络',
+  mcp__deskcode__service_start: '启动服务',
+  mcp__deskcode__service_stop: '停止服务',
+  mcp__deskcode__service_restart: '重启服务'
+}
+const BG_STATUS: Record<string, 'completed' | 'failed' | 'stopped'> = { completed: 'completed', failed: 'failed', stopped: 'stopped', killed: 'stopped', cancelled: 'stopped', canceled: 'stopped', error: 'failed' }
+
+/** Claude 的后台命令（Bash run_in_background / Ctrl+B 转入后台）→ 服务面板的“后台命令”区 */
+function trackBackground(rt: Runtime, msg: any) {
+  if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
+    for (const b of msg.message.content) {
+      if (b.type !== 'tool_use') continue
+      if (b.name === 'Bash' || b.name === 'PowerShell') rt.bgCmds.set(b.id, { command: String(b.input?.command ?? ''), description: String(b.input?.description ?? '') })
+      if (typeof b.name === 'string' && b.name.startsWith('mcp__deskcode__service_')) {
+        for (const key of [toolKey(b.name, b.input ?? {}), b.name]) {
+          const a = rt.toolIds.get(key) ?? []
+          a.push(b.id)
+          if (a.length > 20) a.shift()
+          rt.toolIds.set(key, a)
+        }
+      }
+    }
+    return
+  }
+  if (msg.type === 'user' && Array.isArray(msg.message?.content)) {
+    for (const b of msg.message.content) {
+      if (b.type !== 'tool_result') continue
+      const cmd = rt.bgCmds.get(b.tool_use_id)
+      if (!cmd) continue
+      const t = typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((c: any) => c?.text ?? '').join('\n') : ''
+      const m = /running in background with ID:\s*([\w-]+)/i.exec(t)
+      if (m) {
+        // 形如 “Output is being written to: /tmp/…/tasks/b1.output. You will be notified …”（整段在一行里；Windows 路径可能带空格）
+        const out = (/Output is being written to:\s*(.+?\.output)(?=[.\s]|$)/i.exec(t) ?? /Output is being written to:\s*(\S+?)\.?(?=\s|$)/i.exec(t))?.[1]?.trim()
+        bgUpsert({ id: m[1], taskId: rt.taskId, project: rt.cwd, command: cmd.command, description: cmd.description, outputFile: out, status: 'running' })
+      } else rt.bgCmds.delete(b.tool_use_id)
+    }
+    return
+  }
+  if (msg.type !== 'system') return
+  if (msg.subtype === 'task_started' && msg.task_id) {
+    if (msg.task_type && msg.task_type !== 'local_bash') return
+    const cmd = rt.bgCmds.get(msg.tool_use_id)
+    if (msg.is_backgrounded === false) return
+    bgUpsert({ id: msg.task_id, taskId: rt.taskId, project: rt.cwd, command: cmd?.command ?? '', description: String(msg.description ?? cmd?.description ?? ''), status: 'running' })
+  } else if (msg.subtype === 'task_updated' && msg.task_id) {
+    const p = msg.patch ?? {}
+    if (p.is_backgrounded === true) bgUpsert({ id: msg.task_id, taskId: rt.taskId, project: rt.cwd, description: String(msg.description ?? ''), status: 'running' })
+    const st = BG_STATUS[String(p.status ?? '')]
+    if (st) bgUpsert({ id: msg.task_id, taskId: rt.taskId, status: st, endedAt: p.end_time ? Number(new Date(p.end_time)) || Date.now() : undefined })
+  } else if (msg.subtype === 'task_notification' && msg.task_id) {
+    const st = BG_STATUS[String(msg.status ?? '')] ?? 'completed'
+    bgUpsert({ id: msg.task_id, taskId: rt.taskId, status: st, outputFile: msg.output_file || undefined })
+  } else if (msg.subtype === 'background_tasks_changed' && Array.isArray(msg.tasks)) {
+    for (const t of msg.tasks) {
+      if (!t?.task_id || (t.task_type && t.task_type !== 'local_bash')) continue
+      bgUpsert({ id: t.task_id, taskId: rt.taskId, project: rt.cwd, description: String(t.description ?? ''), status: 'running' })
+    }
+  }
+}
+
 function onMessage(rt: Runtime, msg: any) {
   emit('task:event', { taskId: rt.taskId, msg })
+  try {
+    trackBackground(rt, msg)
+  } catch (e) {
+    console.error('[engine] 跟踪后台命令失败', e)
+  }
 
   if (msg.type === 'system' && msg.subtype === 'init') {
     const cmds: SlashCommandInfo[] = (msg.slash_commands ?? []).map((n: string) => ({ name: n }))
@@ -488,6 +592,12 @@ export function closeRuntime(taskId: string) {
   const rt = runtimes.get(taskId)
   if (!rt) return
   if (rt.state === 'running' || rt.pending.size) return // 忙碌中不关闭
+  if (bgRunningFor(taskId)) {
+    // 还有后台命令在跑：关掉会话进程会把它们一起结束，晚点再看
+    if (rt.idleTimer) clearTimeout(rt.idleTimer)
+    rt.idleTimer = setTimeout(() => closeRuntime(taskId), IDLE_CLOSE_MS)
+    return
+  }
   try {
     rt.input.close()
     rt.q.close()
@@ -510,7 +620,7 @@ export function shutdownAll() {
 }
 
 // ---------- 审批 ----------
-function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>, o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string; toolUseID: string; requestId?: string; suppressAlwaysAllowRule?: boolean }): Promise<any> {
+function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>, o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string; toolUseID: string; requestId?: string; suppressAlwaysAllowRule?: boolean; forced?: boolean }): Promise<any> {
   return new Promise((resolve) => {
     const requestId = o.requestId ?? randomUUID()
     const info: PermissionRequestInfo = {
@@ -544,9 +654,10 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
     emit('perm:request', info)
     const isQ = toolName === 'AskUserQuestion'
     const isPlan = toolName === 'ExitPlanMode'
+    const isSvc = toolName === 'mcp__deskcode__service_add'
     const kind = isQ ? 'question' : 'approval'
-    const title = isQ ? 'Claude 在等你回答问题' : isPlan ? '计划已就绪，等你确认' : `需要你确认：${toolName}`
-    const detail = isQ ? String(input?.questions?.[0]?.question ?? '') : isPlan ? '请查看计划并决定是否开始执行' : summarizeToolInput(toolName, input)
+    const title = isQ ? 'Claude 在等你回答问题' : isPlan ? '计划已就绪，等你确认' : isSvc ? `Claude 想添加服务：${String(input.name ?? '')}` : `需要你确认：${PERM_VERB[toolName] ?? toolName.replace(/^mcp__.+?__/, '')}`
+    const detail = isQ ? String(input?.questions?.[0]?.question ?? '') : isPlan ? '请查看计划并决定是否开始执行' : isSvc ? String(input.command ?? '') : summarizeToolInput(toolName, input)
     notify({ kind, level: 'strong', taskId: rt.taskId, title, ref: requestId, body: `${titleOf(rt.taskId)}${detail ? ' · ' + detail.slice(0, 120) : ''}` })
     oplog('agent', 'permission.request', { taskId: rt.taskId, cwd: rt.cwd, detail: `${toolName} ${summarizeToolInput(toolName, input)}` })
   })

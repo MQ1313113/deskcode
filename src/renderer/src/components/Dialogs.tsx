@@ -74,6 +74,23 @@ export function SettingsDialog() {
         </section>
 
         <section>
+          <h4>服务</h4>
+          <div className="field">
+            <label>退出 DeskCode 时还有服务在运行</label>
+            <Segmented
+              value={settings.servicesOnQuit ?? 'ask'}
+              onChange={(servicesOnQuit) => void save({ servicesOnQuit })}
+              options={[
+                { value: 'ask', label: '每次询问' },
+                { value: 'stop', label: '停止所有服务' },
+                { value: 'keep', label: '保持运行' }
+              ]}
+            />
+            <small>选“保持运行”时，服务会在 DeskCode 退出后继续运行，下次打开时自动重新接管，可以继续查看输出和停止。</small>
+          </div>
+        </section>
+
+        <section>
           <h4>Claude Code 与网络</h4>
           <div className="field">
             <label>claude 路径</label>

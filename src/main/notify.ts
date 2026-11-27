@@ -1,6 +1,6 @@
 import { app, BrowserWindow, Notification } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { addNotification, allNotifications, getSettings, resolveTaskNotifications } from './store'
+import { addNotification, allNotifications, getSettings, resolveNotificationsByRef, resolveTaskNotifications } from './store'
 import { oplog } from './oplog'
 import type { AppNotification } from '@shared/types'
 
@@ -72,6 +72,12 @@ export function notify(p: { kind: AppNotification['kind']; level: AppNotificatio
 
 export function resolveForTask(taskId: string, kinds: AppNotification['kind'][], ref?: string) {
   resolveTaskNotifications(taskId, kinds, ref)
+  refreshBadge()
+  emit('notify:changed', null)
+}
+
+export function resolveRef(ref: string) {
+  if (!resolveNotificationsByRef(ref)) return
   refreshBadge()
   emit('notify:changed', null)
 }

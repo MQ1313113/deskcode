@@ -120,6 +120,31 @@ function script(body) {
     }
     return [{ type: 'text', text: '收到。（模拟回复）' }]
   }
+  // 服务面板：Claude 通过 deskcode 的 service_add 工具添加并启动一个长期运行的服务
+  if (/起服务|启动开发服务器|dev server/i.test(prompt)) {
+    const port = Number(process.env.FAKE_SVC_PORT || 5199)
+    const js = `const h=require('http');let n=0;console.error('Warning: option --legacy is deprecated');h.createServer((q,s)=>{n++;console.log('GET '+q.url+' #'+n);s.end('hello '+n)}).listen(${port},()=>console.log('  Local:   http://localhost:${port}/'));setInterval(()=>console.log('tick '+n),4000);process.stdin.on('data',d=>console.log('stdin> '+String(d).trim()));process.on('SIGINT',()=>{console.log('got SIGINT, bye');process.exit(0)})`
+    if (step === 0) return [{ type: 'text', text: '这是一个需要一直运行的开发服务器，我把它加到服务面板里。' }, { type: 'tool_use', name: 'mcp__deskcode__service_add', input: { name: 'Web 开发服务器', command: `node -e "${js}"`, port, env: { NODE_ENV: 'development' } } }]
+    return [{ type: 'text', text: `开发服务器已经在服务面板里运行：http://localhost:${port}/ 。之后可以在右侧「服务」里一键停止或重启。` }]
+  }
+  if (/崩溃服务|crash service/i.test(prompt)) {
+    const js = `console.log('booting worker…');setTimeout(()=>{console.error('Error: Cannot find module ./config.json');console.error('    at Module._resolveFilename (node:internal/modules/cjs/loader:1145:15)');process.exit(1)},900)`
+    if (step === 0) return [{ type: 'tool_use', name: 'mcp__deskcode__service_add', input: { name: '队列 Worker', command: `node -e "${js}"`, ready_delay: 3 } }]
+    return [{ type: 'text', text: 'Worker 启动后很快退出了，看起来缺少 config.json。' }]
+  }
+  if (/后台命令|background cmd/i.test(prompt)) {
+    if (step === 0) return [{ type: 'tool_use', name: 'Bash', input: { command: 'for i in $(seq 1 600); do echo "build step $i"; sleep 1; done', description: '后台监听构建', run_in_background: true } }]
+    return [{ type: 'text', text: '已经在后台运行，输出可以在「服务」面板里查看。' }]
+  }
+  if (/查看服务|list services/i.test(prompt)) {
+    if (step === 0) return [{ type: 'tool_use', name: 'mcp__deskcode__service_list', input: {} }]
+    if (step === 1) return [{ type: 'tool_use', name: 'mcp__deskcode__service_logs', input: { service: 'Web 开发服务器', lines: 20 } }]
+    return [{ type: 'text', text: '服务都在正常运行。' }]
+  }
+  if (/重启服务|restart service/i.test(prompt)) {
+    if (step === 0) return [{ type: 'tool_use', name: 'mcp__deskcode__service_restart', input: { service: 'Web 开发服务器' } }]
+    return [{ type: 'text', text: '已经重启。' }]
+  }
   if (/重构|refactor/i.test(prompt)) {
     if (step === 0)
       return [
