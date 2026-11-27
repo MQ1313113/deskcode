@@ -1,7 +1,7 @@
 {
   "name": "deskcode",
   "productName": "DeskCode",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "DeskCode - Claude Code 桌面客户端（免登录，复用本机 claude）",
   "main": "out/main/index.js",
   "author": "DeskCode",

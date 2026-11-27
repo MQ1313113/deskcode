@@ -11,6 +11,8 @@
 //   "corrupt": false,             // 下载内容被篡改（校验应失败）
 //   "noAsset": false,             // 发布里没有适合本机的安装包
 //   "status": 0,                  // 非 0 = 让 releases/latest 直接返回该状态码
+//   "apiRateLimited": false,      // 模拟接口匿名额度用完（403 + x-ratelimit-remaining: 0）
+//   "webDown": false,             // 模拟备用通道（网页地址 / raw）也连不上
 //   "sizeMB": 24                  // 假安装包里随机数据的大小
 // }
 import { createServer } from 'node:http'
@@ -88,7 +90,21 @@ createServer((req, res) => {
     if (auth !== `Bearer ${c.token}`) return send(res, 401, { message: 'Bad credentials' }), true
     return false
   }
+  // ---- 备用通道（网页地址，不占接口额度）：发布页跳转 / 发布附件 / raw 原文件
+  const web = /^\/(?:raw\/)?[^/]+\/[^/]+\/(?:releases\/|v)/.test(url.pathname) && !url.pathname.startsWith('/repos/')
+  if (web && c.webDown) return send(res, 503, 'web down', 'text/plain')
+  const wl = /^\/([^/]+)\/([^/]+)\/releases\/latest$/.exec(url.pathname)
+  if (wl && !url.pathname.startsWith('/repos/')) { res.writeHead(302, { Location: `${BASE}/${wl[1]}/${wl[2]}/releases/tag/v${c.version}` }); return res.end() }
+  if (/^\/[^/]+\/[^/]+\/releases\/tag\/[^/]+$/.test(url.pathname)) return send(res, 200, `<html>release page</html>`, 'text/html')
+  const wr = /^\/raw\/[^/]+\/[^/]+\/([^/]+)\/CHANGELOG\.md$/.exec(url.pathname)
+  if (wr) return send(res, 200, `# 更新记录\n## ${c.version}\n**新增**\n- 这段更新内容来自 CHANGELOG.md（备用通道）\n## 0.2.5\n- 中间版本 0.2.5 的改动\n## 0.1.5\n- 中间版本 0.1.5 的改动\n## 0.1.0\n- 更早的版本（不应出现）\n`, 'text/plain')
+  const wd = /^\/[^/]+\/[^/]+\/releases\/download\/[^/]+\/(.+)$/.exec(url.pathname)
+  if (wd) url.pathname = `/dl/${wd[1]}`
   if (/^\/repos\/[^/]+\/[^/]+\/releases\/latest$/.test(url.pathname)) {
+    if (c.apiRateLimited) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 1800) })
+      return res.end(JSON.stringify({ message: "API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit.)" }))
+    }
     if (c.status) return send(res, c.status, { message: 'forced' })
     if (needAuth()) return
     return send(res, 200, release(c))
@@ -101,10 +117,11 @@ createServer((req, res) => {
     const name = decodeURIComponent(m[2])
     if (name === 'SHA256SUMS.txt') {
       const z = zipFor(c.version, c.sizeMB)
-      return send(res, 200, `${z.sha}  ${z.name}\n${'a'.repeat(64)}  DeskCode-${c.version}-mac-arm64.zip\n`, 'text/plain')
+      return send(res, 200, `${c.noAsset ? '' : `${z.sha}  ${z.name}\n`}${'a'.repeat(64)}  DeskCode-${c.version}-mac-arm64.zip\n`, 'text/plain')
     }
     if (name !== zipFor(c.version, c.sizeMB).name) return send(res, 404, 'no such asset', 'text/plain')
     const z = zipFor(c.version, c.sizeMB)
+    if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': z.size }); return res.end() }
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': z.size })
     const stream = createReadStream(z.zip, { highWaterMark: 256 * 1024 })
     let first = true

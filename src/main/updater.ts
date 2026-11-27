@@ -22,8 +22,16 @@ let proxyApplied = false
 let readyDir = '' // 解压好的新版本所在目录
 let notifiedFound = ''
 let notifiedReady = ''
+let apiBlockedUntil = 0 // 接口额度恢复时间；在此之前直接走备用通道，不再浪费请求
+let lastRel: { rel: GhRelease; at: number; repo: string } | null = null // 最近一次查到的发布信息，下载时复用，少一次请求
 
 const API_BASE = () => (process.env.DESKCODE_UPDATE_API || 'https://api.github.com').replace(/\/+$/, '')
+/**
+ * 备用通道：github.com 的网页地址（发布页跳转、发布附件、源码原文件）不占 GitHub 接口的匿名额度。
+ * 接口匿名额度按“网络出口 IP”计算，每小时 60 次；共用代理 / VPN 节点或公司网络里很容易被别人用完。
+ */
+const WEB_BASE = () => (process.env.DESKCODE_UPDATE_WEB || 'https://github.com').replace(/\/+$/, '')
+const RAW_BASE = () => (process.env.DESKCODE_UPDATE_RAW || 'https://raw.githubusercontent.com').replace(/\/+$/, '')
 /** 仅用于自动化测试：走完整流程，但不真正替换文件、不退出 */
 const DRY_RUN = () => !!process.env.DESKCODE_UPDATE_DRYRUN
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000
@@ -160,18 +168,203 @@ function assetKey(): string {
 }
 const pickAsset = (r: GhRelease) => (r.assets || []).find((a) => a.name.toLowerCase().endsWith(assetKey().toLowerCase()))
 
-async function fetchLatest(repo: string, signal?: AbortSignal): Promise<GhRelease> {
-  await prepareNet()
+/** 接口暂时用不了（额度用完 / 服务异常），可以改走备用通道 */
+class ApiUnavailable extends Error {
+  constructor(
+    public resetAt: number, // 额度恢复时间（毫秒）；0 = 不是额度问题
+    public detail: string
+  ) {
+    super(detail || 'api unavailable')
+  }
+}
+const hhmm = (t: number) => new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+
+async function fetchLatestApi(repo: string, signal?: AbortSignal): Promise<GhRelease> {
   const t = withTimeout(15000, signal)
   try {
     const res = await net.fetch(`${API_BASE()}/repos/${repo}/releases/latest`, { headers: headers({ Accept: 'application/vnd.github+json' }), signal: t.signal })
     if (res.status === 404) throw new Error(token() ? '没有找到已发布的版本（仓库名不对，或还没有发布 Release，或 Token 没有读取权限）。' : '没有找到已发布的版本（仓库名不对、还没有发布 Release，或是私有仓库——私有仓库需要在设置里填写只读 Token）。')
     if (res.status === 401) throw new Error('更新用的 Token 无效或已过期，请在设置里重新填写。')
-    if (res.status === 403 || res.status === 429) throw new Error('GitHub 访问过于频繁，请稍后再试（填写 Token 可提高额度）。')
+    if (res.status === 403 || res.status === 429) {
+      const remaining = res.headers.get('x-ratelimit-remaining')
+      const reset = Number(res.headers.get('x-ratelimit-reset')) * 1000
+      const retry = Number(res.headers.get('retry-after')) * 1000
+      let msg = ''
+      try {
+        msg = String(((await res.json()) as any)?.message || '')
+      } catch {
+        /* 忽略 */
+      }
+      if (token() && remaining !== '0' && res.status === 403 && !/rate limit/i.test(msg)) throw new Error('Token 没有读取这个仓库发布内容的权限（需要 Contents 只读），请在设置里检查。')
+      const resetAt = reset > Date.now() ? reset : retry > 0 ? Date.now() + retry : Date.now() + 10 * 60 * 1000
+      throw new ApiUnavailable(resetAt, msg)
+    }
+    if (res.status >= 500) throw new ApiUnavailable(0, `GitHub 接口返回了 ${res.status}`)
     if (!res.ok) throw new Error(`GitHub 返回了 ${res.status}`)
     return (await res.json()) as GhRelease
   } finally {
     t.done()
+  }
+}
+
+/** CHANGELOG.md 里某个版本的小节（与 scripts/release.mjs 生成 Release 说明的规则一致） */
+function changelogSection(md: string, ver: string): string {
+  const lines = md.split(/\r?\n/)
+  const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const start = lines.findIndex((l) => new RegExp(`^##\\s+\\[?v?${esc}\\]?(\\s|$|-)`).test(l))
+  if (start < 0) return ''
+  let end = lines.findIndex((l, i) => i > start && /^##\s/.test(l))
+  if (end < 0) end = lines.length
+  return lines.slice(start + 1, end).join('\n').trim()
+}
+
+/**
+ * 只看跳转去向、不跟过去。Electron 的 net.fetch 跟随跳转后拿不到最终地址（url 为空），
+ * redirect: 'manual' 又会直接报错，所以这里用 net.request 的 redirect 事件（同样走设置里的代理）。
+ */
+function peekRedirect(url: string, hdrs: Record<string, string>, signal: AbortSignal): Promise<{ status: number; location: string }> {
+  return new Promise((resolve, reject) => {
+    const req = net.request({ url, method: 'HEAD', redirect: 'manual' })
+    for (const [k, v] of Object.entries(hdrs)) req.setHeader(k, v)
+    let done = false
+    const finish = (fn: () => void) => {
+      if (done) return
+      done = true
+      signal.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const onAbort = () =>
+      finish(() => {
+        req.abort()
+        reject(new Error(String((signal.reason as any)?.message || 'aborted')))
+      })
+    if (signal.aborted) return onAbort()
+    signal.addEventListener('abort', onAbort)
+    req.on('redirect', (status, _method, redirectUrl) =>
+      finish(() => {
+        resolve({ status, location: redirectUrl })
+        req.abort()
+      })
+    )
+    req.on('response', (res) =>
+      finish(() => {
+        resolve({ status: res.statusCode, location: '' })
+        res.on('data', () => undefined)
+        res.on('error', () => undefined)
+      })
+    )
+    req.on('error', (e) => finish(() => reject(e)))
+    req.end()
+  })
+}
+
+/**
+ * 备用通道：不调用接口，直接用网页地址拼出和接口一样的发布信息。
+ * - 最新版本：/releases/latest 会跳转到 /releases/tag/vX.Y.Z
+ * - 安装包与校验值：发布附件 SHA256SUMS.txt（直接从 GitHub 取，不经过下载加速前缀）
+ * - 更新内容：该版本标签下的 CHANGELOG.md
+ */
+async function fetchLatestWeb(repo: string, signal?: AbortSignal): Promise<GhRelease> {
+  const web = WEB_BASE()
+  const h = { 'User-Agent': `DeskCode/${app.getVersion()}` }
+  const t = withTimeout(25000, signal)
+  try {
+    const r = await peekRedirect(`${web}/${repo}/releases/latest`, h, t.signal)
+    const m = /\/releases\/tag\/([^/?#]+)\/?(?:[?#].*)?$/.exec(r.location)
+    if (r.status === 404 || (r.status < 400 && !m)) throw new Error('没有找到已发布的版本（仓库名不对、还没有发布 Release，或是私有仓库——私有仓库需要在设置里填写只读 Token）。')
+    if (!m) throw new Error(`GitHub 网页返回了 ${r.status}`)
+    const tag = decodeURIComponent(m[1])
+    const version = tag.replace(/^v/i, '')
+    const dl = (name: string) => `${web}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`
+    const assets: GhAsset[] = []
+    const sums = await net.fetch(dl('SHA256SUMS.txt'), { headers: h, signal: t.signal })
+    if (sums.ok) {
+      for (const line of (await sums.text()).split(/\r?\n/)) {
+        const mm = /^([0-9a-f]{64})\s+\*?(.+?)\s*$/i.exec(line)
+        if (mm) assets.push({ name: mm[2], size: 0, url: '', browser_download_url: dl(mm[2]), digest: `sha256:${mm[1].toLowerCase()}` })
+      }
+    }
+    const mine = pickAsset({ assets } as GhRelease)
+    if (mine) {
+      try {
+        const hr = await net.fetch(mine.browser_download_url, { method: 'HEAD', headers: h, signal: t.signal })
+        mine.size = Number(hr.headers.get('content-length')) || 0
+      } catch {
+        /* 大小拿不到不影响更新 */
+      }
+    }
+    let notes = ''
+    try {
+      const cr = await net.fetch(`${RAW_BASE()}/${repo}/${encodeURIComponent(tag)}/CHANGELOG.md`, { headers: h, signal: t.signal })
+      if (cr.ok) notes = changelogSection(await cr.text(), version)
+    } catch {
+      /* 更新内容拿不到不影响更新 */
+    }
+    return { tag_name: tag, name: `v${version}`, body: notes, html_url: r.location, published_at: '', assets }
+  } finally {
+    t.done()
+  }
+}
+
+/**
+ * 一次跨了好几个版本时（比如从 v0.1.1 直接更新到 v0.1.5），把中间每个版本的更新内容都列出来，从新到旧。
+ * 读取最新版本标签下的 CHANGELOG.md（网页地址，不占接口额度）；读不到就只显示最新版本的说明。
+ */
+async function cumulativeNotes(repo: string, tag: string, latest: string, current: string): Promise<string | null> {
+  if (token()) return null // 私有仓库的原文件需要登录才能读，保持只显示最新版本的说明
+  const t = withTimeout(10000)
+  try {
+    const r = await net.fetch(`${RAW_BASE()}/${repo}/${encodeURIComponent(tag)}/CHANGELOG.md`, { headers: { 'User-Agent': `DeskCode/${app.getVersion()}` }, signal: t.signal })
+    if (!r.ok) return null
+    const secs: { ver: string; lines: string[] }[] = []
+    for (const l of (await r.text()).split(/\r?\n/)) {
+      const m = /^##\s+\[?v?(\d+\.\d+\.\d+[\w.-]*)\]?/.exec(l)
+      if (m) secs.push({ ver: m[1], lines: [] })
+      else if (/^##\s/.test(l)) secs.push({ ver: '', lines: [] })
+      else secs[secs.length - 1]?.lines.push(l)
+    }
+    const pick = secs.filter((x) => x.ver && isNewer(x.ver, current) && !isNewer(x.ver, latest))
+    if (pick.length < 2) return null
+    return [`从 v${current} 到 v${latest} 共有 ${pick.length} 个版本的更新（从新到旧）：`, ...pick.map((x) => `### v${x.ver}\n${x.lines.join('\n').trim()}`)].join('\n\n')
+  } catch {
+    return null
+  } finally {
+    t.done()
+  }
+}
+
+async function fetchLatest(repo: string, signal?: AbortSignal): Promise<GhRelease> {
+  await prepareNet()
+  // 填了 Token：只走接口（私有仓库只能这样读；带 Token 的额度是每小时 5000 次）
+  if (token()) {
+    try {
+      return await fetchLatestApi(repo, signal)
+    } catch (e) {
+      if (e instanceof ApiUnavailable) throw new Error(e.resetAt ? `GitHub 访问过于频繁（这个 Token 的额度也用完了），约 ${hhmm(e.resetAt)} 恢复。` : `${e.detail}，请稍后再试。`)
+      throw e
+    }
+  }
+  if (Date.now() >= apiBlockedUntil) {
+    try {
+      return await fetchLatestApi(repo, signal)
+    } catch (e) {
+      if (!(e instanceof ApiUnavailable)) throw e
+      if (e.resetAt) apiBlockedUntil = e.resetAt
+      oplog('system', 'update.api.unavailable', {
+        detail: e.resetAt ? `GitHub 接口匿名额度已用完（约 ${hhmm(e.resetAt)} 恢复），改走备用通道${e.detail ? `｜${e.detail.slice(0, 160)}` : ''}` : `${e.detail}，改走备用通道`
+      })
+    }
+  }
+  try {
+    const rel = await fetchLatestWeb(repo, signal)
+    oplog('system', 'update.check.web', { detail: `通过备用通道（github.com 网页地址）获取到 ${rel.tag_name}` })
+    return rel
+  } catch (e: any) {
+    if (signal?.aborted) throw e
+    const why = explain(e)
+    if (Date.now() < apiBlockedUntil)
+      throw new Error(`GitHub 访问过于频繁：同一网络每小时只能匿名查询 60 次，共用的代理 / VPN 节点或公司网络很容易被别人用完，约 ${hhmm(apiBlockedUntil)} 恢复。备用通道也没连上（${why.replace(/[。.]$/, '')}）。可以稍后再试、换个代理节点，或点“发布页”手动下载。`)
+    throw new Error(`GitHub 接口暂时不可用，备用通道也没连上（${why.replace(/[。.]$/, '')}）。请稍后再试，或点“发布页”手动下载。`)
   }
 }
 
@@ -193,6 +386,7 @@ export async function checkForUpdate(opts: { manual: boolean }): Promise<UpdateS
   try {
     const rel = await fetchLatest(repo)
     if (rel.draft) throw new Error('最新的发布还是草稿。')
+    lastRel = { rel, at: Date.now(), repo }
     const version = String(rel.tag_name || '').replace(/^v/i, '')
     const asset = pickAsset(rel)
     const info: UpdateInfo = {
@@ -220,7 +414,9 @@ export async function checkForUpdate(opts: { manual: boolean }): Promise<UpdateS
       setState({ status: 'ready', info: prev.info, lastCheck, error: undefined })
       return getUpdateState()
     }
-    oplog('system', 'update.found', { detail: `v${app.getVersion()} → v${version}${asset ? '' : '（没有适合本机的安装包）'}` })
+    const cum = await cumulativeNotes(repo, rel.tag_name, version, app.getVersion())
+    if (cum) info.notes = cum
+    oplog('system', 'update.found', { detail: `v${app.getVersion()} → v${version}${asset ? '' : '（没有适合本机的安装包）'}${cum ? '（跨多个版本，已汇总中间各版本的更新内容）' : ''}` })
     setState({ status: 'available', info, lastCheck, error: undefined })
     const auto = store.getSettings().updateMode === 'auto' && inst.ok && !!asset
     if (notifiedFound !== version) {
@@ -299,7 +495,8 @@ export async function downloadUpdate(opts: { manual: boolean }): Promise<UpdateS
   oplog(opts.manual ? 'user' : 'system', 'update.download.start', { detail: `v${info.version}` })
   setState({ status: 'downloading', progress: { received: 0, total: info.assetSize || 0 }, error: undefined })
   try {
-    const rel = await fetchLatest(repo, signal)
+    const fresh = lastRel && lastRel.repo === repo && Date.now() - lastRel.at < 30 * 60 * 1000 && String(lastRel.rel.tag_name).replace(/^v/i, '') === info.version
+    const rel = fresh && lastRel ? lastRel.rel : await fetchLatest(repo, signal)
     if (String(rel.tag_name).replace(/^v/i, '') !== info.version) throw new Error('发布页刚刚又有了更新的版本，请重新检查更新。')
     const asset = pickAsset(rel)
     if (!asset) throw new Error(`新版本里没有适合这台电脑（${assetKey().replace('.zip', '')}）的安装包，请到发布页手动下载。`)

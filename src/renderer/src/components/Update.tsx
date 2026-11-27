@@ -208,6 +208,11 @@ export function UpdateSettings() {
               <ArrowUpCircle size={14} /> 查看新版本
             </button>
           )}
+          {u?.status === 'error' && !hasNew && (
+            <button className="btn" onClick={() => void api.update.openPage()}>
+              <ExternalLink size={13} /> 发布页
+            </button>
+          )}
           <button className="btn" disabled={checking} onClick={() => void api.update.check()}>
             {checking ? <Spinner size={13} /> : <RefreshCw size={13} />} 检查更新
           </button>
@@ -235,7 +240,7 @@ export function UpdateSettings() {
           <input className="input" placeholder={u?.repo ? `默认 ${u.repo}` : '用户名/仓库名，例如 yourname/deskcode'} value={repo} onChange={(e) => setRepo(e.target.value)} />
         </div>
         <div className="field">
-          <label>只读 Token（仅私有仓库需要）</label>
+          <label>只读 Token（私有仓库需要；公开仓库一般不用填）</label>
           <input className="input" type="password" placeholder={settings.updateTokenEnc ? '已加密保存，留空则不修改' : '可选：GitHub Fine-grained token，仅需 Contents 只读'} value={tok} onChange={(e) => setTok(e.target.value)} />
         </div>
         <div className="field">
