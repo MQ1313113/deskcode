@@ -106,9 +106,22 @@
       "icon": "build/icon.png"
     },
     "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "perMachine": false
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": false,
+      "runAfterFinish": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "DeskCode",
+      "uninstallDisplayName": "DeskCode",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "deleteAppDataOnUninstall": false,
+      "guid": "449b313d-1c20-4c5e-8cdd-2c697cb3c01e",
+      "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}",
+      "differentialPackage": false
     },
     "npmRebuild": false,
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",

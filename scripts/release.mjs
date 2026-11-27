@@ -3,7 +3,10 @@
 // 原则：不改动你电脑上的现有环境——需要的辅助工具只会下载到项目内的 .cache/ 目录，删掉它即可还原。
 //
 // 用法：
-//   node scripts/release.mjs build           构建 mac(arm64) / win(x64) 的 zip，mac 包自动 ad-hoc 签名，生成 SHA256SUMS.txt
+//   node scripts/release.mjs build           构建 mac(arm64) / win(x64) 的安装包，生成 SHA256SUMS.txt：
+//                                              mac：DeskCode-<版本>-mac-arm64.pkg（安装程序）+ .zip（应用内更新用），自动 ad-hoc 签名
+//                                              win：DeskCode-<版本>-win-x64-setup.exe（安装程序）+ .zip（应用内更新/免安装）
+//                                              在 Linux 上构建 setup.exe 需要 wine（含 32 位支持）；没有 wine 时只出 zip
 //   node scripts/release.mjs publish         build + 在 GitHub 上创建 Release 并上传（需要已登录的 gh，且代码已推送）
 //   node scripts/release.mjs notes <版本>    打印 CHANGELOG.md 里该版本的更新说明（也会显示在客户端的“更新内容”里）
 // 选项：
@@ -17,6 +20,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildMacPkg, ensureMkbom } from './macpkg.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
@@ -108,7 +112,24 @@ function ensureDeps() {
   }
 }
 const macZip = () => join(OUT, `DeskCode-${VERSION}-mac-arm64.zip`)
+const macPkg = () => join(OUT, `DeskCode-${VERSION}-mac-arm64.pkg`)
 const winZip = () => join(OUT, `DeskCode-${VERSION}-win-x64.zip`)
+const winSetup = () => join(OUT, `DeskCode-${VERSION}-win-x64-setup.exe`)
+
+// mac 安装程序（.pkg）：双击 → 继续 → 安装 → 自动打开；不需要手动拖到“应用程序”，也不需要执行 xattr
+async function buildPkg(app) {
+  log('生成 mac 安装程序（.pkg）…')
+  rmSync(macPkg(), { force: true })
+  let mkbom
+  try {
+    mkbom = ensureMkbom(CACHE)
+  } catch (e) {
+    warn(`无法准备 mkbom（${e.message}），跳过 .pkg，只发布 .zip。`)
+    return
+  }
+  const r = await buildMacPkg({ app, out: macPkg(), mkbom })
+  log(`mac 安装程序已生成：${macPkg()}（${r.files} 个文件）`)
+}
 
 async function buildMac() {
   log(`构建 mac (Apple Silicon) 包 v${VERSION}…`)
@@ -120,6 +141,7 @@ async function buildMac() {
     // 在 Mac 上，electron-builder 的 afterPack 钩子已经用 codesign 做过 ad-hoc 签名
     const r = spawnSync('codesign', ['--verify', '--deep', app], { stdio: 'inherit' })
     if (r.status !== 0) warn('codesign 校验没有通过，请检查上面的输出。')
+    await buildPkg(app)
     return
   }
   const rc = await ensureRcodesign()
@@ -136,14 +158,25 @@ async function buildMac() {
   // -y 保留符号链接，-X 去掉多余的文件属性：.app 里的框架依赖符号链接，丢了应用就打不开
   run('zip', ['-ryqX9', macZip(), 'DeskCode.app'], { cwd: appDir })
   log('mac 包已重新打包（含签名）：', macZip())
+  await buildPkg(app)
 }
 function buildWin() {
   log(`构建 Windows (x64) 包 v${VERSION}…`)
-  run('npm', ['run', 'dist:win-zip'])
+  // 在 Linux 上，NSIS 安装程序和 exe 图标/版本信息都要借助 wine；Windows 上原生就行
+  const canNsis = IS_WIN || has('wine', ['--version'])
+  rmSync(winSetup(), { force: true })
+  run('npm', ['run', 'build'])
+  if (canNsis) {
+    run('npx', ['electron-builder', '--win', 'zip', 'nsis', '--x64', '--publish', 'never', '-c.win.signAndEditExecutable=true'], { env: { ...process.env, WINEDEBUG: process.env.WINEDEBUG || '-all' } })
+    if (!existsSync(winSetup())) die(`没有生成 ${winSetup()}`)
+  } else {
+    warn('没有找到 wine：这次只生成 Windows 的 zip，不生成 setup.exe（Ubuntu 上可执行 sudo dpkg --add-architecture i386 && sudo apt install wine wine32:i386 后重试）。')
+    run('npx', ['electron-builder', '--win', 'zip', '--x64', '--publish', 'never'])
+  }
 }
 
 function collect() {
-  const files = [macZip(), winZip()].filter((f) => existsSync(f))
+  const files = [macPkg(), macZip(), winSetup(), winZip()].filter((f) => existsSync(f))
   return files
 }
 function writeSums(files) {
@@ -174,7 +207,7 @@ async function publish() {
   const repo = opt('repo') || repoFromPkg()
   if (!repo) die('不知道要发布到哪个仓库：请在 package.json 里设置 repository，或加 --repo=用户名/仓库名。')
   if (!has('gh')) {
-    die(`没有找到 GitHub 命令行工具 gh。\n  方案一：安装 gh 并执行 gh auth login 后重试；\n  方案二：打开 https://github.com/${repo}/releases/new ，标签填 v${VERSION}，把 release/ 里的 DeskCode-${VERSION}-*.zip 和 SHA256SUMS.txt 拖进去发布。`, 2)
+    die(`没有找到 GitHub 命令行工具 gh。\n  方案一：安装 gh 并执行 gh auth login 后重试；\n  方案二：打开 https://github.com/${repo}/releases/new ，标签填 v${VERSION}，把 release/ 里的 DeskCode-${VERSION}-*（.pkg / .zip / -setup.exe）和 SHA256SUMS.txt 拖进去发布。`, 2)
   }
   if (spawnSync('gh', ['release', 'view', `v${VERSION}`, '--repo', repo], { stdio: 'ignore' }).status === 0) {
     die(`v${VERSION} 已经发布过了。请先在 package.json 里提升版本号（并在 CHANGELOG.md 里写好更新说明）。`)
