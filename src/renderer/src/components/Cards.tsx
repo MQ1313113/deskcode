@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Check, ClipboardList, MessageCircleQuestion, ShieldAlert } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, ShieldAlert } from 'lucide-react'
 import type { PermissionRequestInfo } from '@shared/types'
 import { DiffView, Markdown } from './Markdown'
 import { targetOf } from './Timeline'
@@ -285,13 +285,39 @@ export function PlanCard({ req }: { req: PermissionRequestInfo }) {
   )
 }
 
+const isEditable = (t: EventTarget | null) => {
+  const e = t as HTMLElement | null
+  return !!e && !!e.tagName && (e.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName))
+}
+
+const labelOf = (p: PermissionRequestInfo) => (p.toolName === 'AskUserQuestion' ? 'Claude 的提问' : p.toolName === 'ExitPlanMode' ? '执行计划' : (VERB[p.toolName] ?? p.toolName))
+
+/**
+ * 多个待确认事项：叠成一摞，一次只处理一张，可以左右切换。
+ * - 没显示的卡片依旧挂载（只是隐藏），所以在“提问”卡里填了一半的答案，切走再切回来不会丢。
+ * - 当前这张处理完后，自动落到下一张（已是最后一张则落到上一张）。
+ * - 新来的卡片只会排到后面，不会把你正在看的这张顶掉。
+ */
 export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) {
   const allPerms = useStore((s) => s.perms)
   const respond = useStore((s) => s.respondPerm)
   const perms = allPerms.filter((p) => p.taskId === taskId)
+  const n = perms.length
   // 只有“命令 / 文件操作”这类审批可以批量处理；提问和计划必须逐个回答
   const batchable = perms.filter((p) => p.toolName !== 'AskUserQuestion' && p.toolName !== 'ExitPlanMode')
   const [armed, setArmed] = useState(false)
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [dir, setDir] = useState<'l' | 'r'>('r')
+  const lastIdx = useRef(0)
+
+  let idx = perms.findIndex((p) => p.requestId === activeId)
+  if (idx < 0) idx = Math.min(lastIdx.current, n - 1) // 当前这张被处理掉了：原位置上的下一张顶上来
+  const curId = perms[idx]?.requestId ?? null
+  useEffect(() => {
+    lastIdx.current = Math.max(idx, 0)
+    if (curId !== activeId) setActiveId(curId)
+  }, [idx, curId, activeId])
+
   useEffect(() => {
     if (!armed) return
     const t = setTimeout(() => setArmed(false), 4000)
@@ -300,20 +326,58 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
   useEffect(() => {
     if (batchable.length < 2) setArmed(false)
   }, [batchable.length])
-  if (!perms.length) return null
-  const multi = perms.length > 1
+
+  const go = (to: number) => {
+    if (n < 2) return
+    setDir(to > idx ? 'r' : 'l')
+    setActiveId(perms[((to % n) + n) % n].requestId) // 首尾相连
+  }
+  // ← / → 切换（正在输入文字或有弹窗时不响应）
+  useEffect(() => {
+    if (n < 2) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      if (isEditable(e.target) || document.querySelector('.modal-mask')) return
+      e.preventDefault()
+      go(idx + (e.key === 'ArrowRight' ? 1 : -1))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  if (!n) return null
+  const multi = n > 1
+  const behind = Math.min(n - 1, 2)
   return (
     <div className={cx('pending', multi && 'multi')}>
       {multi && (
         <div className="pending-bar">
           <ShieldAlert size={15} />
-          <b>{perms.length} 项等你确认</b>
-          <span className="pending-hint">逐项处理，或一次处理全部命令 / 文件操作</span>
+          <b>
+            第 {idx + 1} / {n} 项
+          </b>
+          <span className="pending-nav">
+            <button className="icon-btn sm" aria-label="上一项" title="上一项（←）" onClick={() => go(idx - 1)}>
+              <ChevronLeft size={16} />
+            </button>
+            {n <= 8 && (
+              <span className="pending-dots">
+                {perms.map((p, i) => (
+                  <button key={p.requestId} aria-label={`第 ${i + 1} 项：${labelOf(p)}`} title={`第 ${i + 1} 项：${labelOf(p)}`} className={cx('pdot', i === idx && 'on')} onClick={() => go(i)} />
+                ))}
+              </span>
+            )}
+            <button className="icon-btn sm" aria-label="下一项" title="下一项（→）" onClick={() => go(idx + 1)}>
+              <ChevronRight size={16} />
+            </button>
+          </span>
+          <span className="pending-hint">{batchable.length > 1 ? '← → 切换，处理完自动看下一项' : '处理完自动看下一项'}</span>
           {batchable.length > 1 && (
             <span className="pending-actions">
               <button
                 className={cx('btn sm', armed ? 'warn' : 'primary')}
-                title="对下面所有命令 / 文件操作点“允许一次”，不会记住为“始终允许”"
+                title="对所有命令 / 文件操作点“允许一次”，不会记住为“始终允许”"
                 onClick={() => {
                   if (!armed) return setArmed(true)
                   setArmed(false)
@@ -335,9 +399,13 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
           )}
         </div>
       )}
-      {perms.map((p) =>
-        p.toolName === 'AskUserQuestion' ? <QuestionCard key={p.requestId} req={p} /> : p.toolName === 'ExitPlanMode' ? <PlanCard key={p.requestId} req={p} /> : <PermissionCard key={p.requestId} req={p} cwd={cwd} />
-      )}
+      <div className={cx('stack', `behind-${behind}`)} data-dir={dir}>
+        {perms.map((p, i) => (
+          <div key={p.requestId} className={cx('stack-card', i === idx && 'active')} hidden={i !== idx}>
+            {p.toolName === 'AskUserQuestion' ? <QuestionCard req={p} /> : p.toolName === 'ExitPlanMode' ? <PlanCard req={p} /> : <PermissionCard req={p} cwd={cwd} />}
+          </div>
+        ))}
+      </div>
     </div>
   )
 }

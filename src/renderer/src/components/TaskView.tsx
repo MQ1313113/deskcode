@@ -153,7 +153,7 @@ export function TaskView() {
 
         <div className="dock">
           <div className="column">
-            <PendingCards taskId={task.id} cwd={task.cwd} />
+            <PendingCards key={task.id} taskId={task.id} cwd={task.cwd} />
             <Composer
               draftKey={task.id}
               cwd={task.cwd}
