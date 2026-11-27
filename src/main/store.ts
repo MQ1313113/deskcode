@@ -1,0 +1,166 @@
+import { app, safeStorage } from 'electron'
+import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { DEFAULT_SETTINGS, type AppNotification, type Settings, type TaskMeta } from '@shared/types'
+
+function dataDir(): string {
+  const dir = join(app.getPath('userData'), 'data')
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+/** 带防抖的原子 JSON 文件存储 */
+class JsonFile<T> {
+  private timer: NodeJS.Timeout | null = null
+  data: T
+  constructor(
+    private name: string,
+    defaults: T
+  ) {
+    this.data = defaults
+    const file = this.path()
+    try {
+      if (existsSync(file)) {
+        const raw = JSON.parse(readFileSync(file, 'utf8'))
+        this.data = Array.isArray(defaults) ? (raw as T) : ({ ...defaults, ...raw } as T)
+      }
+    } catch (e) {
+      console.error('[store] 读取失败', name, e)
+    }
+  }
+  path() {
+    return join(dataDir(), this.name)
+  }
+  save(immediate = false) {
+    if (this.timer) clearTimeout(this.timer)
+    const write = () => {
+      this.timer = null
+      try {
+        const tmp = this.path() + '.tmp'
+        writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8')
+        renameSync(tmp, this.path())
+      } catch (e) {
+        console.error('[store] 写入失败', this.name, e)
+      }
+    }
+    if (immediate) write()
+    else this.timer = setTimeout(write, 300)
+  }
+}
+
+let settingsFile: JsonFile<Settings>
+let tasksFile: JsonFile<Record<string, TaskMeta>>
+let projectsFile: JsonFile<{ recent: { path: string; lastUsed: number }[]; trusted: string[] }>
+let notifFile: JsonFile<AppNotification[]>
+
+export function initStore() {
+  settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
+  tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
+  projectsFile = new JsonFile('projects.json', { recent: [], trusted: [] })
+  notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
+}
+
+export function flushStore() {
+  settingsFile?.save(true)
+  tasksFile?.save(true)
+  projectsFile?.save(true)
+  notifFile?.save(true)
+}
+
+// ---------- 设置 ----------
+export const getSettings = (): Settings => settingsFile.data
+export function patchSettings(p: Partial<Settings>): Settings {
+  settingsFile.data = { ...settingsFile.data, ...p }
+  settingsFile.save()
+  return settingsFile.data
+}
+
+export function encryptSecret(plain: string): string {
+  if (!plain) return ''
+  try {
+    if (safeStorage.isEncryptionAvailable()) return 'enc:' + safeStorage.encryptString(plain).toString('base64')
+  } catch {
+    /* ignore */
+  }
+  return 'b64:' + Buffer.from(plain, 'utf8').toString('base64')
+}
+export function decryptSecret(stored: string): string {
+  if (!stored) return ''
+  try {
+    if (stored.startsWith('enc:')) return safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'))
+    if (stored.startsWith('b64:')) return Buffer.from(stored.slice(4), 'base64').toString('utf8')
+  } catch {
+    /* ignore */
+  }
+  return ''
+}
+
+// ---------- 任务元数据 ----------
+export const allTaskMeta = () => tasksFile.data
+export const getTaskMeta = (id: string) => tasksFile.data[id]
+export function upsertTaskMeta(id: string, p: Partial<TaskMeta>): TaskMeta {
+  const prev = tasksFile.data[id]
+  const base: TaskMeta = { id, cwd: '', title: '', pinned: false, archived: false, createdAt: Date.now(), updatedAt: Date.now(), permissionMode: 'default', model: '', source: 'terminal', unread: false }
+  const next: TaskMeta = Object.assign(base, prev, p)
+  tasksFile.data[id] = next
+  tasksFile.save()
+  return next
+}
+export function deleteTaskMeta(id: string) {
+  delete tasksFile.data[id]
+  tasksFile.save()
+}
+
+// ---------- 项目 / 工作区信任 ----------
+export function recentProjects() {
+  return projectsFile.data.recent
+}
+export function touchProject(path: string) {
+  const list = projectsFile.data.recent.filter((p) => p.path !== path)
+  list.unshift({ path, lastUsed: Date.now() })
+  projectsFile.data.recent = list.slice(0, 40)
+  projectsFile.save()
+}
+export function isTrustedByApp(path: string): boolean {
+  return projectsFile.data.trusted.includes(path)
+}
+export function trustPath(path: string) {
+  if (!projectsFile.data.trusted.includes(path)) {
+    projectsFile.data.trusted.push(path)
+    projectsFile.save()
+  }
+}
+
+// ---------- 站内信 ----------
+export const allNotifications = () => notifFile.data
+export function addNotification(n: AppNotification) {
+  notifFile.data.unshift(n)
+  if (notifFile.data.length > 500) notifFile.data.length = 500
+  notifFile.save()
+}
+export function patchNotification(id: string, p: Partial<AppNotification>) {
+  const n = notifFile.data.find((x) => x.id === id)
+  if (n) Object.assign(n, p)
+  notifFile.save()
+}
+export function markAllRead() {
+  notifFile.data.forEach((n) => (n.read = true))
+  notifFile.save()
+}
+export function clearNotifications() {
+  notifFile.data = notifFile.data.filter((n) => n.level === 'strong' && !n.handled)
+  notifFile.save()
+}
+export function resolveTaskNotifications(taskId: string, kinds: AppNotification['kind'][], ref?: string) {
+  let changed = false
+  for (const n of notifFile.data) {
+    if (n.taskId === taskId && kinds.includes(n.kind) && !n.handled && (!ref || n.ref === ref)) {
+      n.handled = true
+      n.read = true
+      changed = true
+    }
+  }
+  if (changed) notifFile.save()
+}
+
+export { dataDir }

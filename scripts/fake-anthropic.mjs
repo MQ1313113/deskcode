@@ -1,0 +1,229 @@
+// 模拟 Anthropic Messages API（流式），用于在没有真实账号的环境里端到端测试：
+//   ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_API_KEY=sk-ant-fake
+// 根据用户提示词里的关键词，脚本化地返回：文本 / 思考 / 工具调用（Read、Edit、Bash、TodoWrite、AskUserQuestion、ExitPlanMode）。
+import http from 'node:http'
+import fs from 'node:fs'
+
+const PORT = Number(process.env.FAKE_PORT || 8787)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+let counter = 0
+const id = (p) => `${p}_${Date.now().toString(36)}${(counter++).toString(36)}`
+
+function lastHumanText(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role !== 'user') continue
+    const c = m.content
+    if (typeof c === 'string') return c
+    const t = (c || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    if (t && !(c || []).some((b) => b.type === 'tool_result')) return t
+  }
+  return ''
+}
+
+/** 当前人类提示之后已经发生了几轮工具往返 */
+function stepOf(messages) {
+  let idx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === 'user' && (typeof m.content === 'string' || !(m.content || []).some((b) => b.type === 'tool_result'))) {
+      // 忽略系统提醒类的纯文本（以 <system-reminder> 开头）
+      const t = typeof m.content === 'string' ? m.content : (m.content || []).map((b) => b.text || '').join('')
+      if (t.trim().startsWith('<system-reminder>') && i > 0) continue
+      idx = i
+      break
+    }
+  }
+  return messages.slice(idx + 1).filter((m) => m.role === 'assistant').length
+}
+
+function cwdOf(body) {
+  const s = JSON.stringify(body.system || '') + JSON.stringify(body.messages || '')
+  const m = /Primary working directory: ([^\\\n"]+)/.exec(s) || /working directory[^/]*?(\/[\w\-./ ]+)/i.exec(s)
+  return m ? m[1].trim() : process.cwd()
+}
+
+const md = `好的，我已经完成了修改。下面是这次改动的小结：
+
+## 改动内容
+
+1. 把 \`greet()\` 的问候语改成了中文
+2. 补充了一个简单的参数校验
+3. 运行了 \`ls\` 确认文件都在
+
+\`\`\`ts
+export function greet(name: string) {
+  if (!name) throw new Error('name 不能为空')
+  return \`你好，\${name}！\`
+}
+\`\`\`
+
+| 文件 | 说明 |
+| --- | --- |
+| \`hello.ts\` | 入口函数 |
+| \`README.md\` | 无需改动 |
+
+如果还想加单元测试，告诉我即可。`
+
+function script(body) {
+  const messages = body.messages || []
+  const prompt = lastHumanText(messages)
+  const step = stepOf(messages)
+  const cwd = cwdOf(body)
+  const file = `${cwd}/hello.ts`
+
+  if (/标题|title/i.test(prompt) && !/重构|写文件/.test(prompt) && body.system && JSON.stringify(body.system).includes('title')) {
+    return [{ type: 'text', text: '示例标题' }]
+  }
+  // 批量：父任务并行发起 4 个子代理，每个子代理各自要运行一条需要审批的 Bash（复现“多个审批卡片同时出现”）
+  const BATCH_CMDS = [
+    ['Inspect git and zip contents', `cd "${cwd}"; git -C 睡姿算法 log --oneline -20 2>&1 | head; git -C 睡姿算法 status --short | head; ls -la archive/codex-workspaces/2026-11-25/睡姿算法/; unzip -l archive/codex-workspaces/2026-11-25/睡姿算法/backup.zip | tail -20`],
+    ['Extract all user messages', `cd "${cwd}/archive/codex-transcripts"; grep -n "===== \\[.*USER" 璇玑-MINI.md | awk -F: '{print $1}' > /tmp/u.txt; for l in $(cat /tmp/u.txt); do sed -n "\${l},$((l+1))p" 璇玑-MINI.md; done | head -200`],
+    ['Size of transcripts and workspaces', `cd "${cwd}"; wc -c archive/codex-transcripts/Lab.md archive/codex-transcripts/国内WIFI指令下发SDK.md; ls -la Lab算法 workspace SDK封装; for d in archive/codex-workspaces/2026-11-19/* archive/codex-workspaces/2026-10-13/bang; do echo "== $d"; ls -la "$d" | head -8; done`],
+    ['Peek at head of a transcript', `cd "${cwd}/archive/codex-transcripts"; head -60 璇玑___人体感知引擎.md | grep -v '^$' | cut -c1-200`]
+  ]
+  const sub = /子检查\s*(\d)/.exec(prompt)
+  if (sub) {
+    if (step === 0) {
+      const [d, c] = BATCH_CMDS[(Number(sub[1]) - 1) % BATCH_CMDS.length]
+      return [{ type: 'tool_use', name: 'Bash', input: { description: d, command: c } }]
+    }
+    return [{ type: 'text', text: `子检查 ${sub[1]} 完成。` }]
+  }
+  if (/批量|parallel/i.test(prompt)) {
+    if (step === 0)
+      return [
+        { type: 'text', text: '我会并行派出 4 个子代理分别检查，请逐项确认。' },
+        ...[1, 2, 3, 4].map((n) => ({ type: 'tool_use', name: 'Agent', input: { description: `子检查 ${n}`, subagent_type: 'general-purpose', prompt: `子检查 ${n}：运行第 ${n} 条检查命令并汇报。` } }))
+      ]
+    return [{ type: 'text', text: '四项检查都已完成。（模拟回复）' }]
+  }
+  if (/重构|refactor/i.test(prompt)) {
+    if (step === 0)
+      return [
+        { type: 'thinking', text: '用户想重构 hello.ts。先列出待办，再读取文件，然后修改并验证。' },
+        { type: 'text', text: '我先整理一下步骤，然后读取 `hello.ts`。' },
+        ...(process.env.FAKE_TODO ? [{ type: 'tool_use', name: 'TodoWrite', input: { todos: [
+          { content: '读取 hello.ts', status: 'in_progress', activeForm: '正在读取 hello.ts' },
+          { content: '修改问候语并加参数校验', status: 'pending', activeForm: '正在修改代码' },
+          { content: '运行 ls 验证', status: 'pending', activeForm: '正在验证' }
+        ] } }] : []),
+        { type: 'tool_use', name: 'Read', input: { file_path: file } }
+      ]
+    if (step === 1)
+      return [
+        { type: 'text', text: '读取完成，现在修改问候语。' },
+        { type: 'tool_use', name: 'Edit', input: { file_path: file, old_string: "return 'hello ' + name", new_string: "if (!name) throw new Error('name 不能为空')\n  return `你好，${name}！`" } }
+      ]
+    if (step === 2) return [{ type: 'tool_use', name: 'Bash', input: { command: 'ls -la', description: '列出目录确认文件' } }]
+    return [{ type: 'text', text: md }]
+  }
+  if (/问我|ask/i.test(prompt)) {
+    if (step === 0)
+      return [
+        { type: 'text', text: '在动手之前，我需要确认两个细节。' },
+        { type: 'tool_use', name: 'AskUserQuestion', input: { questions: [
+          { question: '你希望使用哪种测试框架？', header: '测试框架', multiSelect: false, options: [{ label: 'Vitest', description: '速度快，和 Vite 配合好' }, { label: 'Jest', description: '生态最成熟' }] },
+          { question: '需要覆盖哪些场景？', header: '场景', multiSelect: true, options: [{ label: '正常输入', description: '常规参数' }, { label: '空字符串', description: '边界情况' }, { label: '超长输入', description: '压力情况' }] }
+        ] } }
+      ]
+    return [{ type: 'text', text: '收到你的选择，我会据此编写测试。（模拟回复）' }]
+  }
+  if (/计划|plan/i.test(prompt)) {
+    if (step === 0)
+      return [
+        { type: 'text', text: '我已经梳理完毕，下面是方案。' },
+        { type: 'tool_use', name: 'ExitPlanMode', input: { plan: '## 方案\n\n1. 抽出 `greet` 到独立模块\n2. 增加参数校验与错误处理\n3. 补充 3 个单元测试\n4. 更新 README 示例' } }
+      ]
+    return [{ type: 'text', text: '计划已确认，开始执行。（模拟回复）' }]
+  }
+  if (/写文件|write/i.test(prompt)) {
+    if (step === 0) return [{ type: 'text', text: '好的，我来创建文件。' }, { type: 'tool_use', name: 'Write', input: { file_path: `${cwd}/notes.md`, content: '# 笔记\n\n这是由 DeskCode 测试创建的文件。\n' } }]
+    return [{ type: 'text', text: '文件已创建完成。' }]
+  }
+  if (/慢|long/i.test(prompt)) {
+    return [{ type: 'text', text: Array.from({ length: 40 }, (_, i) => `第 ${i + 1} 行：这是一段很长的流式输出，用来测试中途停止按钮。\n`).join('') }]
+  }
+  return [
+    { type: 'thinking', text: '这是一个普通问题，直接回答即可。' },
+    { type: 'text', text: `你好！我是模拟的 Claude（用于测试 DeskCode 客户端）。\n\n你刚才说的是：\n\n> ${prompt.slice(0, 200)}\n\n可以试试这些关键词：**重构**、**问我**、**计划**、**写文件**、**慢**。` }
+  ]
+}
+
+async function streamMessage(res, blocks, model) {
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  const msgId = id('msg')
+  send('message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 120, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } })
+  let idx = 0
+  let hasTool = false
+  let outTokens = 0
+  for (const b of blocks) {
+    if (b.type === 'text') {
+      send('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } })
+      const chunks = b.text.match(/[\s\S]{1,14}/g) || []
+      for (const c of chunks) {
+        send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: c } })
+        outTokens += 4
+        await sleep(Number(process.env.FAKE_DELAY || 18))
+      }
+    } else if (b.type === 'thinking') {
+      send('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '', signature: '' } })
+      for (const c of b.text.match(/[\s\S]{1,10}/g) || []) {
+        send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: c } })
+        await sleep(12)
+      }
+      send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'signature_delta', signature: 'sig' } })
+    } else if (b.type === 'tool_use') {
+      hasTool = true
+      send('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: id('toolu'), name: b.name, input: {} } })
+      const json = JSON.stringify(b.input)
+      for (const c of json.match(/[\s\S]{1,24}/g) || []) {
+        send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: c } })
+        await sleep(8)
+      }
+      outTokens += 30
+    }
+    send('content_block_stop', { type: 'content_block_stop', index: idx })
+    idx++
+  }
+  send('message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: outTokens + 5 } })
+  send('message_stop', { type: 'message_stop' })
+  res.end()
+}
+
+const server = http.createServer((req, res) => {
+  let raw = ''
+  req.on('data', (d) => (raw += d))
+  req.on('end', async () => {
+    const url = req.url || ''
+    let body = {}
+    try {
+      body = raw ? JSON.parse(raw) : {}
+    } catch {
+      /* ignore */
+    }
+    if (process.env.FAKE_VERBOSE) console.log(req.method, url, (body.messages || []).length, 'msgs')
+    if (url.startsWith('/v1/messages/count_tokens')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ input_tokens: 100 }))
+    }
+    if (url.startsWith('/v1/messages')) {
+      const model = body.model || 'claude-sonnet-4-5'
+      const isMain = Array.isArray(body.tools) && body.tools.length > 3
+      if (process.env.FAKE_DUMP && isMain) fs.writeFileSync('/tmp/tools.json', JSON.stringify((body.tools || []).map((t) => t.name)))
+      if (!body.stream || !isMain) {
+        // 标题 / 摘要 / 轻量调用
+        const t0 = lastHumanText(body.messages || []).replace(/<\/?session>/g, '').replace(/\s+/g, ' ').trim().slice(0, 18) || '测试任务'
+        const titleJson = JSON.stringify({ title: t0 })
+        if (body.stream) return streamMessage(res, [{ type: 'text', text: titleJson }], model)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ id: id('msg'), type: 'message', role: 'assistant', model, content: [{ type: 'text', text: titleJson }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 10, output_tokens: 10 } }))
+      }
+      return streamMessage(res, script(body), model)
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+})
+server.listen(PORT, '127.0.0.1', () => console.log(`fake anthropic listening on http://127.0.0.1:${PORT}`))

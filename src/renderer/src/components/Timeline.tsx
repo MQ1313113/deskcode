@@ -1,0 +1,326 @@
+import { memo, useState, type ReactNode } from 'react'
+import {
+  Bot,
+  Brain,
+  Check,
+  ChevronRight,
+  CircleCheck,
+  CircleX,
+  ClipboardList,
+  Copy,
+  FileText,
+  FilePen,
+  FilePlus,
+  FolderSearch,
+  Globe,
+  ListChecks,
+  MessageCircleQuestion,
+  Search,
+  SquareTerminal,
+  Wrench,
+  X
+} from 'lucide-react'
+import type { TItem } from '@shared/timeline'
+import { DiffView, Markdown, diffStat } from './Markdown'
+import { Spinner } from './ui'
+import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
+
+type Tool = Extract<TItem, { kind: 'tool' }>
+
+const META: Record<string, { icon: ReactNode; verb: string }> = {
+  Bash: { icon: <SquareTerminal size={14} />, verb: '运行命令' },
+  PowerShell: { icon: <SquareTerminal size={14} />, verb: '运行命令' },
+  Read: { icon: <FileText size={14} />, verb: '读取' },
+  Edit: { icon: <FilePen size={14} />, verb: '编辑' },
+  MultiEdit: { icon: <FilePen size={14} />, verb: '编辑' },
+  Write: { icon: <FilePlus size={14} />, verb: '写入' },
+  NotebookEdit: { icon: <FilePen size={14} />, verb: '编辑笔记本' },
+  Glob: { icon: <FolderSearch size={14} />, verb: '查找文件' },
+  Grep: { icon: <Search size={14} />, verb: '搜索' },
+  LS: { icon: <FolderSearch size={14} />, verb: '列出目录' },
+  WebFetch: { icon: <Globe size={14} />, verb: '获取网页' },
+  WebSearch: { icon: <Globe size={14} />, verb: '联网搜索' },
+  Task: { icon: <Bot size={14} />, verb: '子任务' },
+  Agent: { icon: <Bot size={14} />, verb: '子任务' },
+  TodoWrite: { icon: <ListChecks size={14} />, verb: '更新计划' },
+  TaskCreate: { icon: <ListChecks size={14} />, verb: '新增计划项' },
+  TaskUpdate: { icon: <ListChecks size={14} />, verb: '更新计划项' },
+  ExitPlanMode: { icon: <ClipboardList size={14} />, verb: '提交计划' },
+  EnterPlanMode: { icon: <ClipboardList size={14} />, verb: '进入计划模式' },
+  AskUserQuestion: { icon: <MessageCircleQuestion size={14} />, verb: '向你提问' },
+  Skill: { icon: <Wrench size={14} />, verb: '使用技能' }
+}
+
+function metaOf(name: string) {
+  if (META[name]) return META[name]
+  if (name.startsWith('mcp__')) {
+    const [, server, ...rest] = name.split('__')
+    return { icon: <Wrench size={14} />, verb: `${server} · ${rest.join('_')}` }
+  }
+  return { icon: <Wrench size={14} />, verb: name }
+}
+
+export function targetOf(t: { name: string; input: any }, cwd?: string): string {
+  const i = t.input ?? {}
+  switch (t.name) {
+    case 'Bash':
+    case 'PowerShell':
+      return i.description || i.command || ''
+    case 'Read':
+    case 'Edit':
+    case 'MultiEdit':
+    case 'Write':
+      return shortPath(i.file_path, cwd)
+    case 'NotebookEdit':
+      return shortPath(i.notebook_path, cwd)
+    case 'Glob':
+      return i.pattern ?? ''
+    case 'Grep':
+      return `${i.pattern ?? ''}${i.path ? ' · ' + shortPath(i.path, cwd) : ''}`
+    case 'LS':
+      return shortPath(i.path, cwd)
+    case 'WebFetch':
+      return i.url ?? ''
+    case 'WebSearch':
+      return i.query ?? ''
+    case 'Task':
+    case 'Agent':
+      return i.description ?? i.subagent_type ?? ''
+    case 'TodoWrite':
+      return `${(i.todos ?? []).length} 项`
+    case 'TaskCreate':
+      return i.subject ?? ''
+    case 'TaskUpdate':
+      return `#${i.taskId ?? ''} ${i.status ?? ''}`
+    case 'Skill':
+      return i.skill ?? i.command ?? ''
+    case 'AskUserQuestion':
+      return i.questions?.[0]?.question ?? ''
+    default: {
+      const first = Object.values(i).find((v) => typeof v === 'string') as string | undefined
+      return first ? first.slice(0, 80) : ''
+    }
+  }
+}
+
+const clip = (s: string | undefined, n = 20000) => (s && s.length > n ? s.slice(0, n) + `\n… 已截断 ${s.length - n} 字符` : (s ?? ''))
+
+function Result({ text, error }: { text?: string; error?: boolean }) {
+  if (!text) return null
+  const clean = text.replace(/<\/?tool_use_error>/g, '').trim()
+  return <pre className={cx('out', error && 'err')}>{clip(clean)}</pre>
+}
+
+function Todos({ todos }: { todos: { content: string; status: string; activeForm?: string }[] }) {
+  return (
+    <ul className="todos">
+      {todos.map((t, i) => (
+        <li key={i} className={t.status}>
+          <span className="todo-box">{t.status === 'completed' ? <Check size={11} /> : t.status === 'in_progress' ? <Spinner size={11} /> : null}</span>
+          <span>{t.status === 'in_progress' && t.activeForm ? t.activeForm : t.content}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function Body({ t, cwd }: { t: Tool; cwd?: string }) {
+  const i = t.input ?? {}
+  switch (t.name) {
+    case 'Bash':
+    case 'PowerShell':
+      return (
+        <>
+          <pre className="term">
+            <span className="prompt">$ </span>
+            {i.command}
+          </pre>
+          <Result text={t.result} error={t.status === 'error'} />
+        </>
+      )
+    case 'Edit':
+      return (
+        <>
+          <DiffView oldText={i.old_string ?? ''} newText={i.new_string ?? ''} />
+          {t.status === 'error' && <Result text={t.result} error />}
+        </>
+      )
+    case 'MultiEdit':
+      return (
+        <>
+          {(i.edits ?? []).map((e: any, k: number) => (
+            <DiffView key={k} oldText={e.old_string ?? ''} newText={e.new_string ?? ''} />
+          ))}
+          {t.status === 'error' && <Result text={t.result} error />}
+        </>
+      )
+    case 'Write':
+      return (
+        <>
+          <DiffView oldText="" newText={i.content ?? ''} limit={40} />
+          {t.status === 'error' && <Result text={t.result} error />}
+        </>
+      )
+    case 'TodoWrite':
+      return Array.isArray(i.todos) ? <Todos todos={i.todos} /> : null
+    case 'ExitPlanMode':
+      return i.plan ? <Markdown text={i.plan} /> : null
+    case 'AskUserQuestion':
+      return (
+        <>
+          {(i.questions ?? []).map((q: any, k: number) => (
+            <div className="qa" key={k}>
+              <b>{q.question}</b>
+              <div className="qa-opts">{(q.options ?? []).map((o: any) => o.label).join(' / ')}</div>
+            </div>
+          ))}
+          <Result text={t.result} />
+        </>
+      )
+    case 'Task':
+    case 'Agent':
+      return (
+        <>
+          {i.prompt && <div className="sub-prompt">{clip(i.prompt, 600)}</div>}
+          {t.children && t.children.length > 0 && (
+            <div className="nested">
+              <TimelineList items={t.children} cwd={cwd} nested />
+            </div>
+          )}
+          {t.result && <Markdown text={t.result} />}
+        </>
+      )
+    case 'Read':
+      return t.result ? <pre className="out">{clip(t.result, 6000)}</pre> : null
+    default:
+      return (
+        <>
+          {Object.keys(i).length > 0 && <pre className="out">{clip(JSON.stringify(i, null, 2), 4000)}</pre>}
+          <Result text={t.result} error={t.status === 'error'} />
+        </>
+      )
+  }
+}
+
+const AUTO_OPEN = new Set(['Edit', 'MultiEdit', 'Write', 'ExitPlanMode', 'TodoWrite'])
+
+export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: string }) {
+  const meta = metaOf(t.name)
+  const [userOpen, setUserOpen] = useState<boolean | null>(null)
+  const auto = (AUTO_OPEN.has(t.name) && t.status !== 'running') || t.status === 'error' || ((t.name === 'Task' || t.name === 'Agent') && t.status === 'running')
+  const open = userOpen ?? auto
+  const target = targetOf(t, cwd)
+  const stat = t.name === 'Edit' ? diffStat(t.input?.old_string ?? '', t.input?.new_string ?? '') : t.name === 'Write' ? diffStat('', t.input?.content ?? '') : t.name === 'MultiEdit' ? (t.input?.edits ?? []).reduce((a: any, e: any) => { const s = diffStat(e.old_string ?? '', e.new_string ?? ''); return { add: a.add + s.add, del: a.del + s.del } }, { add: 0, del: 0 }) : null
+  const dur = t.endTs ? fmtDuration(t.endTs - t.ts) : ''
+  return (
+    <div className={cx('tool', t.status, open && 'open')}>
+      <button className="tool-head" onClick={() => setUserOpen(!open)}>
+        <ChevronRight size={13} className="tool-caret" />
+        <span className="tool-icon">{meta.icon}</span>
+        <span className="tool-verb">{meta.verb}</span>
+        <span className="tool-target" title={target}>{target}</span>
+        {stat && (stat.add > 0 || stat.del > 0) && (
+          <span className="tool-stat">
+            <i className="a">+{stat.add}</i>
+            <i className="d">-{stat.del}</i>
+          </span>
+        )}
+        <span className="tool-dur">{dur}</span>
+        <span className="tool-status">{t.status === 'running' ? <Spinner size={13} /> : t.status === 'error' ? <CircleX size={14} /> : <CircleCheck size={14} />}</span>
+      </button>
+      {open && (
+        <div className="tool-body">
+          <Body t={t} cwd={cwd} />
+        </div>
+      )}
+    </div>
+  )
+})
+
+// ---------- 其它条目 ----------
+const UserMsg = memo(function UserMsg({ it }: { it: Extract<TItem, { kind: 'user' }> }) {
+  return (
+    <div className="msg-user">
+      <div className="bubble">
+        {it.images.length > 0 && (
+          <div className="bubble-imgs">
+            {it.images.map((src, i) => (
+              <img key={i} src={src} alt="" />
+            ))}
+          </div>
+        )}
+        {it.text && <div className="bubble-text">{it.text}</div>}
+      </div>
+      <div className="msg-actions">
+        <span className="msg-time">{fmtTime(it.ts).slice(11, 16)}</span>
+        <button className="icon-btn sm" title="复制" onClick={() => copyText(it.text)}>
+          <Copy size={13} />
+        </button>
+      </div>
+    </div>
+  )
+})
+
+const AssistantText = memo(function AssistantText({ it }: { it: Extract<TItem, { kind: 'text' }> }) {
+  return (
+    <div className={cx('msg-ai', it.streaming && 'streaming')}>
+      <Markdown text={it.text} />
+      {!it.streaming && (
+        <div className="msg-actions">
+          <button className="icon-btn sm" title="复制" onClick={() => copyText(it.text)}>
+            <Copy size={13} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+})
+
+const Thinking = memo(function Thinking({ it }: { it: Extract<TItem, { kind: 'thinking' }> }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className={cx('think', open && 'open')}>
+      <button className="think-head" onClick={() => setOpen(!open)}>
+        <ChevronRight size={13} className="tool-caret" />
+        <Brain size={13} />
+        <span className={cx(it.streaming && 'shimmer')}>{it.streaming ? '正在思考…' : '思考过程'}</span>
+      </button>
+      {open && <div className="think-body">{it.text}</div>}
+    </div>
+  )
+})
+
+const Notice = memo(function Notice({ it }: { it: Extract<TItem, { kind: 'notice' }> }) {
+  return <div className={cx('notice', it.level)}>{it.level === 'error' ? <X size={13} /> : null}<span>{it.text}</span></div>
+})
+
+const Turn = memo(function Turn({ it }: { it: Extract<TItem, { kind: 'turn' }> }) {
+  if (it.isError) {
+    return <div className="notice error"><X size={13} /><span>{it.text || '本轮执行失败'}</span></div>
+  }
+  const parts = [it.durationMs ? `用时 ${fmtDuration(it.durationMs)}` : '', it.numTurns ? `${it.numTurns} 步` : '', it.costUsd != null ? `$${it.costUsd.toFixed(4)}` : ''].filter(Boolean)
+  return <div className="turn-line"><span />{parts.join(' · ') || '已完成'}<span /></div>
+})
+
+export function TimelineList({ items, cwd, nested }: { items: TItem[]; cwd?: string; nested?: boolean }) {
+  return (
+    <div className={cx('timeline', nested && 'nested-tl')}>
+      {items.map((it) => {
+        switch (it.kind) {
+          case 'user':
+            return <UserMsg key={it.id} it={it} />
+          case 'text':
+            return <AssistantText key={it.id} it={it} />
+          case 'thinking':
+            return <Thinking key={it.id} it={it} />
+          case 'tool':
+            return <ToolCard key={it.id} t={it} cwd={cwd} />
+          case 'notice':
+            return <Notice key={it.id} it={it} />
+          case 'turn':
+            return <Turn key={it.id} it={it} />
+        }
+      })}
+    </div>
+  )
+}

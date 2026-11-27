@@ -1,0 +1,65 @@
+# 启用方法：复制为 .github/workflows/release.yml 再提交（推送工作流文件需要 GitHub 授权带 workflow 权限：gh auth refresh -s workflow）。
+# 推送形如 v0.1.2 的标签后，自动构建 mac(Apple Silicon) 与 Windows 的 zip，生成 SHA256SUMS.txt 并创建 GitHub Release。
+# 客户端的“版本检查”读取的就是这个 Release。
+# 注意：这个工作流还没有在真实的 GitHub 环境里跑过；第一次使用请留意 Actions 页面的运行结果。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest # Apple Silicon (arm64)
+            script: dist:mac-zip
+          - os: windows-latest
+            script: dist:win-zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: 检查标签与 package.json 版本一致
+        shell: bash
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$v" ]; then
+            echo "标签 ${GITHUB_REF_NAME} 与 package.json 版本 v$v 不一致"; exit 1
+          fi
+      - run: npm run ${{ matrix.script }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.os }}
+          path: release/DeskCode-*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 创建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          cd dist && sha256sum DeskCode-*.zip > SHA256SUMS.txt && cat SHA256SUMS.txt && cd ..
+          node scripts/release.mjs notes "$ver" > notes.md
+          gh release create "v$ver" dist/DeskCode-*.zip dist/SHA256SUMS.txt \
+            --title "DeskCode v$ver" --notes-file notes.md --target "$GITHUB_SHA"

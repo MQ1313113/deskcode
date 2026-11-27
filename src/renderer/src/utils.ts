@@ -1,0 +1,160 @@
+import type { ImageAttachment } from '@shared/types'
+
+export function relTime(ts: number): string {
+  const d = Date.now() - ts
+  if (d < 45_000) return '刚刚'
+  if (d < 3_600_000) return `${Math.max(1, Math.round(d / 60_000))} 分钟`
+  if (d < 86_400_000) return `${Math.round(d / 3_600_000)} 小时`
+  if (d < 86_400_000 * 30) return `${Math.round(d / 86_400_000)} 天`
+  if (d < 86_400_000 * 365) return `${Math.round(d / (86_400_000 * 30))} 个月`
+  return `${Math.round(d / (86_400_000 * 365))} 年`
+}
+
+export function fmtTime(ts: number): string {
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+export function fmtDuration(ms?: number): string {
+  if (!ms && ms !== 0) return ''
+  if (ms < 1000) return `${ms}ms`
+  const s = ms / 1000
+  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)}s`
+  const m = Math.floor(s / 60)
+  return `${m}m ${Math.round(s % 60)}s`
+}
+
+export function baseName(p: string): string {
+  const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/)
+  return parts[parts.length - 1] || p
+}
+
+/** 把绝对路径显示成相对 cwd 的短路径 */
+export function shortPath(p: string | undefined, cwd?: string): string {
+  if (!p) return ''
+  if (cwd && p.startsWith(cwd)) {
+    const r = p.slice(cwd.length).replace(/^[\\/]+/, '')
+    return r || '.'
+  }
+  return p
+}
+
+export function homeShort(p: string, home: string): string {
+  if (home && p.startsWith(home)) return '~' + p.slice(home.length)
+  return p
+}
+
+export function fileToAttachment(file: File): Promise<ImageAttachment & { preview: string }> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader()
+    fr.onerror = () => reject(fr.error)
+    fr.onload = () => {
+      const url = String(fr.result)
+      const m = /^data:([^;]+);base64,(.*)$/.exec(url)
+      if (!m) return reject(new Error('无法读取图片'))
+      resolve({ mediaType: m[1], data: m[2], name: file.name, preview: url })
+    }
+    fr.readAsDataURL(file)
+  })
+}
+
+let audioCtx: AudioContext | null = null
+/** 强提醒提示音：两声短促的提示 */
+export function beep(strong = true) {
+  try {
+    audioCtx ??= new AudioContext()
+    const ctx = audioCtx
+    const t0 = ctx.currentTime
+    const tones = strong ? [880, 1175] : [740]
+    tones.forEach((f, i) => {
+      const o = ctx.createOscillator()
+      const g = ctx.createGain()
+      o.type = 'sine'
+      o.frequency.value = f
+      g.gain.setValueAtTime(0.0001, t0 + i * 0.16)
+      g.gain.exponentialRampToValueAtTime(0.18, t0 + i * 0.16 + 0.02)
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.16 + 0.15)
+      o.connect(g).connect(ctx.destination)
+      o.start(t0 + i * 0.16)
+      o.stop(t0 + i * 0.16 + 0.16)
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
+export function copyText(t: string) {
+  void navigator.clipboard?.writeText(t)
+}
+
+export function isBroadDir(p: string, home: string): boolean {
+  const n = p.replace(/[\\/]+$/, '')
+  if (!n || /^[A-Za-z]:$/.test(n)) return true
+  if (n === home.replace(/[\\/]+$/, '')) return true
+  return ['/Users', '/home', '/Library', '/System', '/usr', '/etc', '/var', 'C:\\Users', 'C:\\Windows'].some((x) => n.toLowerCase() === x.toLowerCase())
+}
+
+export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
+
+/** 在终端里恢复该会话的命令 */
+export function resumeCommand(platform: string, cwd: string, id: string): string {
+  if (platform === 'win32') return `cd /d "${cwd}" && claude --resume ${id}`
+  return `cd '${cwd.replace(/'/g, `'\\''`)}' && claude --resume ${id}`
+}
+
+const ACTIONS: Record<string, string> = {
+  'task.create': '创建任务',
+  'message.send': '发送消息',
+  'permission.request': '请求授权',
+  'permission.allow': '允许操作',
+  'permission.allow_always': '始终允许',
+  'permission.deny': '拒绝操作',
+  'task.interrupt': '中断任务',
+  'task.mode': '切换权限模式',
+  'task.model': '切换模型',
+  'task.rename': '重命名任务',
+  'task.pin': '置顶任务',
+  'task.unpin': '取消置顶',
+  'task.archive': '归档任务',
+  'task.unarchive': '取消归档',
+  'task.delete': '删除任务',
+  'task.error': '任务异常',
+  'project.trust': '信任目录',
+  'settings.change': '修改设置',
+  'oplog.export': '导出记录',
+  'app.start': '应用启动',
+  'app.quit': '应用退出',
+  'session.init': '会话已建立',
+  'turn.done': '本轮完成',
+  'turn.error': '本轮失败',
+  'turn.interrupted': '本轮被中断',
+  'env.login.start': '发起登录',
+  'env.install.claude': '安装 Claude Code',
+  'env.install.git': '安装 Git',
+  'notify.approval': '提醒：待确认',
+  'notify.question': '提醒：待回答',
+  'notify.done': '提醒：任务完成',
+  'notify.error': '提醒：任务出错',
+  'notify.system': '系统提醒',
+  'update.check': '检查更新',
+  'update.check.fail': '检查更新失败',
+  'update.uptodate': '已是最新版本',
+  'update.found': '发现新版本',
+  'update.download.start': '开始下载更新',
+  'update.download.verified': '更新包校验',
+  'update.download.done': '更新包就绪',
+  'update.download.fail': '下载更新失败',
+  'update.download.cancel': '取消下载更新',
+  'update.install': '重启并更新',
+  'update.installed': '更新完成',
+  'update.install.fail': '更新未完成',
+  'update.skip': '跳过此版本',
+  'update.openPage': '打开发布页'
+}
+
+export function actionLabel(a: string): string {
+  if (ACTIONS[a]) return ACTIONS[a]
+  if (a.startsWith('tool.')) return `调用 ${a.slice(5)}`
+  return a
+}

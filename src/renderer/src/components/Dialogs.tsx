@@ -1,0 +1,280 @@
+import { useEffect, useRef, useState } from 'react'
+import { AlertTriangle, CheckCircle2, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, SquareTerminal, Wand2, BellRing } from 'lucide-react'
+import { MODE_OPTIONS, MODEL_OPTIONS, type EnvCheckItem, type PermissionMode } from '@shared/types'
+import { api } from '../api'
+import { useStore } from '../store'
+import { baseName, cx, homeShort, isBroadDir } from '../utils'
+import { Modal, Segmented, Select, Spinner, Toggle } from './ui'
+import { UpdateSettings } from './Update'
+
+// ---------------- 设置 ----------------
+export function SettingsDialog() {
+  const settings = useStore((s) => s.settings)
+  const save = useStore((s) => s.saveSettings)
+  const toast = useStore((s) => s.toast)
+  const [keyDraft, setKeyDraft] = useState('')
+  const [proxy, setProxy] = useState(settings.proxy)
+  const [base, setBase] = useState(settings.apiBaseUrl)
+  const [extra, setExtra] = useState(settings.extraEnv)
+  const [cpath, setCpath] = useState(settings.claudePath)
+  const close = () => useStore.setState({ settingsOpen: false })
+
+  const saveNet = async () => {
+    await save({ proxy: proxy.trim(), apiBaseUrl: base.trim(), extraEnv: extra, claudePath: cpath.trim(), ...(keyDraft ? { apiKeyPlain: keyDraft } : {}) })
+    setKeyDraft('')
+    toast('已保存，新开始的会话将使用新配置')
+  }
+
+  return (
+    <Modal title="设置" width={640} onClose={close}>
+      <div className="form">
+        <section>
+          <h4>外观与默认值</h4>
+          <div className="field">
+            <label>主题</label>
+            <Segmented value={settings.theme} onChange={(theme) => void save({ theme })} options={[{ value: 'system', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }]} />
+          </div>
+          <div className="field">
+            <label>新任务默认权限</label>
+            <Select value={settings.defaultPermissionMode} items={MODE_OPTIONS.filter((m) => !m.danger).map((m) => ({ value: m.value, label: m.label, hint: m.hint }))} onChange={(v) => void save({ defaultPermissionMode: v as PermissionMode })} width={260} />
+          </div>
+          <div className="field">
+            <label>新任务默认模型</label>
+            <Select value={settings.defaultModel} items={MODEL_OPTIONS.map((m) => ({ value: m.value, label: m.label }))} onChange={(v) => void save({ defaultModel: v })} />
+          </div>
+        </section>
+
+        <section>
+          <h4>提醒</h4>
+          <div className="field row">
+            <div>
+              <label>系统通知</label>
+              <small>需要你确认、完成或出错时弹出系统通知，并让 Dock / 任务栏图标提醒</small>
+            </div>
+            <Toggle on={settings.notifyOS} onChange={(v) => void save({ notifyOS: v })} />
+          </div>
+          <div className="field row">
+            <div>
+              <label>提示音</label>
+              <small>强提醒事项出现时播放短促的提示音</small>
+            </div>
+            <Toggle on={settings.notifySound} onChange={(v) => void save({ notifySound: v })} />
+          </div>
+        </section>
+
+        <section>
+          <h4>Claude Code 与网络</h4>
+          <div className="field">
+            <label>claude 路径</label>
+            <input className="input" placeholder="留空 = 自动检测（推荐）" value={cpath} onChange={(e) => setCpath(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>网络代理</label>
+            <input className="input" placeholder="例如 http://127.0.0.1:7890（留空则沿用终端环境）" value={proxy} onChange={(e) => setProxy(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>自定义 API 地址</label>
+            <input className="input" placeholder="ANTHROPIC_BASE_URL（可选，用于网关 / 中转）" value={base} onChange={(e) => setBase(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>API Key / Token</label>
+            <div className="row gap">
+              <Select value={settings.apiKeyKind} items={[{ value: 'apiKey', label: 'API Key' }, { value: 'authToken', label: 'Auth Token' }]} onChange={(v) => void save({ apiKeyKind: v as 'apiKey' | 'authToken' })} />
+              <input className="input grow" type="password" placeholder={settings.apiKeyEnc ? '已加密保存，留空则不修改' : '可选；已用 claude 登录时无需填写'} value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)} />
+              {settings.apiKeyEnc && (
+                <button className="btn sm ghost" onClick={() => void save({ apiKeyPlain: '' }).then(() => toast('已清除'))}>清除</button>
+              )}
+            </div>
+          </div>
+          <div className="field">
+            <label>额外环境变量</label>
+            <textarea className="input mono" rows={3} placeholder={'每行一项，例如：\nANTHROPIC_MODEL=claude-sonnet-4-5'} value={extra} onChange={(e) => setExtra(e.target.value)} />
+          </div>
+          <div className="row gap">
+            <button className="btn primary" onClick={() => void saveNet()}>保存</button>
+            <button className="btn" onClick={() => (close(), useStore.setState({ envOpen: true }), void useStore.getState().checkEnv())}>打开环境检测</button>
+          </div>
+        </section>
+        <UpdateSettings />
+      </div>
+    </Modal>
+  )
+}
+
+// ---------------- 环境向导 ----------------
+function StatusIcon({ s }: { s: EnvCheckItem['status'] }) {
+  if (s === 'ok') return <CheckCircle2 size={18} className="ico ok" />
+  if (s === 'checking') return <Spinner size={18} />
+  if (s === 'warn') return <CircleAlert size={18} className="ico warn" />
+  return <CircleX size={18} className="ico bad" />
+}
+
+export function EnvWizard() {
+  const { env, envBusy, envLogs, settings, app } = useStore()
+  const check = useStore((s) => s.checkEnv)
+  const autoFix = useStore((s) => s.runAutoFix)
+  const save = useStore((s) => s.saveSettings)
+  const [busyItem, setBusyItem] = useState<string | null>(null)
+  const logRef = useRef<HTMLDivElement>(null)
+  const close = () => {
+    useStore.setState({ envOpen: false })
+    if (!settings.setupDone && env?.ready) void save({ setupDone: true })
+  }
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
+  }, [envLogs])
+
+  const url = [...envLogs].reverse().find((l) => l.text.startsWith('__URL__'))?.text.slice(7)
+  const shown = envLogs.filter((l) => !l.text.startsWith('__'))
+  const busy = envBusy || !!busyItem
+
+  const one = async (id: string, fn: () => Promise<unknown>) => {
+    setBusyItem(id)
+    try {
+      await fn()
+      await check()
+    } finally {
+      setBusyItem(null)
+    }
+  }
+  const installCmd = app.platform === 'win32' ? 'powershell -NoProfile -Command "irm https://claude.ai/install.ps1 | iex"' : 'curl -fsSL https://claude.ai/install.sh | bash'
+
+  const action = (it: EnvCheckItem) => {
+    if (it.status === 'ok' || busy) return null
+    if (it.id === 'claude') return <button className="btn sm primary" onClick={() => void one('claude', () => api.env.installClaude())}>{it.fixLabel ?? '安装'}</button>
+    if (it.id === 'git' && it.fixable) return <button className="btn sm" onClick={() => void one('git', () => api.env.installGit())}>{it.fixLabel ?? '安装'}</button>
+    if (it.id === 'auth' && env?.claudePath)
+      return (
+        <div className="row gap">
+          <button className="btn sm primary" onClick={() => void api.env.login()}><LogIn size={13} /> 登录账号</button>
+          <button className="btn sm" onClick={() => (useStore.setState({ settingsOpen: true }))}>改用 API Key</button>
+        </div>
+      )
+    return null
+  }
+
+  const ready = !!env?.ready
+  return (
+    <Modal
+      title={<span className="row gap"><Wand2 size={16} /> 环境检测</span>}
+      width={700}
+      onClose={close}
+      footer={
+        <>
+          <button className="btn ghost" onClick={() => void api.env.openTerminal(installCmd)}><SquareTerminal size={14} /> 在终端中安装</button>
+          <span className="grow" />
+          <button className="btn" disabled={busy} onClick={() => void check()}><RefreshCw size={14} className={cx(envBusy && 'spin')} /> 重新检测</button>
+          {ready ? (
+            <button className="btn primary" onClick={close}>开始使用</button>
+          ) : (
+            <button className="btn primary" disabled={busy} onClick={() => void autoFix()}>
+              {busy ? <Spinner size={14} /> : <Wand2 size={14} />} 一键检测并安装
+            </button>
+          )}
+        </>
+      }
+    >
+      <p className="wiz-intro">DeskCode 直接使用你电脑上的 Claude Code，<b>不需要另外登录</b>。缺少的组件可以在这里一键装好。</p>
+      <div className="env-list">
+        {(env?.items ?? []).map((it) => (
+          <div className={cx('env-item', it.status)} key={it.id}>
+            <StatusIcon s={busyItem === it.id ? 'checking' : it.status} />
+            <div className="env-main">
+              <div className="env-title">
+                {it.title}
+                {it.required && <span className="tag">必需</span>}
+              </div>
+              <div className="env-detail">{it.detail}</div>
+            </div>
+            <div className="env-act">{action(it)}</div>
+          </div>
+        ))}
+        {!env && <div className="loading-hist"><Spinner size={16} /> 正在检测…</div>}
+      </div>
+      {env && !env.supported && (
+        <div className="inline-warn"><AlertTriangle size={14} /> 当前系统不在支持范围内（仅支持 Apple Silicon Mac 与 Windows），部分功能可能无法使用。</div>
+      )}
+      {url && (
+        <div className="login-url">
+          <LogIn size={14} /> 请在浏览器中完成授权：
+          <a href={url} onClick={(e) => (e.preventDefault(), void api.app.openExternal(url))}>打开授权页面 <ExternalLink size={12} /></a>
+        </div>
+      )}
+      {shown.length > 0 && (
+        <div className="env-log" ref={logRef}>
+          {shown.map((l, i) => (
+            <div key={i} className={cx('log-line', l.stream)}>{l.text}</div>
+          ))}
+        </div>
+      )}
+      {env?.items.find((i) => i.id === 'auth')?.status !== 'ok' && env?.claudePath && (
+        <p className="wiz-note">没有账号也可以使用：在「设置 → Claude Code 与网络」中填入 API Key 或自定义网关地址。</p>
+      )}
+    </Modal>
+  )
+}
+
+// ---------------- 工作区信任 ----------------
+export function TrustDialog() {
+  const p = useStore((s) => s.trustPrompt)
+  const home = useStore((s) => s.app.home)
+  if (!p) return null
+  const broad = isBroadDir(p.cwd, home)
+  const close = () => useStore.setState({ trustPrompt: null })
+  return (
+    <Modal
+      title={<span className="row gap"><ShieldAlert size={16} /> 要信任这个文件夹吗？</span>}
+      width={500}
+      onClose={close}
+      footer={
+        <>
+          <button className="btn" onClick={close}>取消</button>
+          <button
+            className={cx('btn solid', broad ? 'danger' : 'primary')}
+            onClick={() => {
+              const go = p.onOk
+              close()
+              void api.projects.trust(p.cwd).then(() => {
+                void useStore.getState().refreshProjects()
+                go()
+              })
+            }}
+          >
+            {broad ? '我了解风险，信任并继续' : '信任并继续'}
+          </button>
+        </>
+      }
+    >
+      <div className="trust-path">{homeShort(p.cwd, home)}</div>
+      <p>Claude 将可以读取、修改并运行此文件夹中的文件和命令。请只在你信任其内容时继续（与终端里 <code>claude</code> 首次进入目录时的「trust this folder」提示一致）。</p>
+      {broad && (
+        <div className="inline-warn danger">
+          <AlertTriangle size={14} /> 「{baseName(p.cwd) || p.cwd}」是范围很大的目录，其中可能包含大量个人文件。建议取消后改选具体的项目文件夹。
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+// ---------------- 全局强提醒横幅 ----------------
+export function AlertBanner() {
+  const perms = useStore((s) => s.perms)
+  const tasks = useStore((s) => s.tasks)
+  const activeId = useStore((s) => s.activeId)
+  const view = useStore((s) => s.view)
+  const openTask = useStore((s) => s.openTask)
+  const outside = perms.filter((p) => !(view === 'task' && p.taskId === activeId))
+  if (!outside.length) return null
+  const first = outside[0]
+  const t = tasks.find((x) => x.id === first.taskId)
+  const n = new Set(outside.map((p) => p.taskId)).size
+  return (
+    <div className="alert-banner" role="alert">
+      <BellRing size={16} className="ring" />
+      <span>
+        {n > 1 ? `有 ${n} 个任务` : `任务「${t?.title ?? '未命名'}」`}正在等你确认（共 {outside.length} 项）
+      </span>
+      <button className="btn sm" onClick={() => void openTask(first.taskId)}>立即处理</button>
+    </div>
+  )
+}

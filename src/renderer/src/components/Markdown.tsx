@@ -1,0 +1,136 @@
+import { memo, useState, type ReactNode } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import rehypeHighlight from 'rehype-highlight'
+import { diffLines } from 'diff'
+import { Check, Copy } from 'lucide-react'
+import { api } from '../api'
+import { copyText } from '../utils'
+
+function textOf(node: ReactNode): string {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (typeof node === 'object' && 'props' in node) return textOf((node as any).props?.children)
+  return ''
+}
+
+function Pre({ children }: { children?: ReactNode }) {
+  const [ok, setOk] = useState(false)
+  const code = textOf(children).replace(/\n$/, '')
+  const lang = /language-([\w-]+)/.exec(String((children as any)?.props?.className ?? ''))?.[1]
+  return (
+    <div className="codeblock">
+      <div className="codeblock-bar">
+        <span>{lang ?? 'text'}</span>
+        <button
+          className="icon-btn sm"
+          title="复制"
+          onClick={() => {
+            copyText(code)
+            setOk(true)
+            setTimeout(() => setOk(false), 1200)
+          }}
+        >
+          {ok ? <Check size={13} /> : <Copy size={13} />}
+        </button>
+      </div>
+      <pre>{children}</pre>
+    </div>
+  )
+}
+
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  return (
+    <div className="md">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
+        components={{
+          pre: Pre as any,
+          a: ({ href, children }) => (
+            <a
+              href={href}
+              onClick={(e) => {
+                e.preventDefault()
+                if (href && /^https?:\/\//.test(href)) void api.app.openExternal(href)
+              }}
+            >
+              {children}
+            </a>
+          ),
+          table: ({ children }) => (
+            <div className="md-table">
+              <table>{children}</table>
+            </div>
+          )
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+})
+
+// ---------- Diff ----------
+export function diffStat(oldText: string, newText: string) {
+  let add = 0
+  let del = 0
+  for (const p of diffLines(oldText ?? '', newText ?? '')) {
+    const n = p.count ?? p.value.split('\n').length - (p.value.endsWith('\n') ? 1 : 0)
+    if (p.added) add += n
+    else if (p.removed) del += n
+  }
+  return { add, del }
+}
+
+export function DiffView({ oldText, newText, limit = 80 }: { oldText: string; newText: string; limit?: number }) {
+  const [all, setAll] = useState(false)
+  const parts = diffLines(oldText ?? '', newText ?? '')
+  const rows: { t: ' ' | '+' | '-'; s: string }[] = []
+  for (const p of parts) {
+    const lines = p.value.replace(/\n$/, '').split('\n')
+    for (const s of lines) rows.push({ t: p.added ? '+' : p.removed ? '-' : ' ', s })
+  }
+  // 折叠超长的未改动区域
+  const view: ({ t: ' ' | '+' | '-'; s: string } | { fold: number })[] = []
+  let i = 0
+  while (i < rows.length) {
+    if (rows[i].t === ' ') {
+      let j = i
+      while (j < rows.length && rows[j].t === ' ') j++
+      const len = j - i
+      if (len > 8 && !all) {
+        const head = i === 0 ? 0 : 3
+        const tail = j === rows.length ? 0 : 3
+        for (let k = 0; k < head; k++) view.push(rows[i + k])
+        view.push({ fold: len - head - tail })
+        for (let k = len - tail; k < len; k++) view.push(rows[i + k])
+      } else for (let k = i; k < j; k++) view.push(rows[k])
+      i = j
+    } else view.push(rows[i++])
+  }
+  const shown = all ? view : view.slice(0, limit)
+  return (
+    <div className="diff">
+      {shown.map((r, idx) =>
+        'fold' in r ? (
+          <div className="diff-row fold" key={idx}>
+            <span className="diff-sign">⋯</span>
+            <span className="diff-text">{r.fold} 行未改动</span>
+          </div>
+        ) : (
+          <div className={`diff-row ${r.t === '+' ? 'add' : r.t === '-' ? 'del' : ''}`} key={idx}>
+            <span className="diff-sign">{r.t === ' ' ? '' : r.t}</span>
+            <span className="diff-text">{r.s || ' '}</span>
+          </div>
+        )
+      )}
+      {!all && view.length > limit && (
+        <button className="diff-more" onClick={() => setAll(true)}>
+          展开其余 {view.length - limit} 行
+        </button>
+      )}
+    </div>
+  )
+}
