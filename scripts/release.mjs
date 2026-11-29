@@ -4,11 +4,12 @@
 //
 // 用法：
 //   node scripts/release.mjs build           构建 mac(arm64) / win(x64) 的安装包，生成 SHA256SUMS.txt：
-//                                              mac：DeskCode-<版本>-mac-arm64.pkg（安装程序）+ .zip（应用内更新用），自动 ad-hoc 签名
+//                                              mac：DeskCode-<版本>-mac-arm64.dmg（拖拽安装）+ .pkg（安装程序）+ .zip（应用内更新用），自动 ad-hoc 签名
 //                                              win：DeskCode-<版本>-win-x64-setup.exe（安装程序）+ .zip（应用内更新/免安装）
 //                                              在 Linux 上构建 setup.exe 需要 wine（含 32 位支持）；没有 wine 时只出 zip
 //   node scripts/release.mjs publish         build + 在 GitHub 上创建 Release 并上传（需要已登录的 gh，且代码已推送）
 //   node scripts/release.mjs notes <版本>    打印 CHANGELOG.md 里该版本的更新说明（也会显示在客户端的“更新内容”里）
+//                                            加 --page 打印发布页正文（更新说明 + build/release-install.md 安装指南）
 // 选项：
 //   --skip-build      不重新构建，直接使用 release/ 里已有的包
 //   --only=mac|win    只构建一个平台（publish 时需要配合 --allow-partial）
@@ -21,6 +22,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, st
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildMacPkg, ensureMkbom } from './macpkg.mjs'
+import { buildMacDmg, ensureDmgTools } from './macdmg.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
@@ -58,6 +60,17 @@ function repoFromPkg() {
   const m = /(?:github\.com[/:]|^github:|^)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(String(r).trim())
   return m ? m[1] : ''
 }
+// 发布页正文：更新说明 + 安装指南（build/release-install.md）。
+// 安装指南放在 INSTALL_MARK 之后，客户端的“更新内容”只显示标记之前的部分。
+const INSTALL_MARK = '<!-- deskcode:install -->'
+function pageNotesFor(ver) {
+  const f = join(ROOT, 'build', 'release-install.md')
+  const base = notesFor(ver)
+  if (!existsSync(f)) return base
+  const repo = opt('repo') || repoFromPkg() || 'MQ1313113/deskcode'
+  const guide = readFileSync(f, 'utf8').replaceAll('{{VERSION}}', ver).replaceAll('{{REPO}}', repo).trim()
+  return `${base}\n\n${INSTALL_MARK}\n\n${guide}\n`
+}
 function notesFor(ver) {
   const f = join(ROOT, 'CHANGELOG.md')
   if (!existsSync(f)) return `DeskCode v${ver}`
@@ -71,7 +84,8 @@ function notesFor(ver) {
 }
 
 if (cmd === 'notes') {
-  console.log(notesFor(args.filter((a) => !a.startsWith('--'))[1] || VERSION))
+  const v = args.filter((a) => !a.startsWith('--'))[1] || VERSION
+  console.log(flag('page') ? pageNotesFor(v) : notesFor(v))
   process.exit(0)
 }
 
@@ -113,6 +127,7 @@ function ensureDeps() {
 }
 const macZip = () => join(OUT, `DeskCode-${VERSION}-mac-arm64.zip`)
 const macPkg = () => join(OUT, `DeskCode-${VERSION}-mac-arm64.pkg`)
+const macDmg = () => join(OUT, `DeskCode-${VERSION}-mac-arm64.dmg`)
 const winZip = () => join(OUT, `DeskCode-${VERSION}-win-x64.zip`)
 const winSetup = () => join(OUT, `DeskCode-${VERSION}-win-x64-setup.exe`)
 
@@ -131,6 +146,24 @@ async function buildPkg(app) {
   log(`mac 安装程序已生成：${macPkg()}（${r.files} 个文件）`)
 }
 
+// mac 磁盘映像（.dmg）：打开后把 DeskCode 拖到 Applications，窗口背景里写着首次打开的放行步骤
+async function buildDmg(app) {
+  log('生成 mac 磁盘映像（.dmg）…')
+  rmSync(macDmg(), { force: true })
+  let tools
+  if (process.platform !== 'darwin') {
+    try {
+      tools = ensureDmgTools(CACHE)
+    } catch (e) {
+      warn(`无法准备生成 dmg 的工具（${e.message}），跳过 .dmg。`)
+      return
+    }
+  }
+  const t0 = Date.now()
+  const r = await buildMacDmg({ app, out: macDmg(), root: ROOT, tools })
+  log(`mac 磁盘映像已生成：${macDmg()}（${(r.size / 1048576).toFixed(1)} MB，${r.files} 个文件，${r.links} 个符号链接，${((Date.now() - t0) / 1000).toFixed(0)} 秒）`)
+}
+
 async function buildMac() {
   log(`构建 mac (Apple Silicon) 包 v${VERSION}…`)
   run('npm', ['run', 'dist:mac-zip'])
@@ -142,6 +175,7 @@ async function buildMac() {
     const r = spawnSync('codesign', ['--verify', '--deep', app], { stdio: 'inherit' })
     if (r.status !== 0) warn('codesign 校验没有通过，请检查上面的输出。')
     await buildPkg(app)
+    await buildDmg(app)
     return
   }
   const rc = await ensureRcodesign()
@@ -159,6 +193,7 @@ async function buildMac() {
   run('zip', ['-ryqX9', macZip(), 'DeskCode.app'], { cwd: appDir })
   log('mac 包已重新打包（含签名）：', macZip())
   await buildPkg(app)
+  await buildDmg(app)
 }
 function buildWin() {
   log(`构建 Windows (x64) 包 v${VERSION}…`)
@@ -176,7 +211,7 @@ function buildWin() {
 }
 
 function collect() {
-  const files = [macPkg(), macZip(), winSetup(), winZip()].filter((f) => existsSync(f))
+  const files = [macDmg(), macPkg(), macZip(), winSetup(), winZip()].filter((f) => existsSync(f))
   return files
 }
 function writeSums(files) {
@@ -207,7 +242,7 @@ async function publish() {
   const repo = opt('repo') || repoFromPkg()
   if (!repo) die('不知道要发布到哪个仓库：请在 package.json 里设置 repository，或加 --repo=用户名/仓库名。')
   if (!has('gh')) {
-    die(`没有找到 GitHub 命令行工具 gh。\n  方案一：安装 gh 并执行 gh auth login 后重试；\n  方案二：打开 https://github.com/${repo}/releases/new ，标签填 v${VERSION}，把 release/ 里的 DeskCode-${VERSION}-*（.pkg / .zip / -setup.exe）和 SHA256SUMS.txt 拖进去发布。`, 2)
+    die(`没有找到 GitHub 命令行工具 gh。\n  方案一：安装 gh 并执行 gh auth login 后重试；\n  方案二：打开 https://github.com/${repo}/releases/new ，标签填 v${VERSION}，把 release/ 里的 DeskCode-${VERSION}-*（.dmg / .pkg / .zip / -setup.exe）和 SHA256SUMS.txt 拖进去发布，更新说明可用 node scripts/release.mjs notes --page 生成。`, 2)
   }
   if (spawnSync('gh', ['release', 'view', `v${VERSION}`, '--repo', repo], { stdio: 'ignore' }).status === 0) {
     die(`v${VERSION} 已经发布过了。请先在 package.json 里提升版本号（并在 CHANGELOG.md 里写好更新说明）。`)
@@ -216,7 +251,7 @@ async function publish() {
   if (!flag('allow-partial') && (!existsSync(macZip()) || !existsSync(winZip()))) die('mac 或 Windows 的包缺失；如确实只想发布一个平台，请加 --allow-partial。')
   const notes = join(CACHE, `notes-${VERSION}.md`)
   mkdirSync(CACHE, { recursive: true })
-  writeFileSync(notes, notesFor(VERSION))
+  writeFileSync(notes, pageNotesFor(VERSION))
   const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout?.trim()
   log(`创建 GitHub Release v${VERSION} → ${repo}`)
   run('gh', ['release', 'create', `v${VERSION}`, ...files, '--repo', repo, '--title', `DeskCode v${VERSION}`, '--notes-file', notes, ...(head ? ['--target', head] : []), ...(flag('draft') ? ['--draft'] : [])])

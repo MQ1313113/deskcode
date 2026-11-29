@@ -1,8 +1,9 @@
 // 把 Claude Agent SDK 的消息流（实时 / 历史）统一转换为界面可渲染的时间线条目。
 // 渲染进程与主进程都可使用，不依赖任何运行时库。
+import { extractAttachments, type FileAttachment } from './attachments'
 
 export type TItem =
-  | { kind: 'user'; id: string; text: string; images: string[]; ts: number }
+  | { kind: 'user'; id: string; text: string; images: string[]; files?: FileAttachment[]; ts: number }
   | { kind: 'text'; id: string; text: string; streaming?: boolean; final?: boolean; msgId?: string; ts: number }
   | { kind: 'thinking'; id: string; text: string; streaming?: boolean; final?: boolean; msgId?: string; ts: number }
   | {
@@ -78,8 +79,8 @@ export class TimelineBuilder {
   }
 
   /** 追加一条本地创建的用户消息（实时场景，SDK 不回显用户文本） */
-  addUser(text: string, images: string[] = [], ts = Date.now()) {
-    this.items = [...this.items, { kind: 'user', id: nid('u'), text, images, ts }]
+  addUser(text: string, images: string[] = [], files: FileAttachment[] = [], ts = Date.now()) {
+    this.items = [...this.items, { kind: 'user', id: nid('u'), text, images, files: files.length ? files : undefined, ts }]
   }
 
   addNotice(level: 'info' | 'warn' | 'error', text: string) {
@@ -328,16 +329,18 @@ export class TimelineBuilder {
         }
       }
       if (this.opts.history && !parent && (texts.length || images.length)) {
-        const text = this.cleanUserText(texts.join('\n'))
-        if (text || images.length) {
-          this.items = [...this.items, { kind: 'user', id: m.uuid ?? nid('u'), text, images, ts }]
+        const { text: body, files } = extractAttachments(texts.join('\n'))
+        const text = this.cleanUserText(body)
+        if (text || images.length || files.length) {
+          this.items = [...this.items, { kind: 'user', id: m.uuid ?? nid('u'), text, images, files: files.length ? files : undefined, ts }]
           return true
         }
       }
     } else if (typeof content === 'string' && this.opts.history && !parent) {
-      const text = this.cleanUserText(content)
-      if (text) {
-        this.items = [...this.items, { kind: 'user', id: m.uuid ?? nid('u'), text, images: [], ts }]
+      const { text: body, files } = extractAttachments(content)
+      const text = this.cleanUserText(body)
+      if (text || files.length) {
+        this.items = [...this.items, { kind: 'user', id: m.uuid ?? nid('u'), text, images: [], files: files.length ? files : undefined, ts }]
         return true
       }
     }

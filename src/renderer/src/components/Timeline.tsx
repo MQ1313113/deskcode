@@ -26,7 +26,7 @@ import type { TItem } from '@shared/timeline'
 import { resolveIn } from '@shared/files'
 import { DiffView, Markdown, diffStat } from './Markdown'
 import { Spinner } from './ui'
-import { FileChip, ImageCard, OutputsBlock, isIntercepted, segmentFiles, useStats } from './Files'
+import { AttachChips, FileChip, ImageCard, OutputsBlock, isIntercepted, segmentFiles, useStats } from './Files'
 import { findServiceIn } from './Services'
 import { useStore } from '../store'
 import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
@@ -335,7 +335,7 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
 })
 
 // ---------- 其它条目 ----------
-const UserMsg = memo(function UserMsg({ it }: { it: Extract<TItem, { kind: 'user' }> }) {
+const UserMsg = memo(function UserMsg({ it, taskId, cwd }: { it: Extract<TItem, { kind: 'user' }>; taskId?: string; cwd?: string }) {
   return (
     <div className="msg-user" data-tid={it.id}>
       <div className="bubble">
@@ -347,6 +347,7 @@ const UserMsg = memo(function UserMsg({ it }: { it: Extract<TItem, { kind: 'user
           </div>
         )}
         {it.text && <div className="bubble-text">{it.text}</div>}
+        {it.files && it.files.length > 0 && <AttachChips files={it.files} taskId={taskId} cwd={cwd} />}
       </div>
       <div className="msg-actions">
         <span className="msg-time">{fmtTime(it.ts).slice(11, 16)}</span>
@@ -399,10 +400,10 @@ const Turn = memo(function Turn({ it }: { it: Extract<TItem, { kind: 'turn' }> }
   return <div className="turn-line"><span />{parts.join(' · ') || '已完成'}<span /></div>
 })
 
-function Item({ it, cwd }: { it: TItem; cwd?: string }) {
+function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; taskId?: string }) {
   switch (it.kind) {
     case 'user':
-      return <UserMsg it={it} />
+      return <UserMsg it={it} taskId={taskId} cwd={cwd} />
     case 'text':
       return <AssistantText it={it} />
     case 'thinking':
@@ -429,7 +430,7 @@ export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; c
   return (
     <div className={cx('timeline', nested && 'nested-tl')}>
       {items.flatMap((it, i) => {
-        const el = <Item key={it.id} it={it} cwd={cwd} />
+        const el = <Item key={it.id} it={it} cwd={cwd} taskId={taskId} />
         const seg = segs.get(i)
         return seg ? [el, <OutputsBlock key={`out-${seg.start}`} paths={seg.paths} taskId={taskId!} cwd={cwd!} />] : [el]
       })}

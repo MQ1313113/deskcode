@@ -20,19 +20,31 @@ Claude Code 的桌面客户端。**免登录**：直接复用你电脑上已经�
 
 #### macOS（M 系列）
 
-**安装程序（推荐）**：下载 `DeskCode-<版本号>-mac-arm64.pkg`，双击 → 继续 → 安装（会要求输入一次开机密码）。装好后 DeskCode 会自动打开，以后从「应用程序」或启动台打开即可。不需要手动拖动，也不需要执行任何命令。
-
-> 因为没有购买 Apple 开发者证书，第一次双击 `.pkg` 时系统可能提示“无法验证开发者”或“Apple 无法检查其是否包含恶意软件”：点「完成」/「好」，然后打开 **系统设置 → 隐私与安全性**，滚到底部，在 “已阻止打开 DeskCode-….pkg” 旁边点 **仍要打开**，输入密码后安装程序就会出现。也可以在访达里 **按住 Control 点按** `.pkg` → 打开 → 打开。这一步只需要做一次。
->
-> 安装程序会：退出正在运行的旧版 DeskCode → 安装到「应用程序」（覆盖旧版本）→ 清除“来自网络”的隔离标记 → 以你的身份自动打开。你的任务记录和设置不受影响，以后的版本可以直接在应用内更新。
-
-**一行命令安装 / 升级**（喜欢用终端的话）：在「终端」里粘贴回车，会自动下载最新版本、校验 SHA-256、安装到「应用程序」并打开。用终端下载的文件不带隔离标记，所以不会出现任何“已损坏”“无法验证”的提示：
+**① 一行命令安装 / 升级（最省事，不会出现任何提示）**：打开「终端」（启动台 → 其他 → 终端），粘贴下面这行回车：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MQ1313113/deskcode/main/scripts/install-mac.sh | bash
 ```
 
-**zip 包（备用）**：`DeskCode-<版本号>-mac-arm64.zip` 主要给应用内更新使用。如果手动用 zip 安装：解压后把 `DeskCode.app` 拖进「应用程序」，再在「终端」执行一次 `xattr -cr /Applications/DeskCode.app`，否则首次打开会提示“已损坏”。
+它会自动下载最新版、用 GitHub 官方的 SHA-256 校验、安装到「应用程序」并打开。用终端下载的文件不带“来自网络”的隔离标记，所以不会出现“已损坏”“无法验证”之类的提示。网络不稳定时会断点续传；直连 GitHub 太慢会自动换加速线路接着下（加速线路下载的文件同样要通过官方 SHA-256 校验，不一致就拒绝安装）。再执行一次就是升级，任务记录和设置都会保留。
+
+> 可选环境变量：`DESKCODE_MIRRORS="https://你的加速前缀/"` 指定加速线路（填 `none` 表示只用直连）。
+
+**② DMG（习惯拖拽安装的话）**：下载 `DeskCode-<版本号>-mac-arm64.dmg`，双击打开，把 DeskCode 图标拖到右边的 Applications 文件夹，然后从「应用程序」或启动台打开。
+
+![Mac 首次安装图解](docs/images/mac-install-guide.png)
+
+因为没有购买 Apple 开发者证书（每年 99 美元）做公证，**第一次打开** 时 macOS 会提示 “Apple 无法验证‘DeskCode’是否包含恶意软件”。这不代表文件损坏，按下面做一次即可，以后双击就能直接打开，应用内更新也不会再提示：
+
+1. 在提示框里点 **「完成」**（不要点“移到废纸篓”）；
+2. 打开 **系统设置 → 隐私与安全性**，滚到页面最下面；
+3. 在 “已阻止打开 DeskCode” 旁边点 **「仍要打开」**，再点「打开」并输入开机密码。
+
+> macOS 14 及更早的系统也可以在访达里 **按住 Control 点按** DeskCode → 打开 → 打开；macOS 15（Sequoia）起苹果取消了这个办法，只能走“系统设置”。
+
+**③ PKG 安装程序（喜欢安装向导的话）**：下载 `DeskCode-<版本号>-mac-arm64.pkg`，双击 → 继续 → 安装。第一次双击 `.pkg` 时被拦下的是安装程序本身，同样按上面 3 步放行 `.pkg`。安装程序会退出正在运行的旧版 → 安装到「应用程序」（覆盖旧版本）→ 清除隔离标记 → 自动打开 DeskCode，装好的 DeskCode 不会再提示。
+
+**④ zip 包（备用）**：`DeskCode-<版本号>-mac-arm64.zip` 主要给应用内更新使用。如果手动用 zip 安装：解压后把 `DeskCode.app` 拖进「应用程序」，再在「终端」执行一次 `xattr -cr /Applications/DeskCode.app`，否则首次打开会提示“已损坏”。
 
 > 仍然打不开？再执行 `codesign --force --deep --sign - /Applications/DeskCode.app` 重新补签后重试（需要 Xcode 命令行工具，终端会提示安装）。
 
@@ -67,10 +79,10 @@ npm run dist:mac       # 在 Mac 上执行：生成 release/ 下的 .zip 和 .dm
 npm run dist:win       # 在 Windows 上执行：生成 release/ 下的安装程序 -setup.exe 和 .zip（x64）
 npm run dist:mac-zip   # 只打 mac 的 zip，可在 Linux 上交叉构建（Linux 上没有 codesign，需另用 rcodesign 补 ad-hoc 签名，或按上文在 Mac 上补签）
 npm run dist:win-zip   # 只打 Windows 的 zip，可在 Linux 上交叉构建（安装程序 .exe 需要在 Windows 上打）
-npm run release        # 一条龙：类型检查 → 打 mac 的 .pkg + .zip（自动 ad-hoc 签名）→ 打 Windows 的 -setup.exe + .zip → 生成 SHA256SUMS.txt（见「七、发布新版本」）
+npm run release        # 一条龙：类型检查 → 打 mac 的 .dmg + .pkg + .zip（自动 ad-hoc 签名）→ 打 Windows 的 -setup.exe + .zip → 生成 SHA256SUMS.txt（见「七、发布新版本」）
 ```
 
-`npm run release` 在 Mac、Linux 上都能生成 mac 的 `.pkg`（不依赖 Mac 自带的 pkgbuild，Linux 上会自动下载并编译 bomutils 到项目的 `.cache/`）；在 Linux 上生成 Windows 的 `-setup.exe` 需要装 wine（含 32 位支持：`sudo dpkg --add-architecture i386 && sudo apt install wine wine32:i386`），没有 wine 时只出 zip。
+`npm run release` 在 Mac、Linux 上都能生成 mac 的 `.pkg` 和 `.dmg`：Mac 上直接用系统自带的 `hdiutil`；Linux 上 `.pkg` 会自动下载并编译 bomutils，`.dmg` 需要先装 `hfsprogs`（`sudo apt install hfsprogs cmake`），libdmg-hfsplus 会自动下载固定版本并编译到项目的 `.cache/`，缺工具时跳过 `.dmg` 并给出提示。DMG 窗口的背景图和图标布局在 `build/dmg/`，改了 `background.html` 后执行 `python3 scripts/make-dmg-assets.py` 重新生成。在 Linux 上生成 Windows 的 `-setup.exe` 需要装 wine（含 32 位支持：`sudo dpkg --add-architecture i386 && sudo apt install wine wine32:i386`），没有 wine 时只出 zip。
 
 ---
 
@@ -95,6 +107,8 @@ npm run release        # 一条龙：类型检查 → 打 mac 的 .pkg + .zip（
 **新建任务**：左上角「新任务」→ 选择项目目录（最近用过的会列出来，包括你在终端里用过的目录）→ 输入需求 → Enter 发送。
 
 - `@` 引用项目里的文件；`/` 选择斜杠命令；可直接粘贴或拖入图片。
+- **附件**：点输入框左下角的回形针，或把文件 / 文件夹直接拖进来、粘贴进来，任何类型都可以（CSV、Excel、Word、PDF、压缩包、代码、整个文件夹……，一次最多 20 个）。附件不会被上传或复制，DeskCode 只是把文件的位置告诉 Claude，由 Claude 按需读取（表格、文档会自己用合适的工具或小脚本打开）；本次附上的文件自动允许读取，不用再逐个确认。PNG / JPG / GIF / WebP 小图会同时作为图片直接发给 Claude 看。
+- **模型**：输入框下方的模型下拉和终端里 `/model` 看到的一致——从你本机的 Claude Code 读取，显示模型名称、版本号和说明；换了 API Key、网关或 `ANTHROPIC_MODEL` 之类的环境变量后会自动重新读取，也可以点「刷新模型列表」。列表里没有的，可以选「其他模型…」直接填模型 ID。读取列表不发消息、不产生费用。
 - 中文输入法选字时按 Enter 不会误发送；`Shift+Enter` 换行。
 - `Cmd/Ctrl + N` 新任务，`Cmd/Ctrl + K` 搜索历史，`Cmd/Ctrl + F` 在当前对话里查找，`Cmd/Ctrl + ,` 打开设置。
 
@@ -188,13 +202,22 @@ npm run release        # 一条龙：类型检查 → 打 mac 的 .pkg + .zip（
 
 用 `.pkg` 或 `-setup.exe` 安装的版本同样支持应用内更新（`.pkg` 安装时已经把应用交给当前用户，所以更新时不用再输密码）。
 
+**下载慢、下到一半断了（0.3.1 起）**
+
+- **多条连接并行下载**：安装包分成几段同时下，比单条连接快得多；进度窗口会显示速度、剩余时间、走的线路和连接数。
+- **断点续传 + 自动重连**：Wi-Fi 切换、开关 VPN、休眠唤醒（也就是以前的 `ERR_NETWORK_CHANGED`）、某条连接卡住，都只会让那一段自动重连、从断点接着下，已经下好的部分不会重下；GitHub 的临时下载地址过期会自动换新的。实在连不上时会倒计时自动重试，关掉下载窗口、甚至退出 DeskCode 后再打开，也会接着上次的进度继续。
+- **自动选择下载线路**（设置 → 关于与更新 → 高级，默认开启）：直连 GitHub 太慢或连不上时，会自动测试几个公共加速线路（ghfast.top、gh-proxy.com 等），挑一个更快的接着下。**无论走哪条线路，都用 GitHub 官方给出的 SHA-256 校验**，被篡改的数据会自动丢弃并改回直连重下；拿不到官方校验值时不会用加速线路。
+- **固定加速前缀**：想一直用某个你信任的加速地址时填写（以 `/` 结尾，例如 `https://ghfast.top/`）。同样必须能从 GitHub 拿到校验值，否则拒绝安装。
+
+> 从 0.3.0 升级到 0.3.1 时，负责下载的还是 0.3.0 里的旧下载程序。如果应用内下载一直失败，直接用上面「一、安装」里的一行命令或 `.dmg` / `-setup.exe` 覆盖安装一次（任务和设置都会保留），之后的更新就会用新的下载方式。
+
 **什么时候只能手动更新**（界面会直接告诉你原因）：从源码运行（`git pull` 后重启即可）；macOS 上应用还在“下载”文件夹或磁盘映像里运行（先拖进「应用程序」再打开）；Windows 装在没有写入权限的位置（如 Program Files）。
 
 **网络不好 / 私有仓库**（设置 → 关于与更新 → 高级）：
 
 - 提示“GitHub 访问过于频繁”：GitHub 接口对未登录的访问按**网络出口**限制每小时 60 次，共用的代理 / VPN 节点、公司或学校网络很容易被别人用完。从 0.1.3 起，额度用完会自动改走备用通道（github.com 的发布页和下载地址，不占这个额度），一般感觉不到；两条路都不通时会告诉你大约几点恢复。
 - 访问 GitHub 要走代理：直接用「设置 → 网络代理」，更新也会走它。
-- 下载太慢：可以填「下载加速前缀」（你信任的下载加速地址）。为了安全，**用了加速前缀时必须能从 GitHub 拿到校验值，否则拒绝安装**。
+- 下载太慢：默认已经会自动选择更快的线路（见上面）；也可以填「固定加速前缀」（你信任的下载加速地址）。为了安全，**用了加速线路时必须能从 GitHub 拿到官方校验值，否则拒绝安装**。不想走任何加速线路就关掉「自动选择下载线路」。
 - 仓库是私有的（公开仓库一般不用填）：填一个只读 Token（GitHub → Settings → Developer settings → Fine-grained token，仓库权限只给 *Contents: Read-only*）。Token 用系统钥匙串加密保存。
 - 想让客户端跟着你自己的仓库更新：把「更新源」填成 `用户名/仓库名`。**如果你拿到的安装包还没写死仓库地址（`package.json` 没有 `repository`），第一次要在这里填一次**；之后用你自己发布的安装包（见「七、发布新版本」）就不用再填了。
 
@@ -223,6 +246,10 @@ npm run release        # 一条龙：类型检查 → 打 mac 的 .pkg + .zip（
 - **需要代理**：「设置 → 网络代理」。
 - **检查更新提示“没有找到已发布的版本”**：仓库名不对、还没发布 Release，或仓库是私有的（需要在「设置 → 关于与更新 → 高级」填只读 Token）。
 - **检查更新提示“GitHub 访问过于频繁”**：你所在网络的 GitHub 接口匿名额度（每小时 60 次，按网络出口计算）被用完了，通常是共用代理 / VPN 节点或公司网络里别人用的。0.1.3 起会自动走备用通道；0.1.1、0.1.2 遇到时可以等一会儿、换个代理节点，或直接点「发布页」下载最新安装包手动装一次。
+- **更新下载很慢，或下到一半提示 `ERR_NETWORK_CHANGED` 失败**：这是下载过程中网络发生了切换（Wi-Fi 切换、VPN / 代理重连、休眠唤醒等），0.3.0 及以前的版本遇到就会整个失败。0.3.1 起改成多连接、断点续传、自动重连，并会自动改用更快的加速线路（见「四、版本检查与更新」）。还在用 0.3.0 的话，这一次请用一行命令或 `.dmg` 手动覆盖安装。
+- **Mac 第一次打开提示 “Apple 无法验证……是否包含恶意软件”**：因为没有购买 Apple 开发者证书，不是文件损坏。点「完成」→ 系统设置 → 隐私与安全性 → 最下面点「仍要打开」→「打开」并输入密码，只需要一次（见「一、安装」里的图解）。想完全不出现这个提示，用一行命令安装。
+- **能不能发 CSV、Excel、Word、PDF 等文件**：可以（0.3.1 起）。以前只能发图片，是 DeskCode 自己的限制，Claude Code 本身是支持读这些文件的。点回形针或直接拖进输入框即可。
+- **模型下拉里没有我想用的模型 / 换了 Key 后列表没变**：点模型下拉里的「刷新模型列表」；列表来自你本机 Claude Code（和 `/model` 一致），读取失败时会显示内置的常用模型。也可以选「其他模型…」直接填模型 ID（例如网关提供的模型名）。
 - **想看底层日志**：「操作记录」页；或在终端里用 `DeskCode.app/Contents/MacOS/DeskCode` 启动查看输出。
 - **服务面板里的服务启动失败**：看卡片上的错误和下方输出；常见原因是命令依赖的环境变量只在你的终端配置里（DeskCode 会读取登录 shell 的环境，特殊的可以在服务的“环境变量”里补上）、端口被别的程序占用、运行目录不对。也可以直接点「让 Claude 看看」。
 - **服务停止后端口还被占着**：DeskCode 停止服务时会结束它的整个进程组；如果程序自己脱离了进程组（比如以守护进程方式运行的 `docker compose up -d`），需要用对应的命令关闭（例如 `docker compose down`），建议在服务面板里用前台方式运行（不带 `-d`）。
@@ -280,7 +307,7 @@ npm run release:publish                                                  # 构�
 2. 提交并推送代码，然后二选一：
    - **在本机发布**：`npm run release:publish`（构建 mac + Windows 的 zip，mac 包自动签名，生成 `SHA256SUMS.txt`，并用 `gh` 创建 Release 上传；需要已执行过 `gh auth login`）。只想先构建不发布：`npm run release`。
    - **交给 GitHub 构建**（先按上面的说明启用工作流）：`git tag v0.1.2 && git push --tags`，会在 GitHub 的 Mac 和 Windows 机器上构建并创建 Release（这个工作流尚未在真实环境跑过，首次使用请看一眼 Actions 页面）。
-3. 客户端应用内更新用的包名必须形如 `DeskCode-<版本>-mac-arm64.zip` / `DeskCode-<版本>-win-x64.zip`（上面两种方式都会自动满足）；tag 必须是 `v<版本>`。给新用户安装用的 `DeskCode-<版本>-mac-arm64.pkg` 和 `DeskCode-<版本>-win-x64-setup.exe` 也会一起上传（GitHub 工作流示例目前只打 zip）。
+3. 客户端应用内更新用的包名必须形如 `DeskCode-<版本>-mac-arm64.zip` / `DeskCode-<版本>-win-x64.zip`（上面两种方式都会自动满足）；tag 必须是 `v<版本>`。给新用户安装用的 `DeskCode-<版本>-mac-arm64.dmg`、`DeskCode-<版本>-mac-arm64.pkg` 和 `DeskCode-<版本>-win-x64-setup.exe` 也会一起上传（GitHub 工作流示例目前只打 zip）。发布页正文 = `CHANGELOG.md` 里这个版本的小节 + `build/release-install.md`（下载与首次安装说明，`{{VERSION}}`、`{{REPO}}` 会自动替换）；客户端「更新内容」只显示前半部分。预览：`node scripts/release.mjs notes --page`。
 
 `release.mjs` 需要的辅助工具（如 Linux 上给 mac 包签名用的 rcodesign）会在首次使用时下载到项目内的 `.cache/`（带 SHA-256 校验），不会改动你电脑上的现有环境，删除 `.cache/` 即可还原。
 

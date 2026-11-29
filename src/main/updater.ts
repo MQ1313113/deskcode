@@ -1,13 +1,12 @@
 import { app, net, session, shell, type BrowserWindow } from 'electron'
 import { execFile, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { once } from 'node:events'
-import { accessSync, constants, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { isNewer } from '@shared/version'
 import { DEFAULT_UPDATE_REPO } from '@shared/update-config'
 import type { UpdateInfo, UpdateState } from '@shared/types'
+import { BUILTIN_MIRRORS, download, isTransient, mirrorLabel, sha256File, type DlSource } from './download'
 import { notify, refreshBadge } from './notify'
 import { oplog } from './oplog'
 import * as store from './store'
@@ -24,6 +23,14 @@ let notifiedFound = ''
 let notifiedReady = ''
 let apiBlockedUntil = 0 // 接口额度恢复时间；在此之前直接走备用通道，不再浪费请求
 let lastRel: { rel: GhRelease; at: number; repo: string } | null = null // 最近一次查到的发布信息，下载时复用，少一次请求
+/** 下载失败后的自动续传重试（已下载的部分会保留） */
+let autoRetry: { version: string; n: number; timer: NodeJS.Timeout | null } = { version: '', n: 0, timer: null }
+const MAX_AUTO_RETRY = 3
+const RETRY_DELAY_MS = () => Number(process.env.DESKCODE_UPDATE_RETRY_MS) || 60_000
+const clearAutoRetry = () => {
+  if (autoRetry.timer) clearTimeout(autoRetry.timer)
+  autoRetry.timer = null
+}
 
 const API_BASE = () => (process.env.DESKCODE_UPDATE_API || 'https://api.github.com').replace(/\/+$/, '')
 /**
@@ -137,11 +144,26 @@ function withTimeout(ms: number, outer?: AbortSignal) {
 }
 function explain(e: any): string {
   const m = String(e?.message || e)
+  if (/ERR_NETWORK_CHANGED/i.test(m)) return '网络发生了切换（Wi-Fi、VPN 或代理重新连接），连接被中断。'
+  if (/ERR_NETWORK_IO_SUSPENDED/i.test(m)) return '电脑休眠导致连接中断。'
+  if (/^stall$/i.test(m)) return '连接长时间没有收到数据。'
   if (/timeout|aborted/i.test(m)) return '连接 GitHub 超时。网络不通时可在设置里填写代理，或使用“下载加速前缀”。'
   if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND|ERR_INTERNET_DISCONNECTED/i.test(m)) return '网络不可用，无法连接 GitHub。'
-  if (/ERR_CONNECTION_(REFUSED|RESET|CLOSED|TIMED_OUT|FAILED)|ERR_SSL|ERR_CERT|ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(m)) return '无法连接到 GitHub（连接被拒绝或中途断开）。请检查网络；访问不稳定时可在设置里填写代理或下载加速前缀。'
+  if (/ERR_CONNECTION_(REFUSED|RESET|CLOSED|TIMED_OUT|FAILED|ABORTED)|ERR_EMPTY_RESPONSE|ERR_HTTP2|ERR_QUIC|ERR_SSL|ERR_CERT|ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(m)) return '无法连接到 GitHub（连接被拒绝或中途断开）。请检查网络；访问不稳定时可在设置里填写代理或下载加速前缀。'
   if (/ERR_PROXY|ERR_TUNNEL/i.test(m)) return '代理连接失败，请检查设置里的代理地址。'
   return m
+}
+
+/** 检查更新的请求碰上网络波动（如 ERR_NETWORK_CHANGED）时自动再试两次 */
+async function retryNet<T>(fn: () => Promise<T>, signal?: AbortSignal, tries = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn()
+    } catch (e) {
+      if (signal?.aborted || i >= tries || e instanceof ApiUnavailable || !isTransient(e)) throw e
+      await new Promise((r) => setTimeout(r, 1200 * i))
+    }
+  }
 }
 
 interface GhAsset {
@@ -338,7 +360,7 @@ async function fetchLatest(repo: string, signal?: AbortSignal): Promise<GhReleas
   // 填了 Token：只走接口（私有仓库只能这样读；带 Token 的额度是每小时 5000 次）
   if (token()) {
     try {
-      return await fetchLatestApi(repo, signal)
+      return await retryNet(() => fetchLatestApi(repo, signal), signal)
     } catch (e) {
       if (e instanceof ApiUnavailable) throw new Error(e.resetAt ? `GitHub 访问过于频繁（这个 Token 的额度也用完了），约 ${hhmm(e.resetAt)} 恢复。` : `${e.detail}，请稍后再试。`)
       throw e
@@ -346,7 +368,7 @@ async function fetchLatest(repo: string, signal?: AbortSignal): Promise<GhReleas
   }
   if (Date.now() >= apiBlockedUntil) {
     try {
-      return await fetchLatestApi(repo, signal)
+      return await retryNet(() => fetchLatestApi(repo, signal), signal)
     } catch (e) {
       if (!(e instanceof ApiUnavailable)) throw e
       if (e.resetAt) apiBlockedUntil = e.resetAt
@@ -356,7 +378,7 @@ async function fetchLatest(repo: string, signal?: AbortSignal): Promise<GhReleas
     }
   }
   try {
-    const rel = await fetchLatestWeb(repo, signal)
+    const rel = await retryNet(() => fetchLatestWeb(repo, signal), signal)
     oplog('system', 'update.check.web', { detail: `通过备用通道（github.com 网页地址）获取到 ${rel.tag_name}` })
     return rel
   } catch (e: any) {
@@ -392,7 +414,8 @@ export async function checkForUpdate(opts: { manual: boolean }): Promise<UpdateS
     const info: UpdateInfo = {
       version,
       name: rel.name || `v${version}`,
-      notes: rel.body || '',
+      // 发布页正文后半部分是安装指南（标记之后），客户端里只显示更新说明
+      notes: (rel.body || '').split('<!-- deskcode:install -->')[0].replace(/\s*-{3,}\s*$/, '').trim(),
       publishedAt: rel.published_at || '',
       pageUrl: rel.html_url,
       assetName: asset?.name,
@@ -450,21 +473,33 @@ async function expectedSha256(rel: GhRelease, asset: GhAsset, signal: AbortSigna
   if (d) return d[1].toLowerCase()
   const sums = (rel.assets || []).find((a) => /^sha256sums(\.txt)?$/i.test(a.name))
   if (!sums) return null
-  const t = withTimeout(20000, signal)
+  const priv = !!token()
   try {
-    const priv = !!token()
-    // 校验值必须直接从 GitHub 取，不能经过“下载加速前缀”——否则镜像可以同时篡改文件和校验值
-    const res = await net.fetch(priv ? sums.url : sums.browser_download_url, { headers: headers(priv ? { Accept: 'application/octet-stream' } : {}), signal: t.signal })
-    if (!res.ok) return null
-    const line = (await res.text()).split(/\r?\n/).find((l) => l.trim().endsWith(asset.name))
-    const m = line?.match(/^([0-9a-f]{64})\s/i)
-    return m ? m[1].toLowerCase() : null
+    return await retryNet(async () => {
+      const t = withTimeout(20000, signal)
+      try {
+        // 校验值必须直接从 GitHub 取，不能经过加速线路——否则镜像可以同时篡改文件和校验值
+        const res = await net.fetch(priv ? sums.url : sums.browser_download_url, { headers: headers(priv ? { Accept: 'application/octet-stream' } : {}), signal: t.signal })
+        if (!res.ok) return null
+        const line = (await res.text()).split(/\r?\n/).find((l) => l.trim().endsWith(asset.name))
+        const m = line?.match(/^([0-9a-f]{64})\s/i)
+        return m ? m[1].toLowerCase() : null
+      } finally {
+        t.done()
+      }
+    }, signal)
   } catch {
     return null
-  } finally {
-    t.done()
   }
 }
+
+/** 内置加速线路（测试时可用 DESKCODE_UPDATE_MIRRORS 覆盖，逗号分隔） */
+const mirrorList = () =>
+  (process.env.DESKCODE_UPDATE_MIRRORS ?? '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .concat(process.env.DESKCODE_UPDATE_MIRRORS ? [] : BUILTIN_MIRRORS)
 
 async function extract(zip: string, out: string) {
   rmSync(out, { recursive: true, force: true })
@@ -484,66 +519,83 @@ async function extract(zip: string, out: string) {
   }
 }
 
-export async function downloadUpdate(opts: { manual: boolean }): Promise<UpdateState> {
+export async function downloadUpdate(opts: { manual: boolean; retry?: boolean }): Promise<UpdateState> {
   const info = state.info
   if (!info || state.status === 'downloading') return getUpdateState()
   if (state.status !== 'available' && state.status !== 'error') return getUpdateState()
+  clearAutoRetry()
+  if (!opts.retry || autoRetry.version !== info.version) autoRetry = { version: info.version, n: 0, timer: null }
   const repo = repoOf()
   dlAbort = new AbortController()
   const signal = dlAbort.signal
   if (opts.manual) resolveUpdateNotifs() // 用户已经做出决定
-  oplog(opts.manual ? 'user' : 'system', 'update.download.start', { detail: `v${info.version}` })
-  setState({ status: 'downloading', progress: { received: 0, total: info.assetSize || 0 }, error: undefined })
+  oplog(opts.manual ? 'user' : 'system', 'update.download.start', { detail: `v${info.version}${opts.retry ? `（自动重试第 ${autoRetry.n} 次）` : ''}` })
+  setState({ status: 'downloading', progress: { received: 0, total: info.assetSize || 0 }, error: undefined, retryAt: undefined })
   try {
     const fresh = lastRel && lastRel.repo === repo && Date.now() - lastRel.at < 30 * 60 * 1000 && String(lastRel.rel.tag_name).replace(/^v/i, '') === info.version
     const rel = fresh && lastRel ? lastRel.rel : await fetchLatest(repo, signal)
     if (String(rel.tag_name).replace(/^v/i, '') !== info.version) throw new Error('发布页刚刚又有了更新的版本，请重新检查更新。')
     const asset = pickAsset(rel)
     if (!asset) throw new Error(`新版本里没有适合这台电脑（${assetKey().replace('.zip', '')}）的安装包，请到发布页手动下载。`)
+    // 以前没下完的其他版本：断点已经没用了，清掉
+    for (const d of readdirSync(updatesDir())) if (/^\d+\.\d+\.\d+/.test(d) && d !== info.version) rmSync(join(updatesDir(), d), { recursive: true, force: true })
     const dir = join(updatesDir(), info.version)
     mkdirSync(dir, { recursive: true })
     const zip = join(dir, asset.name)
     const priv = !!token()
-    const url = priv ? asset.url : mirror(asset.browser_download_url)
-    // 先拿校验值再下载：走了加速前缀却没有可信校验值时，直接放弃，不浪费流量
+    const settings = store.getSettings()
+    const ua = `DeskCode/${app.getVersion()}`
+    // 先拿校验值再下载：只有拿到了 GitHub 官方的校验值，才允许经过加速线路
     const want = await expectedSha256(rel, asset, signal)
-    if (!want && url !== asset.browser_download_url && url !== asset.url) {
-      throw new Error('已启用“下载加速前缀”，但这个发布里没有可直接从 GitHub 获取的校验值（SHA-256），为安全起见已放弃。请清空加速前缀后重试，或到发布页手动下载。')
+    const direct: DlSource = priv
+      ? { id: 'direct', label: 'GitHub 直连', url: asset.url, headers: headers({ Accept: 'application/octet-stream' }), resolve: true, mirror: false }
+      : { id: 'direct', label: 'GitHub 直连', url: asset.browser_download_url, headers: { 'User-Agent': ua }, resolve: true, mirror: false }
+    const custom = (settings.updateMirror || '').trim()
+    let sources: DlSource[] = [direct]
+    let candidates: DlSource[] = []
+    if (!priv && want) {
+      if (custom) sources = [{ id: 'custom', label: mirrorLabel(custom), url: mirror(asset.browser_download_url), headers: {}, resolve: false, mirror: true, base: 1e12 }, { ...direct, base: 1 }]
+      else if (settings.updateAutoMirror !== false) candidates = mirrorList().map((m) => ({ id: `mirror:${m}`, label: mirrorLabel(m), url: m.replace(/\/*$/, '/') + asset.browser_download_url, headers: {}, resolve: false, mirror: true }))
+    } else if (custom && !priv) {
+      oplog('system', 'update.download.mirror.skip', { detail: '这个发布没有可直接从 GitHub 获取的校验值（SHA-256），为安全起见不使用下载加速前缀，改为直连' })
     }
-    const res = await net.fetch(url, { headers: headers(priv ? { Accept: 'application/octet-stream' } : {}), signal })
-    if (!res.ok || !res.body) throw new Error(`下载失败（HTTP ${res.status}）`)
-    const total = Number(res.headers.get('content-length')) || asset.size || 0
-    const hash = createHash('sha256')
-    const out = createWriteStream(zip)
-    const reader = res.body.getReader()
-    let received = 0
-    let lastEmit = 0
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      hash.update(value)
-      if (!out.write(value)) await once(out, 'drain')
-      received += value.length
-      const now = Date.now()
-      if (now - lastEmit > 250) {
-        lastEmit = now
-        setState({ progress: { received, total } })
-      }
+    const run = (srcs: DlSource[], cands: DlSource[]) =>
+      download({
+        dest: zip,
+        key: [info.version, asset.name, asset.size || '', want || ''].join('|'),
+        size: asset.size || undefined,
+        sources: srcs,
+        candidates: cands,
+        proxy: (settings.proxy || '').trim(),
+        ua,
+        signal,
+        onProgress: (p) => state.status === 'downloading' && setState({ progress: p }),
+        log: (m) => oplog('system', 'update.download.net', { detail: m })
+      })
+    let r = await run(sources, candidates)
+    let got = await sha256File(zip)
+    if (want && want !== got && r.viaMirror) {
+      // 加速线路给的数据不对：丢掉，只用 GitHub 直连重新下载一次
+      rmSync(zip, { force: true })
+      oplog('system', 'update.download.mirror.bad', { detail: `经加速线路下载的文件校验不一致（${r.used.join('，')}），已丢弃，改为直连 GitHub 重新下载` })
+      r = await run([direct], [])
+      got = await sha256File(zip)
     }
-    await new Promise<void>((resolve, reject) => out.end((err?: Error | null) => (err ? reject(err) : resolve())))
-    const got = hash.digest('hex')
     if (want && want !== got) {
       rmSync(zip, { force: true })
       throw new Error('下载的文件校验失败（SHA-256 不一致），已丢弃。请重试；如果反复出现，请到发布页手动下载。')
     }
-    oplog('system', 'update.download.verified', { detail: want ? `sha256 ${got.slice(0, 12)}… 校验通过` : '发布里没有校验值，已跳过校验' })
-    setState({ progress: { received, total: total || received } })
+    oplog('system', 'update.download.verified', {
+      detail: `${want ? `sha256 ${got.slice(0, 12)}… 校验通过` : '发布里没有校验值，已跳过校验'}｜${r.used.join('，')}${r.retries ? `｜自动重连 ${r.retries} 次` : ''}${r.resumedFrom ? `｜从 ${(r.resumedFrom / 1048576).toFixed(1)} MB 处续传` : ''}`
+    })
+    setState({ progress: { received: r.size, total: r.size } })
     const unpacked = join(dir, 'unpacked')
     await extract(zip, unpacked)
     const exe = process.platform === 'darwin' ? join(unpacked, 'DeskCode.app', 'Contents', 'MacOS', 'DeskCode') : process.platform === 'win32' ? join(unpacked, 'DeskCode.exe') : unpacked
     if (!existsSync(exe)) throw new Error('解压后的安装包不完整，已放弃更新。')
     readyDir = unpacked
     rmSync(zip, { force: true })
+    autoRetry = { version: '', n: 0, timer: null }
     setState({ status: 'ready', progress: undefined })
     oplog('system', 'update.download.done', { detail: `v${info.version} 已就绪` })
     if (notifiedReady !== info.version) {
@@ -551,14 +603,28 @@ export async function downloadUpdate(opts: { manual: boolean }): Promise<UpdateS
       notify({ kind: 'system', level: 'strong', title: `新版本 v${info.version} 已下载好`, body: '点击“重启并更新”即可完成。正在运行的任务会被中断，建议等它们结束后再更新。', ref: `update:${info.version}` })
     }
   } catch (e: any) {
-    if (signal.aborted && String(signal.reason?.message || signal.reason) !== 'timeout') {
-      setState({ status: 'available', progress: undefined })
-      oplog('user', 'update.download.cancel', { detail: `v${info.version}` })
+    if (signal.aborted) {
+      setState({ status: 'available', progress: undefined, retryAt: undefined })
+      oplog('user', 'update.download.cancel', { detail: `v${info.version}（已下载的部分会保留，下次接着下载）` })
     } else {
       const msg = explain(e)
-      oplog('system', 'update.download.fail', { detail: msg })
-      setState({ status: 'error', error: msg, progress: undefined })
-      if (!opts.manual) notify({ kind: 'error', level: 'normal', title: '新版本下载失败', body: `${msg} 可在“设置 → 关于与更新”里重试或手动下载。` })
+      const netFail = isTransient(e) || /没有任何进展|所有下载线路/.test(String(e?.message || ''))
+      if (netFail && autoRetry.n < MAX_AUTO_RETRY) {
+        autoRetry.n++
+        const delay = RETRY_DELAY_MS()
+        const ver = info.version
+        autoRetry.timer = setTimeout(() => {
+          autoRetry.timer = null
+          if (state.status === 'error' && state.info?.version === ver) void downloadUpdate({ manual: false, retry: true })
+        }, delay)
+        autoRetry.timer.unref?.()
+        oplog('system', 'update.download.fail', { detail: `${msg}｜${Math.round(delay / 1000)} 秒后自动续传（第 ${autoRetry.n}/${MAX_AUTO_RETRY} 次）` })
+        setState({ status: 'error', error: `${msg.replace(/[。.]$/, '')}。已下载的部分会保留，${Math.round(delay / 1000)} 秒后自动接着下载（第 ${autoRetry.n}/${MAX_AUTO_RETRY} 次），也可以点“重试下载”立即继续。`, progress: undefined, retryAt: Date.now() + delay })
+      } else {
+        oplog('system', 'update.download.fail', { detail: msg })
+        setState({ status: 'error', error: netFail ? `${msg.replace(/[。.]$/, '')}。已下载的部分会保留，点“重试下载”可接着下载；网络一直不稳定时，也可以到发布页手动下载安装包。` : msg, progress: undefined, retryAt: undefined })
+        if (!opts.manual) notify({ kind: 'error', level: 'normal', title: '新版本下载失败', body: `${msg} 可在“设置 → 关于与更新”里重试或手动下载。` })
+      }
     }
   } finally {
     dlAbort = null
@@ -566,6 +632,7 @@ export async function downloadUpdate(opts: { manual: boolean }): Promise<UpdateS
   return getUpdateState()
 }
 export function cancelDownload() {
+  clearAutoRetry()
   dlAbort?.abort(new Error('cancel'))
 }
 
@@ -662,6 +729,7 @@ export function installUpdate(): { ok: boolean; error?: string } {
 export function skipVersion() {
   const v = state.info?.version
   if (!v) return
+  clearAutoRetry()
   store.patchSettings({ skippedVersion: v })
   oplog('user', 'update.skip', { detail: `v${v}` })
   resolveUpdateNotifs()

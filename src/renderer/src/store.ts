@@ -15,8 +15,11 @@ import {
   type Settings,
   type SlashCommandInfo,
   type TaskListItem,
-  type UpdateState
+  type UpdateState,
+  type ModelList
 } from '@shared/types'
+import type { FileAttachment } from '@shared/attachments'
+import { FALLBACK_MODELS } from '@shared/models'
 import { api, errMsg, type AppInfo, type SettingsPatch } from './api'
 import { STATUS_LABEL, projectKey, type BgTaskView, type ServiceView } from '@shared/services'
 import { beep, baseName } from './utils'
@@ -59,6 +62,7 @@ export interface StartParams {
   cwd: string
   text: string
   images: (ImageAttachment & { preview?: string })[]
+  files: FileAttachment[]
   mode: PermissionMode
   model: string
 }
@@ -109,6 +113,8 @@ interface State {
   svcSel: string | null // 服务页里展开控制台的服务（bg: 开头为 Claude 的后台命令）
   svcEdit: SvcEditState | null
   svcDetect: string | null // 正在识别服务的项目目录
+  models: ModelList // Claude Code 当前可用的模型（与 /model 一致）
+  modelsLoading: boolean
 
   init(): Promise<void>
   refreshTasks(): Promise<void>
@@ -118,7 +124,8 @@ interface State {
   openNew(cwd?: string): void
   setView(v: View): void
   startTask(p: StartParams): Promise<void>
-  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[]): Promise<void>
+  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[]): Promise<void>
+  loadModels(cwd?: string, force?: boolean): Promise<void>
   interrupt(): Promise<void>
   respondPerm(requestId: string, d: PermissionDecision): Promise<void>
   setMode(mode: PermissionMode): Promise<void>
@@ -226,6 +233,8 @@ export const useStore = create<State>((set, get) => ({
   svcSel: null,
   svcEdit: null,
   svcDetect: null,
+  models: { models: FALLBACK_MODELS, source: 'fallback', updatedAt: 0 },
+  modelsLoading: false,
 
   async init() {
     if (inited) return
@@ -311,6 +320,8 @@ export const useStore = create<State>((set, get) => ({
 
     // 服务面板
     api.on('services:changed', ({ services, bg }) => set({ services, bgTasks: bg }))
+    // 模型列表（换了 Key / 环境变量后由主进程推送）
+    api.on('models:update', (m) => set({ models: m }))
 
     // ---- 初始数据 ----
     const [perms, notifs, commands, svc] = await Promise.all([api.tasks.pending(), api.notify.list(), api.tasks.commands(), api.services.list()])
@@ -319,6 +330,7 @@ export const useStore = create<State>((set, get) => ({
     const proj = get().projects
     if (proj.length && !get().draft.cwd) set((s) => ({ draft: { ...s.draft, cwd: proj[0].path } }))
     set({ ready: true })
+    void get().loadModels(get().draft.cwd)
 
     // 首次启动或环境不完整时打开向导
     void get()
@@ -349,6 +361,7 @@ export const useStore = create<State>((set, get) => ({
     void api.ui.setActiveTask(id)
     const t = get().tasks.find((x) => x.id === id)
     if (t?.cwd) void get().refreshGit(t.cwd)
+    if (t?.cwd) void get().loadModels(t.cwd)
     void get().loadOutputs(id)
     if (!loaded.has(id)) {
       set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true } }))
@@ -387,7 +400,7 @@ export const useStore = create<State>((set, get) => ({
     }
     const id = crypto.randomUUID()
     const b = new TimelineBuilder()
-    b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`))
+    b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
     builders.set(id, b)
     loaded.add(id)
     scheduleFlush(id)
@@ -395,7 +408,7 @@ export const useStore = create<State>((set, get) => ({
     const item: TaskListItem = {
       id,
       cwd: p.cwd,
-      title: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || '图片任务',
+      title: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || p.files.filter((f) => !f.inline).map((f) => f.name).slice(0, 3).join('、').slice(0, 60) || (p.images.length ? '图片任务' : '新任务'),
       pinned: false,
       archived: false,
       createdAt: now,
@@ -410,7 +423,7 @@ export const useStore = create<State>((set, get) => ({
     set((s) => ({ tasks: [item, ...s.tasks], view: 'task', activeId: id }))
     void api.ui.setActiveTask(id)
     void get().refreshGit(p.cwd)
-    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), permissionMode: p.mode, model: p.model })
+    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model })
     if (!r.ok) {
       b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
       scheduleFlush(id)
@@ -420,24 +433,38 @@ export const useStore = create<State>((set, get) => ({
     void get().refreshProjects()
   },
 
-  async sendMessage(text, images) {
+  async sendMessage(text, images, files = []) {
     const id = get().activeId
     if (!id) return
     const t = get().tasks.find((x) => x.id === id)
     if (!t) return
     if (t.cwd && !(await api.projects.isTrusted(t.cwd))) {
-      set({ trustPrompt: { cwd: t.cwd, onOk: () => void get().sendMessage(text, images) } })
+      set({ trustPrompt: { cwd: t.cwd, onOk: () => void get().sendMessage(text, images, files) } })
       return
     }
     const b = builderFor(id)
-    b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`))
+    b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
     scheduleFlush(id)
     patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
-    const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })))
+    const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
     if (!r.ok) {
       b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败'))
       scheduleFlush(id)
       patchTask(id, { state: 'error' })
+    }
+  },
+
+  async loadModels(cwd, force) {
+    set({ modelsLoading: true })
+    try {
+      const m = await api.models.list(cwd || undefined, force)
+      // 读取失败时保留已有的真实列表，只在还没有任何列表时用内置列表
+      if (m.source === 'cli' || get().models.source !== 'cli') set({ models: m })
+      else set((s) => ({ models: { ...s.models, error: m.error } }))
+    } catch {
+      /* 保持原样 */
+    } finally {
+      set({ modelsLoading: false })
     }
   },
 

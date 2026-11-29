@@ -24,7 +24,7 @@ const TIMES = [
   { value: '30', label: '最近 30 天' },
   { value: '90', label: '最近 90 天' }
 ]
-const OPS: Record<string, string> = { write: '由 Claude 创建', edit: '由 Claude 修改', read: 'Claude 读取过', show: 'Claude 展示过' }
+const OPS: Record<string, string> = { write: '由 Claude 创建', edit: '由 Claude 修改', read: 'Claude 读取过', show: 'Claude 展示过', attach: '我附上的文件' }
 const TAG: Record<string, string> = { u: '我', a: 'Claude', c: '命令' }
 
 export const isMacUA = () => /Mac/i.test(navigator.platform)

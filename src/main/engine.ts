@@ -11,7 +11,9 @@ import { notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
 import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools } from './serviceTools'
-import { PREVIEW_MARK, baseNameOf, resolveIn } from '@shared/files'
+import { updateFromSession } from './models'
+import { PREVIEW_MARK, baseNameOf, normalize, resolveIn } from '@shared/files'
+import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
 import type { ImageAttachment, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
@@ -84,6 +86,7 @@ interface Runtime {
   turnFiles: Set<string> // 本轮通过写入 / 编辑工具改动的文件
   bgCmds: Map<string, { command: string; description: string }> // 后台运行的 Bash：tool_use_id → 命令
   toolIds: Map<string, string[]> // 工具名 + 参数 → tool_use_id（工具内确认卡片关联到时间线）
+  attached: Map<string, boolean> // 用户随消息附上的文件 / 文件夹（规范化路径 → 是否文件夹），Claude 读取时不再询问
 }
 
 const runtimes = new Map<string, Runtime>()
@@ -141,7 +144,7 @@ export async function listTasks(): Promise<TaskListItem[]> {
     out.set(s.sessionId, {
       id: s.sessionId,
       cwd,
-      title: (s.customTitle || meta?.title || s.firstPrompt || s.summary || '新任务').replace(/\s+/g, ' ').slice(0, 80),
+      title: (stripAttachmentText(s.customTitle || '') || meta?.title || stripAttachmentText(s.firstPrompt || '') || stripAttachmentText(s.summary || '') || '新任务').replace(/\s+/g, ' ').slice(0, 80),
       pinned: meta?.pinned ?? false,
       archived: meta?.archived ?? false,
       createdAt: s.createdAt ?? meta?.createdAt ?? s.lastModified,
@@ -182,28 +185,86 @@ export function taskItem(id: string): TaskListItem | null {
 }
 
 // ---------- 创建 / 发送 ----------
-function buildContent(text: string, images: ImageAttachment[]): SDKUserMessage['message']['content'] {
-  if (!images.length) return text
+function buildContent(text: string, images: ImageAttachment[], files: FileAttachment[]): SDKUserMessage['message']['content'] {
+  if (!images.length && !files.length) return text
   const blocks: any[] = []
   if (text.trim()) blocks.push({ type: 'text', text })
   for (const img of images) blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } })
+  if (files.length) blocks.push({ type: 'text', text: buildAttachmentBlock(files) })
   return blocks
 }
 
-export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string }): Promise<TaskListItem> {
+/** 校验渲染进程传来的附件：必须是存在的绝对路径；顺带补上大小 / 是否文件夹 */
+export function sanitizeFiles(list: unknown): FileAttachment[] {
+  if (!Array.isArray(list)) return []
+  const out: FileAttachment[] = []
+  const seen = new Set<string>()
+  for (const f of list as any[]) {
+    const path = typeof f?.path === 'string' ? f.path.trim() : ''
+    if (!path || /[\r\n]/.test(path) || !(path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\'))) continue
+    const k = pathKey(path)
+    if (seen.has(k)) continue
+    try {
+      const st = statSync(path)
+      seen.add(k)
+      out.push({ path, name: baseNameOf(path.replace(/[\\/]+$/, '')) || path, size: st.isDirectory() ? undefined : st.size, isDir: st.isDirectory(), inline: !!f?.inline && !st.isDirectory() })
+    } catch {
+      /* 文件已不存在：跳过 */
+    }
+    if (out.length >= MAX_ATTACHMENTS) break
+  }
+  return out
+}
+
+const pathKey = (p: string) => {
+  const n = normalize(p).replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' || /^[A-Za-z]:/.test(n) ? n.toLowerCase() : n
+}
+
+function rememberAttached(rt: Runtime, files: FileAttachment[]) {
+  if (!files.length) return
+  for (const f of files) rt.attached.set(pathKey(f.path), !!f.isDir)
+  const keys = [...rt.attached.entries()].slice(-100)
+  upsertTaskMeta(rt.taskId, { attached: keys.map(([k, d]) => (d ? k + '/' : k)) })
+}
+
+/** 用户附上的文件（或附上的文件夹里的内容）：只读工具直接放行，不再弹确认 */
+function isAttachedPath(rt: Runtime, p: unknown): boolean {
+  if (typeof p !== 'string' || !p.trim() || !rt.attached.size) return false
+  const k = pathKey(resolveIn(rt.cwd, p, homedir()))
+  for (const [a, dir] of rt.attached) if (k === a || (dir && k.startsWith(a + '/'))) return true
+  return false
+}
+const ATTACH_READ_TOOLS: Record<string, (i: Record<string, any>) => unknown> = {
+  Read: (i) => i.file_path,
+  NotebookRead: (i) => i.notebook_path,
+  Glob: (i) => i.path,
+  Grep: (i) => i.path,
+  LS: (i) => i.path
+}
+
+const fileSummary = (images: ImageAttachment[], files: FileAttachment[]) => {
+  const extra = files.filter((f) => !f.inline).length
+  return [images.length ? `${images.length} 张图片` : '', extra ? `${extra} 个文件` : ''].filter(Boolean).join('、')
+}
+
+export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string }): Promise<TaskListItem> {
   assertDir(p.cwd)
   if (!isTrusted(p.cwd)) throw new Error('UNTRUSTED')
   const id = p.id || randomUUID()
-  const title = p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || (p.images.length ? '图片任务' : '新任务')
+  const files = sanitizeFiles(p.files)
+  const named = files.filter((f) => !f.inline).map((f) => f.name)
+  const title = p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || (named.length ? named.slice(0, 3).join('、').slice(0, 60) + (named.length > 3 ? ` 等 ${named.length} 个文件` : '') : p.images.length ? '图片任务' : '新任务')
   upsertTaskMeta(id, { cwd: p.cwd, title, source: 'desk', permissionMode: p.permissionMode, model: p.model, createdAt: Date.now(), updatedAt: Date.now() })
   touchProject(p.cwd)
   oplog('user', 'task.create', { taskId: id, cwd: p.cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''}` })
   const rt = await startRuntime(id, p.cwd, false, p.permissionMode, p.model)
-  pushUser(rt, p.text, p.images)
+  pushUser(rt, p.text, p.images, files)
   return taskItem(id)!
 }
 
-export async function sendMessage(taskId: string, text: string, images: ImageAttachment[]) {
+export async function sendMessage(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
+  const files = sanitizeFiles(rawFiles)
   let rt = runtimes.get(taskId)
   const meta = getTaskMeta(taskId)
   if (!rt) {
@@ -215,7 +276,7 @@ export async function sendMessage(taskId: string, text: string, images: ImageAtt
     upsertTaskMeta(taskId, { cwd, permissionMode: mode, source: meta?.source ?? 'terminal' })
     rt = await startRuntime(taskId, cwd, true, mode, meta?.model ?? '')
   }
-  pushUser(rt, text, images)
+  pushUser(rt, text, images, files)
 }
 
 async function findSession(id: string) {
@@ -227,7 +288,7 @@ async function findSession(id: string) {
   }
 }
 
-function pushUser(rt: Runtime, text: string, images: ImageAttachment[]) {
+function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: FileAttachment[] = []) {
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   rt.idleTimer = null
   rt.interrupted = false
@@ -237,9 +298,11 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[]) {
   }
   resolveForTask(rt.taskId, ['done', 'error'])
   upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: false, lastError: undefined })
-  oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: text || `[${images.length} 张图片]` })
+  rememberAttached(rt, files)
+  const att = fileSummary(images, files)
+  oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: (text.trim() ? text : '') + (att ? `${text.trim() ? ' ' : ''}[${att}${files.length ? '：' + files.map((f) => f.name).join('、').slice(0, 200) : ''}]` : '') })
   setState(rt, 'running')
-  rt.input.push({ type: 'user', message: { role: 'user', content: buildContent(text, images) }, parent_tool_use_id: null } as SDKUserMessage)
+  rt.input.push({ type: 'user', message: { role: 'user', content: buildContent(text, images, files) }, parent_tool_use_id: null } as SDKUserMessage)
 }
 
 // ---------- 运行时 ----------
@@ -355,7 +418,8 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map() }
+  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
+  for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
 
   // DeskCode 自带的工具：在客户端里展示文件
   const deskServer = sdk.createSdkMcpServer({
@@ -554,6 +618,11 @@ function onMessage(rt: Runtime, msg: any) {
     }
     emit('task:init', { taskId: rt.taskId, model: msg.model, tools: msg.tools, permissionMode: msg.permissionMode, commands: cmds, mcp: msg.mcp_servers })
     oplog('system', 'session.init', { taskId: rt.taskId, cwd: rt.cwd, detail: `model=${msg.model}` })
+    // 真实会话加载了全部设置：用它的模型列表校正下拉框（不产生 API 请求）
+    rt.q
+      .supportedModels()
+      .then((m) => updateFromSession(m as any, rt.cwd))
+      .catch(() => undefined)
     return
   }
 
@@ -621,6 +690,11 @@ export function shutdownAll() {
 
 // ---------- 审批 ----------
 function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>, o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string; toolUseID: string; requestId?: string; suppressAlwaysAllowRule?: boolean; forced?: boolean }): Promise<any> {
+  const pick = ATTACH_READ_TOOLS[toolName]
+  if (pick && !o.forced && isAttachedPath(rt, pick(input ?? {}))) {
+    oplog('system', 'permission.auto', { taskId: rt.taskId, cwd: rt.cwd, detail: `${toolName} ${summarizeToolInput(toolName, input)}（用户附上的文件）` })
+    return Promise.resolve({ behavior: 'allow', updatedInput: input })
+  }
   return new Promise((resolve) => {
     const requestId = o.requestId ?? randomUUID()
     const info: PermissionRequestInfo = {

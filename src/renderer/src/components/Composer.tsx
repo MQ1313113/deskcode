@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowUp, FileText, Folder, ImagePlus, Square, X } from 'lucide-react'
-import { MODE_OPTIONS, MODEL_OPTIONS, type FileHit, type ImageAttachment, type PermissionMode } from '@shared/types'
+import { ArrowUp, FileText, Folder, Paperclip, Square, X } from 'lucide-react'
+import { MODE_OPTIONS, type FileHit, type FileKind, type ImageAttachment, type PermissionMode } from '@shared/types'
+import { INLINE_IMAGE_MAX, INLINE_MIME, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
+import { baseNameOf, fmtSize, kindOf } from '@shared/files'
 import { api } from '../api'
 import { Modal, Select } from './ui'
+import { KindBadge } from './Files'
+import { ModelSelect } from './ModelSelect'
 import { useStore } from '../store'
 import { cx, fileToAttachment } from '../utils'
 
-type Img = ImageAttachment & { preview: string }
-const drafts = new Map<string, { text: string; images: Img[] }>()
+type Img = ImageAttachment & { preview: string; path?: string }
+type Att = FileAttachment & { kind: FileKind }
+const drafts = new Map<string, { text: string; images: Img[]; files: Att[] }>()
+const MAX_IMAGES = 8
+const MAX_SAVE = 200 * 1024 * 1024 // 没有本机路径、需要先存一份的文件（例如从网页复制的）最大 200 MB
 
 interface Props {
   draftKey: string
@@ -20,7 +27,7 @@ interface Props {
   big?: boolean
   placeholder?: string
   autoFocus?: boolean
-  onSend: (text: string, images: Img[]) => void
+  onSend: (text: string, images: Img[], files: FileAttachment[]) => void
   onStop?: () => void
 }
 
@@ -28,18 +35,36 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
   const init = drafts.get(draftKey)
   const [text, setText] = useState(init?.text ?? '')
   const [images, setImages] = useState<Img[]>(init?.images ?? [])
+  const [files, setFiles] = useState<Att[]>(init?.files ?? [])
   const [mention, setMention] = useState<{ start: number; q: string } | null>(null)
   const [hits, setHits] = useState<FileHit[]>([])
   const [sel, setSel] = useState(0)
   const [bypassAsk, setBypassAsk] = useState(false)
   const [drag, setDrag] = useState(false)
   const ta = useRef<HTMLTextAreaElement>(null)
+  const root = useRef<HTMLDivElement>(null)
+  const [narrow, setNarrow] = useState<0 | 1 | 2>(0) // 1：放不下快捷键提示；2：模型名也要缩短
   const commands = useStore((s) => s.commands)
   const platform = useStore((s) => s.app.platform)
+  const toast = useStore((s) => s.toast)
+
+  // 右侧面板打开时输入框会变窄：按宽度隐藏快捷键提示、缩短模型名，避免和发送按钮挤在一起
+  useLayoutEffect(() => {
+    const el = root.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const upd = () => {
+      const w = el.clientWidth
+      setNarrow(w < 470 ? 2 : w < 640 ? 1 : 0)
+    }
+    upd()
+    const ro = new ResizeObserver(upd)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   // 草稿持久化（切换任务不丢失）
-  const latest = useRef({ text, images })
-  latest.current = { text, images }
+  const latest = useRef({ text, images, files })
+  latest.current = { text, images, files }
   useEffect(() => () => void drafts.set(draftKey, latest.current), [draftKey])
 
   useLayoutEffect(() => {
@@ -95,22 +120,93 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
     })
   }
 
-  const addFiles = useCallback(async (files: FileList | File[]) => {
-    const list = Array.from(files).filter((f) => f.type.startsWith('image/'))
-    const out: Img[] = []
-    for (const f of list.slice(0, 8)) {
-      if (f.size > 12 * 1024 * 1024) continue
-      out.push(await fileToAttachment(f))
-    }
-    if (out.length) setImages((p) => [...p, ...out].slice(0, 8))
-  }, [])
+  /** 合并新附件：图片直接附在消息里（有本机路径的同时告诉 Claude 路径），其他文件 / 文件夹只传路径 */
+  const merge = useCallback(
+    (imgs: Img[], atts: Att[], skipped = 0) => {
+      let dropped = skipped
+      const cur = latest.current
+      if (imgs.length) {
+        const next = [...cur.images, ...imgs.filter((i) => !i.path || !cur.images.some((x) => x.path === i.path))]
+        dropped += Math.max(0, next.length - MAX_IMAGES)
+        cur.images = next.slice(0, MAX_IMAGES)
+        setImages(cur.images)
+      }
+      if (atts.length) {
+        const seen = new Set(cur.files.map((x) => x.path))
+        const next = [...cur.files]
+        for (const a of atts) if (!seen.has(a.path)) (seen.add(a.path), next.push(a))
+        dropped += Math.max(0, next.length - MAX_ATTACHMENTS)
+        cur.files = next.slice(0, MAX_ATTACHMENTS)
+        setFiles(cur.files)
+      }
+      if (dropped > 0) toast(`有 ${dropped} 个文件没有添加（每条消息最多 ${MAX_IMAGES} 张图片、${MAX_ATTACHMENTS} 个文件）`)
+    },
+    [toast]
+  )
 
-  const canSend = !!(text.trim() || images.length)
+  const addFiles = useCallback(
+    async (list: FileList | File[]) => {
+      const imgs: Img[] = []
+      const atts: Att[] = []
+      let skipped = 0
+      for (const f of Array.from(list).slice(0, MAX_ATTACHMENTS + MAX_IMAGES)) {
+        let path = api.fs.pathOf(f)
+        if (INLINE_MIME.has(f.type) && f.size <= INLINE_IMAGE_MAX) {
+          try {
+            imgs.push({ ...(await fileToAttachment(f)), path: path || undefined })
+            continue
+          } catch {
+            /* 读不出来就按普通文件处理 */
+          }
+        }
+        if (!path) {
+          if (f.size > MAX_SAVE) {
+            skipped++
+            continue
+          }
+          try {
+            path = await api.fs.saveAttachment(f.name || `粘贴的文件-${Date.now()}`, await f.arrayBuffer())
+          } catch {
+            skipped++
+            continue
+          }
+        }
+        atts.push({ path, name: f.name || baseNameOf(path), size: f.size, kind: kindOf(f.name || path) })
+      }
+      // 拖进来的文件夹：用真实信息校正（是否文件夹、大小）
+      if (atts.length) {
+        try {
+          const st = await api.files.stat(atts.map((a) => a.path))
+          st.forEach((x, i) => x && x.exists && Object.assign(atts[i], { isDir: x.isDir, size: x.isDir ? undefined : x.size, kind: x.isDir ? 'other' : x.kind }))
+        } catch {
+          /* 忽略 */
+        }
+      }
+      merge(imgs, atts, skipped)
+    },
+    [merge]
+  )
+
+  const pickFiles = async () => {
+    const r = await api.fs.pickAttachments()
+    if (!r.length) return
+    const imgs: Img[] = []
+    const atts: Att[] = []
+    for (const x of r) {
+      if (x.image) imgs.push({ mediaType: x.image.mediaType, data: x.image.data, name: x.name, preview: `data:${x.image.mediaType};base64,${x.image.data}`, path: x.path })
+      else atts.push({ path: x.path, name: x.name, size: x.size, isDir: x.isDir, kind: x.isDir ? 'other' : kindOf(x.name) })
+    }
+    merge(imgs, atts)
+  }
+
+  const canSend = !!(text.trim() || images.length || files.length)
   const send = () => {
     if (!canSend) return
-    onSend(text.trim(), images)
+    const out: FileAttachment[] = [...files.map(({ kind: _k, ...f }) => f), ...images.filter((i) => i.path).map((i) => ({ path: i.path!, name: i.name || baseNameOf(i.path!), inline: true }))]
+    onSend(text.trim(), images, out)
     setText('')
     setImages([])
+    setFiles([])
     setMention(null)
     drafts.delete(draftKey)
   }
@@ -142,7 +238,23 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
   const isMac = platform === 'darwin'
 
   return (
-    <div className={cx('composer', big && 'big', drag && 'drag')} onDragOver={(e) => (e.preventDefault(), setDrag(true))} onDragLeave={() => setDrag(false)} onDrop={(e) => (e.preventDefault(), setDrag(false), void addFiles(e.dataTransfer.files))}>
+    <div
+      ref={root}
+      className={cx('composer', big && 'big', drag && 'drag', narrow >= 1 && 'narrow', narrow >= 2 && 'narrower')}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return
+        e.preventDefault()
+        setDrag(true)
+      }}
+      onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setDrag(false)}
+      onDrop={(e) => {
+        setDrag(false)
+        if (!e.dataTransfer.files.length) return
+        e.preventDefault()
+        void addFiles(e.dataTransfer.files)
+      }}
+    >
+      {drag && <div className="drop-hint">松开即可添加（图片、表格、文档、压缩包、文件夹……）</div>}
       {mention && hits.length > 0 && (
         <div className="suggest">
           {hits.map((h, i) => (
@@ -163,12 +275,23 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
           ))}
         </div>
       )}
-      {images.length > 0 && (
+      {(images.length > 0 || files.length > 0) && (
         <div className="thumbs">
           {images.map((im, i) => (
-            <div className="thumb" key={i}>
+            <div className="thumb" key={i} title={im.path || im.name || '图片'}>
               <img src={im.preview} alt="" />
-              <button onClick={() => setImages((p) => p.filter((_, k) => k !== i))}>
+              <button title="移除" onClick={() => setImages((p) => p.filter((_, k) => k !== i))}>
+                <X size={11} />
+              </button>
+            </div>
+          ))}
+          {files.map((f, i) => (
+            <div className="achip" key={f.path} title={f.path}>
+              {f.isDir ? <Folder size={15} className="fchip-dir" /> : <KindBadge st={{ kind: f.kind }} small />}
+              <span className="achip-name">{f.name}</span>
+              {!f.isDir && f.size != null && <small>{fmtSize(f.size)}</small>}
+              {f.isDir && <small>文件夹</small>}
+              <button title="移除" onClick={() => setFiles((p) => p.filter((_, k) => k !== i))}>
                 <X size={11} />
               </button>
             </div>
@@ -191,19 +314,20 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
         }}
         onClick={(e) => detectMention(e.currentTarget.value, e.currentTarget.selectionStart)}
         onPaste={(e) => {
-          const files = Array.from(e.clipboardData.files)
-          if (files.some((f) => f.type.startsWith('image/'))) {
-            e.preventDefault()
-            void addFiles(files)
-          }
+          const list = Array.from(e.clipboardData.files)
+          if (!list.length) return
+          // 从 Excel / Word 等复制内容时剪贴板里同时有文字和一张“截图”：这种情况保留文字
+          const plain = e.clipboardData.getData('text/plain')
+          if (plain.trim() && list.every((f) => f.type.startsWith('image/') && !api.fs.pathOf(f))) return
+          e.preventDefault()
+          void addFiles(list)
         }}
       />
       <div className="composer-bar">
         <div className="composer-left">
-          <label className="icon-btn" title="添加图片（也可直接粘贴 / 拖入）">
-            <ImagePlus size={17} />
-            <input type="file" accept="image/*" multiple hidden onChange={(e) => (e.target.files && void addFiles(e.target.files), (e.target.value = ''))} />
-          </label>
+          <button type="button" className="icon-btn" title={`添加文件：图片、表格（CSV / Excel）、文档、PDF、压缩包${isMac ? '、文件夹' : ''}等\n也可以直接拖进来或粘贴`} onClick={() => void pickFiles()}>
+            <Paperclip size={17} />
+          </button>
           <Select
             up
             value={mode}
@@ -212,7 +336,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
             onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
             render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{c?.label}</>}
           />
-          <Select up value={model} items={MODEL_OPTIONS.map((m) => ({ value: m.value, label: m.label }))} onChange={onModel} />
+          <ModelSelect up value={model} onChange={onModel} cwd={cwd} />
         </div>
         <div className="composer-right">
           <span className="kbd-hint">{isMac ? '⏎ 发送 · ⇧⏎ 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>

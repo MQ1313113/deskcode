@@ -5,6 +5,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { baseNameOf } from '@shared/files'
+import { extractAttachments } from '@shared/attachments'
 import type { SearchHit, SearchKind, SearchQuery, SearchResult } from '@shared/types'
 import { loadShellEnv } from './claude'
 import { dataDir } from './store'
@@ -30,7 +31,7 @@ interface Sess {
   e: Entry[]
 }
 
-const VERSION = 2
+const VERSION = 3 // 3：用户消息里的附件块不再当正文索引，附件改为文件条目
 const CLIP = 3000
 let index: { v: number; sessions: Record<string, Sess> } | null = null
 const lower = new Map<string, string[]>()
@@ -138,7 +139,9 @@ async function parseSession(text: string, sid: string): Promise<Omit<Sess, 'file
       let txt = ''
       if (typeof c === 'string') txt = c
       else if (Array.isArray(c)) txt = c.filter((b: any) => b?.type === 'text').map((b: any) => b.text ?? '').join('\n')
-      txt = cleanUser(txt)
+      const att = extractAttachments(txt)
+      for (const f of att.files) e.push({ k: 'f', t: f.path, id: m.uuid ?? '', ts: t, op: 'attach' })
+      txt = cleanUser(att.text)
       if (txt) {
         e.push({ k: 'u', t: clip(txt), id: m.uuid ?? '', ts: t })
         n++

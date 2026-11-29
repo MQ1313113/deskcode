@@ -13,7 +13,16 @@
 //   "status": 0,                  // 非 0 = 让 releases/latest 直接返回该状态码
 //   "apiRateLimited": false,      // 模拟接口匿名额度用完（403 + x-ratelimit-remaining: 0）
 //   "webDown": false,             // 模拟备用通道（网页地址 / raw）也连不上
-//   "sizeMB": 24                  // 假安装包里随机数据的大小
+//   "sizeMB": 24,                 // 假安装包里随机数据的大小
+//   --- 下载健壮性测试（v0.3.1 起）---
+//   "redirect": false,            // /dl 和 /api/asset 先 302 到 /cdn/<名字>?exp=…（模拟 GitHub 的签名下载地址）
+//   "signTtlMs": 600000,          // 签名地址有效期，过期返回 403
+//   "noRange": false,             // 忽略 Range 请求头（总是 200 整个文件）
+//   "dropRate": 0,                // 每发送 256KB 时按这个概率直接掐断连接（模拟 ERR_CONNECTION_RESET 等）
+//   "stallRate": 0, "stallMs": 40000, // 按概率卡住不发数据（模拟连接假死）
+//   "killAllEveryMs": 0,          // 每隔这么久把所有下载连接一起掐断（模拟 ERR_NETWORK_CHANGED：网络切换时所有连接同时断开）
+//   "blackhole": false,           // 安装包连接一直不回应
+//   "mirrors": {"mirror": {"chunkDelayMs": 5, "down": false, "corruptAll": false, "noRange": false}} // /mirror/<地址>、/mirror2/<地址> 的行为
 // }
 import { createServer } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
@@ -71,6 +80,84 @@ function release(c) {
   return { tag_name: `v${c.version}`, name: `DeskCode v${c.version}`, body: c.notes, html_url: `https://github.com/fake/deskcode/releases/tag/v${c.version}`, published_at: '2026-11-27T04:00:00Z', draft: false, prerelease: false, assets }
 }
 
+// 正在传输安装包的连接（用于模拟“网络切换时所有连接同时断开”）
+const active = new Set()
+let lastKillAll = Date.now()
+setInterval(() => {
+  const c = cfg()
+  if (!c.killAllEveryMs || Date.now() - lastKillAll < c.killAllEveryMs) return
+  lastKillAll = Date.now()
+  if (active.size) log(`KILL-ALL ${active.size} connections (simulated network change)`)
+  for (const sock of active) sock.destroy()
+}, 200).unref()
+
+/** 发送安装包：支持 Range、按连接限速、按概率断开 / 卡住 */
+function serveFile(req, res, z, o) {
+  const size = z.size
+  let start = 0
+  let end = size - 1
+  let status = 200
+  const rh = req.headers.range
+  if (rh && !o.noRange) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(rh)
+    if (m) {
+      if (m[1] === '') (start = Math.max(0, size - Number(m[2]))), (end = size - 1)
+      else (start = Number(m[1])), (end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1))
+      if (start > end || start >= size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${size}` })
+        return res.end()
+      }
+      status = 206
+    }
+  }
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': size, 'Accept-Ranges': 'bytes' })
+    return res.end()
+  }
+  if (o.blackhole) {
+    // 连上了但一直不回应（模拟被墙 / 假死的连接）
+    log('BLACKHOLE')
+    active.add(res.socket)
+    res.on('close', () => active.delete(res.socket))
+    return
+  }
+  const h = { 'Content-Type': 'application/octet-stream', 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes' }
+  if (status === 206) h['Content-Range'] = `bytes ${start}-${end}/${size}`
+  res.writeHead(status, h)
+  const sock = res.socket
+  active.add(sock)
+  const stream = createReadStream(z.zip, { start, end, highWaterMark: 256 * 1024 })
+  let pos = start
+  let firstOut = true
+  stream.on('data', (chunk) => {
+    if (o.corruptAll && firstOut) {
+      // 每个响应的第一个字节都被改掉（模拟不可信的镜像）
+      chunk = Buffer.from(chunk)
+      chunk[0] ^= 0xff
+    }
+    firstOut = false
+    if (o.corrupt && pos <= 100 && pos + chunk.length > 100) {
+      chunk = Buffer.from(chunk)
+      chunk[100 - pos] ^= 0xff
+    }
+    pos += chunk.length
+    if (o.dropRate && Math.random() < o.dropRate) {
+      log(`DROP at ${pos}`)
+      stream.destroy()
+      return sock.destroy()
+    }
+    stream.pause()
+    const stall = o.stallRate && Math.random() < o.stallRate
+    if (stall) log(`STALL at ${pos}`)
+    res.write(chunk, () => setTimeout(() => stream.resume(), stall ? o.stallMs || 40000 : o.chunkDelayMs || 0))
+  })
+  stream.on('end', () => res.end())
+  res.on('close', () => {
+    active.delete(sock)
+    stream.destroy()
+  })
+}
+
 const send = (res, code, body, type = 'application/json') => {
   res.writeHead(code, { 'Content-Type': type })
   res.end(typeof body === 'string' ? body : JSON.stringify(body))
@@ -80,9 +167,12 @@ createServer((req, res) => {
   const c = cfg()
   const url = new URL(req.url, BASE)
   // 模拟“下载加速前缀”：/mirror/<原始完整地址> 等价于访问原始地址
-  const mm = /^\/mirror\/https?:\/\/[^/]+(\/.+)$/.exec(url.pathname)
-  if (mm) { url.pathname = mm[1]; log('(via mirror)') }
-  log(`${req.method} ${url.pathname} auth=${req.headers.authorization ? 'yes' : 'no'} accept=${req.headers.accept || ''}`)
+  const mm = /^\/(mirror\d*)\/https?:\/?\/?[^/]+(\/.+)$/.exec(url.pathname)
+  let via = ''
+  if (mm) { via = mm[1]; url.pathname = mm[2] }
+  const mcfg = via ? { chunkDelayMs: c.chunkDelayMs, ...((c.mirrors || {})[via] || {}) } : null
+  if (mcfg?.down) { log(`${via} down`); return res.socket.destroy() }
+  log(`${req.method} ${url.pathname}${url.search} auth=${req.headers.authorization ? 'yes' : 'no'} accept=${req.headers.accept || ''}${req.headers.range ? ` range=${req.headers.range}` : ''}${via ? ` via=${via}` : ''} active=${active.size}`)
   const auth = req.headers.authorization || ''
   const needAuth = () => {
     if (!c.token) return false
@@ -121,19 +211,19 @@ createServer((req, res) => {
     }
     if (name !== zipFor(c.version, c.sizeMB).name) return send(res, 404, 'no such asset', 'text/plain')
     const z = zipFor(c.version, c.sizeMB)
-    if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': z.size }); return res.end() }
-    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': z.size })
-    const stream = createReadStream(z.zip, { highWaterMark: 256 * 1024 })
-    let first = true
-    stream.on('data', (chunk) => {
-      if (c.corrupt && first) { chunk = Buffer.from(chunk); chunk[100] ^= 0xff }
-      first = false
-      stream.pause()
-      res.write(chunk, () => setTimeout(() => stream.resume(), c.chunkDelayMs))
-    })
-    stream.on('end', () => res.end())
-    res.on('close', () => stream.destroy())
-    return
+    if (c.redirect && !via) {
+      res.writeHead(302, { Location: `${BASE}/cdn/${encodeURIComponent(name)}?exp=${Date.now() + (c.signTtlMs || 600000)}` })
+      return res.end()
+    }
+    return serveFile(req, res, z, via ? { ...c, ...mcfg, dropRate: mcfg.dropRate ?? 0, stallRate: mcfg.stallRate ?? 0 } : c)
+  }
+  const cdn = /^\/cdn\/(.+)$/.exec(url.pathname)
+  if (cdn) {
+    const exp = Number(url.searchParams.get('exp'))
+    if (!exp || Date.now() > exp) return send(res, 403, '<Error><Code>AuthenticationFailed</Code><Message>Signature not valid in the specified time frame</Message></Error>', 'application/xml')
+    const z = zipFor(c.version, c.sizeMB)
+    if (decodeURIComponent(cdn[1]) !== z.name) return send(res, 404, 'BlobNotFound', 'text/plain')
+    return serveFile(req, res, z, c)
   }
   send(res, 404, { message: 'Not Found' })
 }).listen(PORT, '127.0.0.1', () => console.log(`fake github on ${BASE}`))

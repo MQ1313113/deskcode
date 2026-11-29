@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron'
 import { join, basename } from 'node:path'
-import { existsSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import * as store from './store'
 import { oplog, onOpLog, readOpLog, exportOpLogCsv } from './oplog'
@@ -13,6 +13,8 @@ import * as files from './files'
 import { initSearch, search, searchStats } from './search'
 import * as services from './services'
 import { detectServices } from './detect'
+import { listModels, initModels } from './models'
+import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
 import type { EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
@@ -246,6 +248,8 @@ function registerIpc() {
     const next = store.patchSettings(patch)
     if (patch.theme) nativeTheme.themeSource = patch.theme
     invalidateClaudeCache()
+    // Key / 网关 / 环境变量可能变了：后台重新读取模型列表（变了会推送 models:update）
+    if (['apiBaseUrl', 'apiKeyPlain', 'apiKeyKind', 'extraEnv', 'claudePath', 'proxy'].some((k) => k in p)) setTimeout(() => void listModels({ force: true }).catch(() => undefined), 300)
     oplog('user', 'settings.change', { detail: Object.keys(p).filter((k) => k !== 'apiKeyPlain' && k !== 'updateTokenPlain').join(',') + (apiKeyPlain !== undefined ? ',apiKey' : '') + (updateTokenPlain !== undefined ? ',updateToken' : '') })
     return maskSecrets(next)
   })
@@ -259,9 +263,9 @@ function registerIpc() {
       return { ok: false, error: String(e?.message ?? e) }
     }
   })
-  h('tasks:send', async (id: string, text: string, images: ImageAttachment[]) => {
+  h('tasks:send', async (id: string, text: string, images: ImageAttachment[], fileList?: FileAttachment[]) => {
     try {
-      await engine.sendMessage(id, text, images)
+      await engine.sendMessage(id, text, images, fileList)
       return { ok: true }
     } catch (e: any) {
       return { ok: false, error: String(e?.message ?? e) }
@@ -282,6 +286,7 @@ function registerIpc() {
   })
   h('tasks:pending', () => engine.pendingPermissions())
   h('tasks:commands', () => engine.getKnownCommands())
+  h('models:list', (cwd?: string, force?: boolean) => listModels({ cwd, force }))
   h('perm:respond', (requestId: string, d: PermissionDecision) => engine.respondPermission(requestId, d))
   h('ui:activeTask', (id: string | null) => {
     setActiveTask(id)
@@ -316,6 +321,34 @@ function registerIpc() {
   })
   h('projects:open', (p: string) => existsSync(p) && shell.openPath(p))
   h('fs:search', (cwd: string, q: string) => searchFiles(cwd, q))
+  // 输入框“添加文件”：系统文件选择框（mac 可同时选文件和文件夹）；可直接发给模型的图片顺带读出内容
+  h('fs:pickAttachments', async () => {
+    const props: ('openFile' | 'openDirectory' | 'multiSelections')[] = process.platform === 'darwin' ? ['openFile', 'openDirectory', 'multiSelections'] : ['openFile', 'multiSelections']
+    const r = await dialog.showOpenDialog(win!, { title: '添加文件', buttonLabel: '添加', properties: props })
+    if (r.canceled) return []
+    return r.filePaths.slice(0, MAX_ATTACHMENTS).map((p) => {
+      try {
+        const st = statSync(p)
+        const isDir = st.isDirectory()
+        const mediaType = INLINE_IMAGE[p.split('.').pop()?.toLowerCase() ?? '']
+        const image = !isDir && mediaType && st.size <= INLINE_IMAGE_MAX ? { mediaType, data: readFileSync(p).toString('base64') } : undefined
+        return { path: p, name: basename(p) || p, size: isDir ? undefined : st.size, isDir, image }
+      } catch {
+        return { path: p, name: basename(p) || p }
+      }
+    })
+  })
+  // 没有本机路径的附件（从网页 / 聊天软件里复制的文件数据）：存到数据目录，再把路径交给 Claude
+  h('fs:saveAttachment', (name: string, data: ArrayBuffer | Uint8Array) => {
+    const safe = (String(name || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').replace(/^\.+/, '').trim() || 'file').slice(0, 120)
+    const d = new Date()
+    const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+    const dir = join(app.getPath('userData'), 'attachments', day, Math.random().toString(36).slice(2, 8))
+    mkdirSync(dir, { recursive: true })
+    const p = join(dir, safe)
+    writeFileSync(p, Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data))
+    return p
+  })
 
   // 文件预览 / 文件操作 / 分享
   h('files:stat', (paths: string[]) => files.statFiles(paths))
@@ -494,6 +527,7 @@ if (!gotLock) {
     nativeTheme.themeSource = store.getSettings().theme
     files.installFileProtocol()
     engine.setEmitter(emit)
+    initModels(emit)
     initNotify(() => win, emit)
     services.initServices(emit)
     initUpdater({ emit, getWin: () => win })

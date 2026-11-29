@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, SquareTerminal, Wand2, BellRing } from 'lucide-react'
-import { MODE_OPTIONS, MODEL_OPTIONS, type EnvCheckItem, type PermissionMode } from '@shared/types'
+import { MODE_OPTIONS, type EnvCheckItem, type PermissionMode } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
 import { baseName, cx, homeShort, isBroadDir } from '../utils'
 import { Modal, Segmented, Select, Spinner, Toggle } from './ui'
+import { ModelSelect } from './ModelSelect'
 import { UpdateSettings } from './Update'
 
 // ---------------- 设置 ----------------
@@ -51,7 +52,7 @@ export function SettingsDialog() {
           </div>
           <div className="field">
             <label>新任务默认模型</label>
-            <Select value={settings.defaultModel} items={MODEL_OPTIONS.map((m) => ({ value: m.value, label: m.label }))} onChange={(v) => void save({ defaultModel: v })} />
+            <ModelSelect value={settings.defaultModel} onChange={(v) => void save({ defaultModel: v })} />
           </div>
         </section>
 

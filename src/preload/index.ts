@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
 const invoke = (ch: string, ...args: any[]) => ipcRenderer.invoke(ch, ...args)
 
@@ -39,7 +39,7 @@ const api = {
   tasks: {
     list: () => invoke('tasks:list'),
     create: (p: any) => invoke('tasks:create', p),
-    send: (id: string, text: string, images: any[]) => invoke('tasks:send', id, text, images),
+    send: (id: string, text: string, images: any[], files?: any[]) => invoke('tasks:send', id, text, images, files ?? []),
     interrupt: (id: string) => invoke('tasks:interrupt', id),
     history: (id: string) => invoke('tasks:history', id),
     setMode: (id: string, m: string) => invoke('tasks:setMode', id, m),
@@ -49,6 +49,9 @@ const api = {
     delete: (id: string) => invoke('tasks:delete', id),
     pending: () => invoke('tasks:pending'),
     commands: () => invoke('tasks:commands')
+  },
+  models: {
+    list: (cwd?: string, force?: boolean) => invoke('models:list', cwd, force)
   },
   perm: {
     respond: (requestId: string, d: any) => invoke('perm:respond', requestId, d)
@@ -65,7 +68,18 @@ const api = {
     open: (p: string) => invoke('projects:open', p)
   },
   fs: {
-    search: (cwd: string, q: string) => invoke('fs:search', cwd, q)
+    search: (cwd: string, q: string) => invoke('fs:search', cwd, q),
+    /** 拖入 / 选择 / 粘贴的文件在本机上的真实路径（内存里的数据没有路径，返回空字符串） */
+    pathOf: (f: File): string => {
+      try {
+        return webUtils.getPathForFile(f) || ''
+      } catch {
+        return ''
+      }
+    },
+    /** 没有本机路径的附件（例如从网页复制的文件数据）先存到 DeskCode 的数据目录 */
+    saveAttachment: (name: string, data: ArrayBuffer) => invoke('fs:saveAttachment', name, data),
+    pickAttachments: () => invoke('fs:pickAttachments')
   },
   files: {
     stat: (paths: string[]) => invoke('files:stat', paths),

@@ -1,0 +1,106 @@
+<!doctype html>
+<!-- README / 发布页用的 Mac 安装图解。重新生成：
+     chromium --headless=new --no-sandbox --hide-scrollbars --force-device-scale-factor=2 --window-size=1200,620 \
+       --screenshot=docs/images/mac-install-guide.png docs/images/src/mac-install-guide.html -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; }
+  body {
+    width: 1200px; height: 620px; overflow: hidden; box-sizing: border-box; padding: 26px 30px;
+    font-family: "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", sans-serif; color: #2b2420;
+    background: #f7f3ef; -webkit-font-smoothing: antialiased;
+  }
+  h1 { margin: 0 0 4px; font-size: 22px; }
+  .lead { margin: 0 0 18px; color: #7a6c64; font-size: 14px; }
+  .row { display: flex; gap: 18px; }
+  .col { flex: 1; background: #fff; border: 1px solid #ebe1d9; border-radius: 16px; padding: 14px 16px 16px; height: 410px; box-sizing: border-box; display: flex; flex-direction: column; }
+  .col h2 { margin: 0 0 4px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .n { width: 22px; height: 22px; border-radius: 11px; background: #cc5f3f; color: #fff; font-size: 13px; display: inline-flex; align-items: center; justify-content: center; }
+  .col p { margin: 0 0 12px; font-size: 12.5px; color: #6e6058; line-height: 1.55; min-height: 39px; }
+  .stage { flex: 1; border-radius: 12px; background: linear-gradient(160deg, #dfe6ee, #c9d3de); display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; }
+  /* ① DMG 窗口 */
+  .win { width: 330px; border-radius: 10px; overflow: hidden; box-shadow: 0 10px 30px rgba(30,40,60,.25); background: #fff; }
+  .tb { height: 22px; background: #ececec; display: flex; align-items: center; gap: 6px; padding-left: 9px; position: relative; font-size: 11px; color: #555; }
+  .tb i { width: 9px; height: 9px; border-radius: 5px; display: inline-block; }
+  .tb span { position: absolute; left: 0; right: 0; text-align: center; }
+  .dmg { width: 330px; height: 220px; background: url(../../../build/dmg/background-preview@2x.png) 0 0 / 330px 220px; position: relative; }
+  .ic { position: absolute; top: 53px; width: 64px; text-align: center; font-size: 8px; color: #222; }
+  .ic img, .ic .folder { width: 64px; height: 64px; display: block; }
+  .ic.a { left: 53px; } .ic.b { left: 213px; }
+  .folder { position: relative; }
+  .folder::before { content: ""; position: absolute; left: 5px; top: 10px; width: 24px; height: 9px; border-radius: 3px 3px 0 0; background: #4f9be8; }
+  .folder::after { content: "A"; position: absolute; left: 3px; right: 3px; top: 16px; bottom: 8px; border-radius: 5px; background: linear-gradient(#7cbcf5, #5aa6ee); color: rgba(255,255,255,.9); font: 700 20px/40px sans-serif; text-align: center; }
+  .hand { position: absolute; left: 150px; top: 120px; font-size: 26px; }
+  /* ② 提示框 */
+  .alert { width: 230px; border-radius: 14px; background: rgba(246,246,246,.97); box-shadow: 0 12px 34px rgba(30,40,60,.28); padding: 16px 16px 14px; font-size: 11.5px; }
+  .alert .warn { width: 40px; height: 36px; margin-bottom: 8px; }
+  .alert b { display: block; font-size: 13px; margin-bottom: 5px; }
+  .alert .t { color: #333; line-height: 1.5; margin-bottom: 12px; }
+  .btns { display: flex; gap: 8px; }
+  .btns div { flex: 1; text-align: center; padding: 6px 0; border-radius: 7px; background: #e3e3e3; font-size: 12px; }
+  .btns .blue { background: #1f7cf3; color: #fff; }
+  .ring { outline: 3px solid #cc5f3f; outline-offset: 3px; position: relative; }
+  .tag { position: absolute; background: #cc5f3f; color: #fff; font-size: 11px; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
+  /* ③ 系统设置 */
+  .set { width: 330px; height: 250px; border-radius: 10px; overflow: hidden; background: #fff; box-shadow: 0 10px 30px rgba(30,40,60,.25); display: flex; font-size: 10.5px; }
+  .side { width: 104px; background: #eeeeef; padding: 26px 6px 0; box-sizing: border-box; }
+  .side div { padding: 4px 6px; border-radius: 5px; color: #333; margin-bottom: 1px; white-space: nowrap; }
+  .side .on { background: #1f7cf3; color: #fff; }
+  .main { flex: 1; padding: 12px 12px; box-sizing: border-box; }
+  .main h4 { margin: 0 0 8px; font-size: 13px; }
+  .box { background: #f4f4f5; border-radius: 7px; padding: 8px 9px; margin-bottom: 7px; color: #444; line-height: 1.5; }
+  .box .k { color: #888; font-size: 9.5px; margin-bottom: 3px; }
+  .open { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 5px; background: #fff; border: 1px solid #cfcfd2; font-size: 10.5px; }
+  .foot { margin-top: 16px; background: #2b2420; color: #f3ebe5; border-radius: 12px; padding: 11px 16px 12px; font-size: 13px; display: flex; flex-direction: column; gap: 7px; align-items: flex-start; }
+  .foot code { font-family: "SF Mono", Menlo, "DejaVu Sans Mono", monospace; font-size: 12px; background: rgba(255,255,255,.1); padding: 3px 8px; border-radius: 6px; color: #ffd9c9; }
+</style>
+</head>
+<body>
+  <h1>Mac 首次安装图解</h1>
+  <div class="lead">DeskCode 是免费开源软件，没有购买 Apple 开发者证书做公证，所以第一次打开要手动放行一次；之后双击即可直接打开，应用内更新也不会再提示。</div>
+  <div class="row">
+    <div class="col">
+      <h2><span class="n">1</span>打开 DMG，拖到 Applications</h2>
+      <p>双击下载好的 <b>DeskCode-…-mac-arm64.dmg</b>，在弹出的窗口里把左边的 DeskCode 拖到右边的 Applications 文件夹。</p>
+      <div class="stage">
+        <div class="win">
+          <div class="tb"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>DeskCode</span></div>
+          <div class="dmg">
+            <div class="ic a"><img src="../../../build/icon.png">DeskCode</div>
+            <div class="ic b"><div class="folder"></div>Applications</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="col">
+      <h2><span class="n">2</span>第一次打开：点「完成」</h2>
+      <p>在「应用程序」里双击 DeskCode，会提示 Apple 无法验证。点 <b>「完成」</b>，<b>不要</b>点“移到废纸篓”。</p>
+      <div class="stage">
+        <div class="alert">
+          <svg class="warn" viewBox="0 0 40 36"><path d="M20 2 L38 34 H2 Z" fill="#f5c400" stroke="#e0a800" stroke-width="2" stroke-linejoin="round"/><rect x="18.4" y="12" width="3.2" height="12" rx="1.6" fill="#fff"/><circle cx="20" cy="28.5" r="1.9" fill="#fff"/></svg>
+          <b>未打开“DeskCode”</b>
+          <div class="t">Apple 无法验证“DeskCode”是否包含可能危害 Mac 安全或泄漏隐私的恶意软件。</div>
+          <div class="btns"><div class="ring">完成</div><div class="blue">移到废纸篓</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="col">
+      <h2><span class="n">3</span>系统设置里点「仍要打开」</h2>
+      <p>打开 <b>系统设置 → 隐私与安全性</b>，滚到最下面，点 DeskCode 旁边的 <b>「仍要打开」</b>，再点「打开」并输入开机密码。</p>
+      <div class="stage">
+        <div class="set">
+          <div class="side"><div>通用</div><div>外观</div><div>辅助功能</div><div>控制中心</div><div>桌面与程序坞</div><div>显示器</div><div class="on">隐私与安全性</div><div>触控 ID 与密码</div></div>
+          <div class="main">
+            <h4>隐私与安全性</h4>
+            <div class="box"><div class="k">安全性</div>允许以下来源的应用程序：<br>App Store 与已知开发者</div>
+            <div class="box">已阻止打开“DeskCode”，因为无法验证其开发者。<br><span class="open ring">仍要打开</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="foot">不想手动放行？在「终端」粘贴这一行，自动下载、校验并安装，全程不会出现上面的提示：<code>curl -fsSL https://raw.githubusercontent.com/MQ1313113/deskcode/main/scripts/install-mac.sh | bash</code></div>
+</body>
+</html>

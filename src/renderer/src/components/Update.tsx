@@ -8,6 +8,7 @@ import { Markdown } from './Markdown'
 import { Modal, Segmented, Spinner, Toggle, useOutside } from './ui'
 
 const mb = (n?: number) => (n ? `${(n / 1048576).toFixed(n > 10485760 ? 0 : 1)} MB` : '')
+const spd = (n?: number) => (!n ? '' : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB/s` : `${Math.max(1, Math.round(n / 1024))} KB/s`)
 const pct = (p?: { received: number; total: number }) => (p && p.total ? Math.min(100, Math.floor((p.received / p.total) * 100)) : 0)
 const closeDialog = () => useStore.setState({ updateOpen: false })
 
@@ -42,9 +43,16 @@ export function UpdateDialog() {
       <>
         <div className="upd-head">正在下载 v{info?.version}</div>
         <div className="bar big"><span style={{ width: `${p}%` }} /></div>
-        <div className="upd-sub">
-          {mb(u.progress?.received)} / {mb(u.progress?.total || info?.assetSize)} · {p}%（下载完成后会自动校验）
+        <div className="upd-sub upd-stat">
+          <span>{[`${mb(u.progress?.received) || '0 MB'} / ${mb(u.progress?.total || info?.assetSize)}`, `${p}%`, spd(u.progress?.speed)].filter(Boolean).join(' · ')}</span>
+          {u.progress?.via && <span className="upd-via">{u.progress.via}{u.progress.conns && u.progress.conns > 1 ? ` · ${u.progress.conns} 条连接` : ''}</span>}
         </div>
+        {u.progress?.note && (
+          <div className="upd-note">
+            <Spinner size={12} /> {u.progress.note}
+          </div>
+        )}
+        <div className="upd-sub muted">多条连接并行下载；网络切换或中断会自动重连并从断点继续，关掉这个窗口也会在后台接着下。下载完成后会用 GitHub 官方的 SHA-256 校验。</div>
       </>
     )
     footer = (
@@ -189,7 +197,7 @@ export function UpdateSettings() {
   let line = '尚未检查'
   if (checking) line = '正在检查…'
   else if (u?.status === 'uptodate') line = '已是最新版本'
-  else if (hasNew && u?.info) line = u.status === 'ready' ? `v${u.info.version} 已下载好，等你重启更新` : u.status === 'downloading' ? `正在下载 v${u.info.version}（${pct(u.progress)}%）` : `发现新版本 v${u.info.version}`
+  else if (hasNew && u?.info) line = u.status === 'ready' ? `v${u.info.version} 已下载好，等你重启更新` : u.status === 'downloading' ? `正在下载 v${u.info.version}（${[`${pct(u.progress)}%`, spd(u.progress?.speed)].filter(Boolean).join(' · ')}）` : `发现新版本 v${u.info.version}`
   else if (u?.status === 'error') line = u.error || '检查失败'
 
   return (
@@ -244,9 +252,16 @@ export function UpdateSettings() {
           <label>只读 Token（私有仓库需要；公开仓库一般不用填）</label>
           <input className="input" type="password" placeholder={settings.updateTokenEnc ? '已加密保存，留空则不修改' : '可选：GitHub Fine-grained token，仅需 Contents 只读'} value={tok} onChange={(e) => setTok(e.target.value)} />
         </div>
+        <div className="field row">
+          <div>
+            <label>自动选择下载线路</label>
+            <small>直连 GitHub 很慢或连不上时，自动测试并改用更快的公共加速线路（ghfast.top、gh-proxy.com 等）。无论走哪条线路，安装包都会用 GitHub 官方的 SHA-256 校验，被篡改会自动丢弃并改为直连重下。</small>
+          </div>
+          <Toggle on={settings.updateAutoMirror !== false} onChange={(v) => void save({ updateAutoMirror: v })} />
+        </div>
         <div className="field">
-          <label>下载加速前缀</label>
-          <input className="input" placeholder="可选。访问 GitHub 很慢时，填写你信任的下载加速地址（以 / 结尾）" value={mirror} onChange={(e) => setMirror(e.target.value)} />
+          <label>固定加速前缀</label>
+          <input className="input" placeholder="可选。想固定使用某个你信任的加速地址时填写（以 / 结尾），例如 https://ghfast.top/" value={mirror} onChange={(e) => setMirror(e.target.value)} />
         </div>
         <div className="row gap">
           <button

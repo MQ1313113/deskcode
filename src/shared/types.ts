@@ -24,6 +24,7 @@ export interface Settings {
   updateRepo: string // 更新源（GitHub 仓库，owner/name）；空 = 使用内置默认
   updateTokenEnc: string // 私有仓库用的只读 Token（加密保存，可选）
   updateMirror: string // 下载加速前缀（可选），例如 https://ghfast.top/
+  updateAutoMirror: boolean // 直连 GitHub 很慢或连不上时，自动测试并改用公共加速线路下载（始终用 GitHub 官方 SHA-256 校验）
   skippedVersion: string // 用户选择“跳过此版本”
   // —— 服务面板 ——
   servicesOnQuit: 'ask' | 'stop' | 'keep' // 退出时还有服务在运行：每次询问 / 全部停止 / 保持运行
@@ -48,6 +49,7 @@ export const DEFAULT_SETTINGS: Settings = {
   updateRepo: '',
   updateTokenEnc: '',
   updateMirror: '',
+  updateAutoMirror: true,
   skippedVersion: '',
   servicesOnQuit: 'ask'
 }
@@ -67,6 +69,8 @@ export interface TaskMeta {
   gitBranch?: string
   unread: boolean
   lastError?: string
+  /** 用户随消息附上过的文件 / 文件夹（规范化路径，文件夹以 / 结尾），Claude 读取它们时不再询问 */
+  attached?: string[]
 }
 
 export interface TaskListItem extends TaskMeta {
@@ -250,6 +254,26 @@ export const MODEL_OPTIONS: { value: string; label: string }[] = [
   { value: 'haiku', label: 'Haiku' }
 ]
 
+/** Claude Code 当前可用的模型（与终端里 /model 看到的一致） */
+export interface ModelEntry {
+  value: string // 传给 Claude Code 的值（--model / /model）；'' 表示默认模型
+  label: string // 中文显示名，例如 “Opus 5.5”“默认（Opus 5.5）”
+  hint: string // 说明，例如 “最强能力 · claude-opus-5-5”
+  resolved?: string // 实际调用的模型 ID
+  version?: string // 从模型 ID 推出的版本号，例如 “5.5”
+  short: string // 输入框下方按钮上显示的简称
+  custom?: boolean // 第三方 / 自定义模型
+  displayName: string // Claude Code 原始名称
+  description: string // Claude Code 原始说明
+}
+
+export interface ModelList {
+  models: ModelEntry[]
+  source: 'cli' | 'fallback' // 从 Claude Code 读取 / 读取失败时的内置列表
+  updatedAt: number
+  error?: string
+}
+
 export const MODE_OPTIONS: { value: PermissionMode; label: string; hint: string; danger?: boolean }[] = [
   { value: 'default', label: '每次询问', hint: '编辑文件、运行命令前先问你' },
   { value: 'acceptEdits', label: '自动接受编辑', hint: '文件修改自动通过，命令仍需确认' },
@@ -267,14 +291,24 @@ export interface UpdateInfo {
   assetName?: string
   assetSize?: number
 }
+export interface UpdateProgress {
+  received: number
+  total: number
+  speed?: number // 字节/秒（最近几秒的平均）
+  via?: string // 当前线路，例如“GitHub 直连”“ghfast.top 加速”
+  conns?: number // 正在使用的连接数
+  note?: string // 例如“网络波动，正在自动重连…”
+}
 export type UpdateStatus = 'idle' | 'checking' | 'uptodate' | 'available' | 'downloading' | 'ready' | 'installing' | 'error'
 export interface UpdateState {
   status: UpdateStatus
   current: string
   repo: string // 当前实际使用的更新源
   info?: UpdateInfo
-  progress?: { received: number; total: number }
+  progress?: UpdateProgress
   error?: string
+  /** 下载失败后会在这个时间自动重试（毫秒时间戳） */
+  retryAt?: number
   lastCheck?: number
   /** 能否在应用内完成安装；不能时只提供手动下载，原因见 manualReason */
   canAutoInstall: boolean

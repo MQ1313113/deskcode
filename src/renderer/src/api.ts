@@ -20,8 +20,10 @@ import type {
   TaskListItem,
   TaskMeta,
   TaskState,
-  UpdateState
+  UpdateState,
+  ModelList
 } from '@shared/types'
+import type { FileAttachment } from '@shared/attachments'
 import type { BgTaskView, DetectedService, ServiceInput, ServiceLogLine, ServiceView } from '@shared/services'
 
 export interface AppInfo {
@@ -55,6 +57,7 @@ export interface Events {
   'ui:menu': string
   'services:changed': { services: ServiceView[]; bg: BgTaskView[] }
   'services:log': { id: string; runId?: string; lines: ServiceLogLine[] }
+  'models:update': ModelList
 }
 
 export type SaveResult = { ok: boolean; dest?: string; count?: number; error?: string }
@@ -85,8 +88,8 @@ export interface Api {
   settings: { get(): Promise<Settings>; set(p: SettingsPatch): Promise<Settings> }
   tasks: {
     list(): Promise<TaskListItem[]>
-    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string }): Promise<{ ok: true; task: TaskListItem } | { ok: false; error: string }>
-    send(id: string, text: string, images: ImageAttachment[]): Promise<{ ok: boolean; error?: string }>
+    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string }): Promise<{ ok: true; task: TaskListItem } | { ok: false; error: string }>
+    send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
     interrupt(id: string): Promise<void>
     history(id: string): Promise<any[]>
     setMode(id: string, m: PermissionMode): Promise<void>
@@ -97,6 +100,7 @@ export interface Api {
     pending(): Promise<PermissionRequestInfo[]>
     commands(): Promise<SlashCommandInfo[]>
   }
+  models: { list(cwd?: string, force?: boolean): Promise<ModelList> }
   perm: { respond(requestId: string, d: PermissionDecision): Promise<boolean> }
   ui: { setActiveTask(id: string | null): Promise<void> }
   projects: {
@@ -107,7 +111,7 @@ export interface Api {
     reveal(p: string): Promise<void>
     open(p: string): Promise<void>
   }
-  fs: { search(cwd: string, q: string): Promise<FileHit[]> }
+  fs: { search(cwd: string, q: string): Promise<FileHit[]>; pathOf(f: File): string; saveAttachment(name: string, data: ArrayBuffer): Promise<string>; pickAttachments(): Promise<{ path: string; name: string; size?: number; isDir?: boolean; image?: { mediaType: string; data: string } }[]> }
   files: {
     stat(paths: string[]): Promise<FileStat[]>
     preview(p: string): Promise<PreviewData>

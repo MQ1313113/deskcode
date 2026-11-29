@@ -62,8 +62,8 @@ export function NewTask() {
           model={draft.model}
           onMode={(mode) => patch({ mode })}
           onModel={(model) => patch({ model })}
-          placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可粘贴图片' : '请先在上方选择工作目录'}
-          onSend={(text, images) => void start({ cwd: draft.cwd, text, images, mode: draft.mode, model: draft.model })}
+          placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '请先在上方选择工作目录'}
+          onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model })}
         />
         {projects.length > 0 && (
           <div className="recent">

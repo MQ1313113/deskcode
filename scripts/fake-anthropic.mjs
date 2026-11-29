@@ -75,6 +75,18 @@ function script(body) {
   if (/标题|title/i.test(prompt) && !/重构|写文件/.test(prompt) && body.system && JSON.stringify(body.system).includes('title')) {
     return [{ type: 'text', text: '示例标题' }]
   }
+  // 附件：消息里带 <deskcode-attachments> 块时，先读第一个附件（工作目录之外的文件也应被自动放行），再汇报看到了哪些文件
+  const att = /<deskcode-attachments>([\s\S]*?)<\/deskcode-attachments>/.exec(prompt)
+  if (att) {
+    const files = att[1].split('\n').map((l) => l.trim()).filter((l) => l.startsWith('- ')).map((l) => l.slice(2).replace(/ \((folder|image, also attached inline above)\)$/, ''))
+    const first = files.find((f) => !/\.(xlsx|xls|docx|pptx|zip)$/i.test(f) && !att[1].includes(`${f} (folder)`))
+    if (step === 0 && first) return [{ type: 'text', text: `收到 ${files.length} 个附件，我先看一下 ${first.split('/').pop()}。` }, { type: 'tool_use', name: 'Read', input: { file_path: first } }]
+    const tr = (body.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === 'tool_result')
+    const last = tr[tr.length - 1]
+    const out = last ? (typeof last.content === 'string' ? last.content : (last.content || []).map((b) => b.text || '').join('')) : ''
+    const head = out.split('\n').slice(0, 3).map((l) => l.replace(/^\s*\d+[→\t]/, '')).join(' / ').slice(0, 160)
+    return [{ type: 'text', text: `已读取附件。共 ${files.length} 个：\n\n${files.map((f) => `- \`${f}\``).join('\n')}\n\n${last ? (last.is_error ? `读取失败：${out.slice(0, 160)}` : `第一个文件开头：${head}`) : ''}\n\n（模拟回复）` }]
+  }
   // 批量：父任务并行发起 4 个子代理，每个子代理各自要运行一条需要审批的 Bash（复现“多个审批卡片同时出现”）
   const BATCH_CMDS = [
     ['Inspect git and zip contents', `cd "${cwd}"; git -C 睡姿算法 log --oneline -20 2>&1 | head; git -C 睡姿算法 status --short | head; ls -la archive/codex-workspaces/2026-11-25/睡姿算法/; unzip -l archive/codex-workspaces/2026-11-25/睡姿算法/backup.zip | tail -20`],
@@ -273,9 +285,10 @@ const server = http.createServer((req, res) => {
       const model = body.model || 'claude-sonnet-4-5'
       const isMain = Array.isArray(body.tools) && body.tools.length > 3
       if (process.env.FAKE_DUMP && isMain) fs.writeFileSync('/tmp/tools.json', JSON.stringify((body.tools || []).map((t) => t.name)))
+      if (isMain) fs.writeFileSync('/tmp/fake-last-main.json', JSON.stringify({ model, messages: body.messages }))
       if (!body.stream || !isMain) {
         // 标题 / 摘要 / 轻量调用
-        const t0 = lastHumanText(body.messages || []).replace(/<\/?session>/g, '').replace(/\s+/g, ' ').trim().slice(0, 18) || '测试任务'
+        const t0 = lastHumanText(body.messages || []).replace(/<deskcode-attachments>[\s\S]*?<\/deskcode-attachments>/g, '').replace(/<\/?session>/g, '').replace(/\s+/g, ' ').trim().slice(0, 18) || '测试任务'
         const titleJson = JSON.stringify({ title: t0 })
         if (body.stream) return streamMessage(res, [{ type: 'text', text: titleJson }], model)
         res.writeHead(200, { 'content-type': 'application/json' })

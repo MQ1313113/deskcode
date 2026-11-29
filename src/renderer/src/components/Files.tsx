@@ -1,8 +1,9 @@
 import { memo, useEffect, useMemo, useState } from 'react'
-import { CheckSquare, ChevronDown, Download, Eye, FolderOpen, MoreHorizontal, Paperclip, Share2, Square } from 'lucide-react'
+import { CheckSquare, ChevronDown, Download, Eye, Folder, FolderOpen, MoreHorizontal, Paperclip, Share2, Square } from 'lucide-react'
 import type { TItem } from '@shared/timeline'
 import type { FileStat, OutputFile } from '@shared/types'
-import { KIND_BADGE, PREVIEW_MARK, fileUrl, fmtSize, normalize, resolveIn } from '@shared/files'
+import type { FileAttachment } from '@shared/attachments'
+import { KIND_BADGE, PREVIEW_MARK, fileUrl, fmtSize, kindOf, normalize, resolveIn } from '@shared/files'
 import { api } from '../api'
 import { useStore } from '../store'
 import { cx, relTime, shortPath } from '../utils'
@@ -124,6 +125,37 @@ export function FileChip({ st, taskId, list, cwd }: { st: FileStat; taskId: stri
       </button>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
     </>
+  )
+}
+
+/** 消息气泡里“我附上的文件”：文件点击预览；文件夹点击在访达 / 资源管理器中显示；已删除的文件置灰 */
+export function AttachChips({ files, taskId, cwd }: { files: FileAttachment[]; taskId?: string; cwd?: string }) {
+  const shown = useMemo(() => files.filter((f) => !f.inline), [files])
+  const stats = useStats(shown.map((f) => f.path))
+  if (!shown.length) return null
+  const list = (stats ?? []).filter((s) => s.exists && !s.isDir).map((s) => s.path)
+  return (
+    <div className="bubble-files">
+      {shown.map((f, i) => {
+        const st = stats?.[i]
+        if (st && st.exists && !st.isDir && taskId) return <FileChip key={f.path} st={st} taskId={taskId} list={list} cwd={cwd} />
+        const missing = !!st && !st.exists
+        const dir = f.isDir || !!st?.isDir
+        return (
+          <button
+            key={f.path}
+            className={cx('fchip', missing && 'missing')}
+            disabled={missing}
+            title={missing ? `${f.path}\n文件已不存在（被移动或删除）` : `${f.path}\n点击${revealLabel()}`}
+            onClick={() => revealFile(f.path, taskId)}
+          >
+            {dir ? <Folder size={15} className="fchip-dir" /> : <KindBadge st={{ kind: kindOf(f.name) }} />}
+            <span className="fchip-name">{f.name}</span>
+            {missing && <small className="fchip-gone">已不存在</small>}
+          </button>
+        )
+      })}
+    </div>
   )
 }
 
