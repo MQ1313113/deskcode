@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, Play, Server, ShieldAlert } from 'lucide-react'
-import type { PermissionRequestInfo } from '@shared/types'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, MessageCircleQuestion, Play, RotateCcw, Server, ShieldAlert } from 'lucide-react'
+import type { LostPerm, PermissionRequestInfo } from '@shared/types'
 import { envToText, readyFromToolInput, readyLabel } from '@shared/services'
 import { DiffView, Markdown } from './Markdown'
 import { targetOf } from './Timeline'
 import { StatusBadge, findServiceIn } from './Services'
+import { api } from '../api'
 import { useStore } from '../store'
 import { cx, shortPath } from '../utils'
 
@@ -574,6 +575,49 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
             )}
           </div>
         ))}
+      </div>
+    </div>
+  )
+}
+
+/** 退出应用（或会话中断）时有事项还在等你确认：那些确认已取消，Claude 没有执行。回到任务时提醒一次，可以让 Claude 重新执行 */
+export function LostBanner({ taskId, lost }: { taskId: string; lost: LostPerm }) {
+  const n = lost.items.length
+  const head = lost.reason === 'quit' ? '上次退出时' : lost.reason === 'ended' ? '会话中断时' : '上次没有正常退出，'
+  const shown = lost.items.slice(-3)
+  const brief = (i: LostPerm['items'][number]) => `${i.title.replace(/^需要你确认：/, '')}${i.detail ? '：' + i.detail.slice(0, 160) : ''}`
+  const done = async () => {
+    await api.tasks.dismissLost(taskId)
+    await useStore.getState().refreshTasks()
+  }
+  const redo = async () => {
+    await done()
+    const lines = lost.items.map((i) => `- ${brief(i)}`).join('\n')
+    await useStore.getState().sendMessage(`刚才有 ${n} 项操作在等我确认时被取消了，没有执行：\n${lines}\n请重新执行${n > 1 ? '它们' : '它'}，需要我确认的地方再问我。`, [])
+  }
+  return (
+    <div className="lost" role="status">
+      <ShieldAlert size={17} className="lost-ico" />
+      <div className="lost-main">
+        <div className="lost-title">
+          {head}有 {n} 项操作在等你确认，已被取消，Claude 没有执行
+        </div>
+        <ul className="lost-list">
+          {shown.map((i, k) => (
+            <li key={k} title={brief(i)}>
+              {brief(i)}
+            </li>
+          ))}
+          {n > shown.length && <li>…另有 {n - shown.length} 项</li>}
+        </ul>
+      </div>
+      <div className="lost-act">
+        <button className="btn sm primary" onClick={() => void redo()} title="把这些操作告诉 Claude，请它重新执行，需要确认的地方会再问你">
+          <RotateCcw size={13} /> 让 Claude 重新执行
+        </button>
+        <button className="btn sm ghost" onClick={() => void done()}>
+          知道了
+        </button>
       </div>
     </div>
   )

@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
 import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, touchProject, upsertTaskMeta } from './store'
-import { notify, resolveForTask } from './notify'
+import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
 import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools } from './serviceTools'
@@ -15,7 +15,7 @@ import { updateFromSession } from './models'
 import { mapMoved, movesOf, onFolderMoved, replacePrefix, setTaskDirs, syncFolders } from './folders'
 import { PREVIEW_MARK, baseNameOf, isAbsPath, normalize, resolveIn } from '@shared/files'
 import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
-import type { ImageAttachment, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
+import type { ImageAttachment, LostPerm, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -199,6 +199,7 @@ export async function listTasks(): Promise<TaskListItem[]> {
       lastError: meta?.lastError,
       project: meta?.project,
       orphanFrom: meta?.orphanFrom,
+      lostPerm: meta?.lostPerm,
       group: groupOf(meta ?? {}, home),
       home,
       ...st
@@ -502,7 +503,7 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: F
     rt.turnFiles = new Set()
   }
   resolveForTask(rt.taskId, ['done', 'error'])
-  upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: false, lastError: undefined })
+  upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: false, lastError: undefined, lostPerm: undefined })
   rememberAttached(rt, files)
   const att = fileSummary(images, files)
   oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: (text.trim() ? text : '') + (att ? `${text.trim() ? ' ' : ''}[${att}${files.length ? '：' + files.map((f) => f.name).join('、').slice(0, 200) : ''}]` : '') })
@@ -728,8 +729,7 @@ async function consume(rt: Runtime) {
   }
   // 进程结束：清理
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
-  for (const [, p] of rt.pending) p.resolve({ behavior: 'deny', message: '会话已结束' })
-  rt.pending.clear()
+  dropPending(rt, 'ended', '会话已结束')
   runtimes.delete(rt.taskId)
   bgEndForTask(rt.taskId)
   if (failed) {
@@ -747,6 +747,70 @@ async function consume(rt: Runtime) {
 }
 
 const titleOf = (id: string) => getTaskMeta(id)?.title || '任务'
+
+/** 为什么没等到你处理就取消了（写在站内信的“已取消”上） */
+const LOST_WHY: Record<LostPerm['reason'], string> = {
+  quit: '你退出应用时，这项确认还没处理，已取消',
+  ended: '会话中断了，这项确认已取消',
+  restart: '应用重新启动时，这项确认已取消'
+}
+/** 站内信 / 提醒里用的标题和一句话说明 */
+function permTexts(toolName: string, input: Record<string, any>): { title: string; detail: string } {
+  const isQ = toolName === 'AskUserQuestion'
+  const isPlan = toolName === 'ExitPlanMode'
+  const isSvc = toolName === 'mcp__deskcode__service_add'
+  const title = isQ ? 'Claude 在等你回答问题' : isPlan ? '计划已就绪，等你确认' : isSvc ? `Claude 想添加服务：${String(input.name ?? '')}` : `需要你确认：${PERM_VERB[toolName] ?? toolName.replace(/^mcp__.+?__/, '')}`
+  const detail = isQ ? String(input?.questions?.[0]?.question ?? '') : isPlan ? '请查看计划并决定是否开始执行' : isSvc ? String(input.command ?? '') : summarizeToolInput(toolName, input)
+  return { title, detail }
+}
+export const describePermission = (p: PermissionRequestInfo) => permTexts(p.toolName, p.input ?? {})
+/** 在任务里记一笔：有确认没等到你处理就取消了（回到任务时提醒一次，可以让 Claude 重新执行） */
+function rememberLost(taskId: string, reason: LostPerm['reason'], items: LostPerm['items']) {
+  if (!items.length || !getTaskMeta(taskId)) return
+  const prev = getTaskMeta(taskId)?.lostPerm
+  const merged = [...(prev?.items ?? []), ...items].slice(-6)
+  upsertTaskMeta(taskId, { lostPerm: { ts: Date.now(), reason, items: merged } })
+}
+/** 还在等你确认的事项没有等到你就取消了（退出应用 / 会话中断）：拒绝掉请求，站内信标为“已取消”，并在任务里留下提醒 */
+function dropPending(rt: Runtime, reason: LostPerm['reason'], deny: string) {
+  if (!rt.pending.size) return
+  const items: LostPerm['items'] = []
+  for (const [id, p] of rt.pending) {
+    const t = permTexts(p.info.toolName, p.info.input ?? {})
+    items.push({ title: t.title, detail: t.detail.slice(0, 200) })
+    p.resolve({ behavior: 'deny', message: deny })
+    emit('perm:resolved', { taskId: rt.taskId, requestId: id })
+  }
+  rt.pending.clear()
+  resolveForTask(rt.taskId, ['approval', 'question'], undefined, LOST_WHY[reason])
+  rememberLost(rt.taskId, reason, items)
+  oplog('system', 'permission.dropped', { taskId: rt.taskId, cwd: rt.cwd, detail: `${LOST_WHY[reason]}：${items.map((i) => `${i.title}${i.detail ? ' · ' + i.detail.slice(0, 80) : ''}`).join('；')}` })
+}
+/**
+ * 启动时（以及每次读站内信时）对一遍账：还显示“待处理”的审批 / 提问，如果现在已经没有对应的请求，
+ * 说明是上次退出、崩溃或会话中断时留下的 —— 标为已取消，并在对应的任务里提醒
+ */
+export function reconcileStale(): number {
+  const live = new Set(pendingPermissions().map((p) => p.requestId))
+  const list = closeStale(live, LOST_WHY.restart)
+  const byTask = new Map<string, LostPerm['items']>()
+  for (const n of list) {
+    if (!n.taskId) continue
+    const arr = byTask.get(n.taskId) ?? []
+    arr.push({ title: n.title, detail: n.body.split(' · ').slice(1).join(' · ') })
+    byTask.set(n.taskId, arr)
+  }
+  for (const [id, items] of byTask) rememberLost(id, 'restart', items)
+  if (list.length) {
+    oplog('system', 'permission.stale', { detail: `${list.length} 项等你确认的事项已经没有对应的请求，已标为已取消` })
+    emit('tasks:changed', null)
+  }
+  return list.length
+}
+/** 知道了：不再在任务里提醒“有确认被取消” */
+export function dismissLost(ids: string[]) {
+  for (const id of ids) if (getTaskMeta(id)?.lostPerm) upsertTaskMeta(id, { lostPerm: undefined })
+}
 
 /** 工具内确认卡片关联到时间线上的 tool_use：按工具名 + 名称 + 命令匹配 */
 const toolKey = (name: string, i: Record<string, any>) => `${name}\n${String(i?.name ?? '')}\n${String(i?.command ?? '')}`
@@ -897,7 +961,7 @@ export function closeRuntime(taskId: string) {
 export function shutdownAll() {
   for (const rt of runtimes.values()) {
     try {
-      for (const [, p] of rt.pending) p.resolve({ behavior: 'deny', message: '应用退出' })
+      dropPending(rt, 'quit', '应用退出')
       rt.abort.abort()
       rt.q.close()
     } catch {
@@ -953,18 +1017,15 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
     o.signal?.addEventListener('abort', () => {
       if (rt.pending.delete(requestId)) {
         emit('perm:resolved', { taskId: rt.taskId, requestId })
+        resolveForTask(rt.taskId, ['approval', 'question'], requestId, '这项请求已被取消')
         if (rt.pending.size === 0 && rt.state === 'waiting') setState(rt, 'running')
         resolve({ behavior: 'deny', message: '已取消' })
       }
     })
     setState(rt, 'waiting')
     emit('perm:request', info)
-    const isQ = toolName === 'AskUserQuestion'
-    const isPlan = toolName === 'ExitPlanMode'
-    const isSvc = toolName === 'mcp__deskcode__service_add'
-    const kind = isQ ? 'question' : 'approval'
-    const title = isQ ? 'Claude 在等你回答问题' : isPlan ? '计划已就绪，等你确认' : isSvc ? `Claude 想添加服务：${String(input.name ?? '')}` : `需要你确认：${PERM_VERB[toolName] ?? toolName.replace(/^mcp__.+?__/, '')}`
-    const detail = isQ ? String(input?.questions?.[0]?.question ?? '') : isPlan ? '请查看计划并决定是否开始执行' : isSvc ? String(input.command ?? '') : summarizeToolInput(toolName, input)
+    const kind = toolName === 'AskUserQuestion' ? 'question' : 'approval'
+    const { title, detail } = permTexts(toolName, input)
     notify({ kind, level: 'strong', taskId: rt.taskId, title, ref: requestId, body: `${titleOf(rt.taskId)}${detail ? ' · ' + detail.slice(0, 120) : ''}` })
     oplog('agent', 'permission.request', { taskId: rt.taskId, cwd: rt.cwd, detail: `${toolName} ${summarizeToolInput(toolName, input)}` })
   })
@@ -1015,7 +1076,7 @@ export async function interrupt(taskId: string) {
     emit('perm:resolved', { taskId, requestId: id })
   }
   rt.pending.clear()
-  resolveForTask(taskId, ['approval', 'question'])
+  resolveForTask(taskId, ['approval', 'question'], undefined, '你中断了任务，这项确认已取消')
   oplog('user', 'task.interrupt', { taskId, cwd: rt.cwd })
   try {
     await rt.q.interrupt()

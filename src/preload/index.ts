@@ -50,6 +50,7 @@ const api = {
     runDir: (id: string) => invoke('tasks:runDir', id),
     delete: (id: string | string[]) => invoke('tasks:delete', id),
     pending: () => invoke('tasks:pending'),
+    dismissLost: (id: string | string[]) => invoke('tasks:dismissLost', id),
     commands: () => invoke('tasks:commands')
   },
   models: {

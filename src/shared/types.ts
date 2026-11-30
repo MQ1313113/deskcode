@@ -79,6 +79,15 @@ export interface TaskMeta {
   projectNotedFor?: string
   /** 原来的工作文件夹已不存在，移进项目后改在项目文件夹（cwd）里继续：记下原来的文件夹 */
   orphanFrom?: string
+  /** 退出（或会话中断）时还有事项在等你确认：那些确认被取消了，记在这里，回到任务时提醒 */
+  lostPerm?: LostPerm
+}
+
+/** 有事项在等你确认时应用退出（或会话中断），这些确认被取消了：记下来，回到任务时提醒一次，可以让 Claude 重新执行 */
+export interface LostPerm {
+  ts: number
+  reason: 'quit' | 'ended' | 'restart'
+  items: { title: string; detail: string }[]
 }
 
 export interface TaskListItem extends TaskMeta {
@@ -124,6 +133,7 @@ export interface AppNotification {
   body: string
   read: boolean
   handled?: boolean // 强提醒类事项是否已处理
+  closed?: string // 没等到你处理就取消了（应用退出、会话中断等）：写明原因；有这个字段时显示“已取消”而不是“已处理”
   ref?: string // 关联的审批请求 id；服务通知为 service:<服务 id>
 }
 

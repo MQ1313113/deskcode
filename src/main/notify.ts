@@ -1,6 +1,6 @@
 import { app, BrowserWindow, Notification } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { addNotification, allNotifications, getSettings, resolveNotificationsByRef, resolveTaskNotifications } from './store'
+import { addNotification, allNotifications, closeStaleApprovals, getSettings, resolveNotificationsByRef, resolveTaskNotifications } from './store'
 import { oplog } from './oplog'
 import type { AppNotification } from '@shared/types'
 
@@ -70,10 +70,20 @@ export function notify(p: { kind: AppNotification['kind']; level: AppNotificatio
   return n
 }
 
-export function resolveForTask(taskId: string, kinds: AppNotification['kind'][], ref?: string) {
-  resolveTaskNotifications(taskId, kinds, ref)
+export function resolveForTask(taskId: string, kinds: AppNotification['kind'][], ref?: string, closed?: string) {
+  resolveTaskNotifications(taskId, kinds, ref, closed)
   refreshBadge()
   emit('notify:changed', null)
+}
+
+/** 还显示“待处理”、但已经没有对应请求的审批 / 提问（应用重启、会话中断后留下的）：标为已取消，返回被改动的那些 */
+export function closeStale(live: Set<string>, why: string): AppNotification[] {
+  const list = closeStaleApprovals(live, why)
+  if (list.length) {
+    refreshBadge()
+    emit('notify:changed', null)
+  }
+  return list
 }
 
 export function resolveRef(ref: string) {

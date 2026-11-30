@@ -6,7 +6,7 @@ import { api } from '../api'
 import { EMPTY_ITEMS, projectServices, selectActiveTask, useStore } from '../store'
 import { baseName, cx, homeShort, resumeCommand } from '../utils'
 import { clearHighlight, collectRanges, setHighlight, tokensOf } from '../highlight'
-import { PendingCards } from './Cards'
+import { LostBanner, PendingCards } from './Cards'
 import { Composer } from './Composer'
 import { MdCtx } from './Markdown'
 import { PreviewPane } from './Preview'
@@ -229,6 +229,7 @@ export function TaskView() {
           <div className="column">
             <ServicePills cwd={task.cwd} />
             <PendingCards key={task.id} taskId={task.id} cwd={task.cwd} />
+            {task.lostPerm && nPending === 0 && <LostBanner key={task.id} taskId={task.id} lost={task.lostPerm} />}
             <Composer
               draftKey={task.id}
               cwd={task.cwd}

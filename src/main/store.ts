@@ -363,16 +363,31 @@ export function clearNotifications() {
   notifFile.data = notifFile.data.filter((n) => n.level === 'strong' && !n.handled)
   notifFile.save()
 }
-export function resolveTaskNotifications(taskId: string, kinds: AppNotification['kind'][], ref?: string) {
+export function resolveTaskNotifications(taskId: string, kinds: AppNotification['kind'][], ref?: string, closed?: string) {
   let changed = false
   for (const n of notifFile.data) {
     if (n.taskId === taskId && kinds.includes(n.kind) && !n.handled && (!ref || n.ref === ref)) {
       n.handled = true
       n.read = true
+      if (closed) n.closed = closed
       changed = true
     }
   }
   if (changed) notifFile.save()
+}
+/** 等你确认的事项（审批 / 提问）已经没有对应的请求了（应用重启、会话中断等）：标为已取消，返回被改动的那些 */
+export function closeStaleApprovals(live: Set<string>, why: string): AppNotification[] {
+  const out: AppNotification[] = []
+  for (const n of notifFile.data) {
+    if ((n.kind === 'approval' || n.kind === 'question') && !n.handled && !(n.ref && live.has(n.ref))) {
+      n.handled = true
+      n.read = true
+      n.closed = why
+      out.push(n)
+    }
+  }
+  if (out.length) notifFile.save()
+  return out
 }
 /** 按关联对象处理掉强提醒（例如服务重新启动后，之前的“异常退出”提醒就算处理过了） */
 export function resolveNotificationsByRef(ref: string): boolean {

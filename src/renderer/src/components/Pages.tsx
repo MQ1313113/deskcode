@@ -69,10 +69,11 @@ export function Inbox() {
                     <div className="notif-top">
                       <b>{n.title}</b>
                       {pending && <span className="tag hot">待处理</span>}
-                      {!pending && n.level === 'strong' && <span className="tag">已处理</span>}
+                      {!pending && n.level === 'strong' && <span className="tag" title={n.closed}>{n.closed ? '已取消' : '已处理'}</span>}
                       <small>{ago(n.ts)} · {fmtTime(n.ts).slice(5, 16)}</small>
                     </div>
                     <div className="notif-body">{n.body}</div>
+                    {n.closed && <div className="notif-why">{n.closed}</div>}
                   </div>
                   <div className="notif-act">
                     {crashed && t && (

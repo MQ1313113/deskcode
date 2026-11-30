@@ -108,6 +108,8 @@ export interface Api {
     move(id: string | string[], project: string): Promise<{ ok: boolean; moved?: number; error?: string }>
     delete(id: string | string[]): Promise<void>
     pending(): Promise<PermissionRequestInfo[]>
+    /** 知道了：不再在任务里提醒“有确认被取消” */
+    dismissLost(id: string | string[]): Promise<void>
     commands(): Promise<SlashCommandInfo[]>
   }
   models: { list(cwd?: string, force?: boolean): Promise<ModelList> }

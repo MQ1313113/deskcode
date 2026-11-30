@@ -292,6 +292,11 @@ function registerIpc() {
     emit('tasks:changed', null)
   })
   h('tasks:pending', () => engine.pendingPermissions())
+  // 任务里“上次退出时有确认被取消”的提醒：知道了
+  h('tasks:dismissLost', (ids: string | string[]) => {
+    engine.dismissLost((Array.isArray(ids) ? ids : [ids]).filter((x) => typeof x === 'string' && x))
+    emit('tasks:changed', null)
+  })
   h('tasks:commands', () => engine.getKnownCommands())
   h('models:list', (cwd?: string, force?: boolean) => listModels({ cwd, force }))
   h('perm:respond', (requestId: string, d: PermissionDecision) => engine.respondPermission(requestId, d))
@@ -448,7 +453,11 @@ function registerIpc() {
   })
 
   // 站内信 / 操作记录
-  h('notify:list', () => store.allNotifications())
+  h('notify:list', () => {
+    // 还显示“待处理”、但请求已经不在了的审批（应用重启 / 会话中断留下的）先标为已取消，避免一直提醒
+    engine.reconcileStale()
+    return store.allNotifications()
+  })
   h('notify:read', (id: string) => {
     store.patchNotification(id, { read: true })
     emit('notify:changed', null)
@@ -515,6 +524,46 @@ function registerIpc() {
 // ---------- 退出时还有服务在运行 ----------
 let quitReady = false
 let quitAsking = false
+// ---------- 退出时还有事项在等你确认 ----------
+let pendingQuitOk = false
+async function quitWithPending(list: ReturnType<typeof engine.pendingPermissions>) {
+  if (quitAsking) return
+  quitAsking = true
+  try {
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore()
+      win.show()
+    }
+    const nameOf = (id: string) => store.getTaskMeta(id)?.title || '任务'
+    const lines = list.slice(0, 6).map((p) => {
+      const t = engine.describePermission(p)
+      return `· ${nameOf(p.taskId)}：${t.title.replace(/^需要你确认：/, '')}${t.detail ? ' · ' + t.detail.slice(0, 60) : ''}`
+    })
+    const opts = {
+      type: 'warning' as const,
+      buttons: ['回去处理', '仍然退出'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: 'DeskCode',
+      message: `还有 ${list.length} 项在等你确认`,
+      detail: lines.join('\n') + (list.length > 6 ? `\n…等 ${list.length} 项` : '') + '\n\n现在退出会取消这些确认，Claude 不会执行它们。下次打开时，任务里会提示你，可以一键让 Claude 重新执行。'
+    }
+    const r = win && !win.isDestroyed() ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+    if (r.response === 0) {
+      oplog('user', 'app.quit.cancel', { detail: `${list.length} 项在等你确认` })
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+      win?.focus()
+      emit('notify:open', { taskId: list[0].taskId, id: '' })
+      return
+    }
+    oplog('user', 'app.quit.dropPending', { detail: `${list.length} 项在等你确认` })
+    pendingQuitOk = true
+    setTimeout(() => app.quit(), 0)
+  } finally {
+    quitAsking = false
+  }
+}
 async function quitWithServices(live: ReturnType<typeof services.liveServices>) {
   if (quitAsking) return
   quitAsking = true
@@ -573,6 +622,8 @@ if (!gotLock) {
     engine.setEmitter(emit)
     initModels(emit)
     initNotify(() => win, emit)
+    // 上次退出 / 崩溃时还在等你确认的事项，现在已经没有对应的请求了：标为已取消，并在任务里提醒
+    engine.reconcileStale()
     services.initServices(emit)
     initUpdater({ emit, getWin: () => win })
     initSearch(emit)
@@ -611,6 +662,13 @@ if (!gotLock) {
   let quitDone = false
   app.on('before-quit', (e) => {
     if (!quitReady) {
+      // 有事项在等你确认：先问一句（正在安装更新时不拦，更新脚本在等应用退出）
+      const waiting = pendingQuitOk || getUpdateState().status === 'installing' ? [] : engine.pendingPermissions()
+      if (waiting.length) {
+        e.preventDefault()
+        void quitWithPending(waiting)
+        return
+      }
       const live = services.liveServices()
       if (live.length) {
         e.preventDefault()
