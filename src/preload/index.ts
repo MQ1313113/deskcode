@@ -61,6 +61,13 @@ const api = {
   },
   projects: {
     recent: () => invoke('projects:recent'),
+    state: () => invoke('projects:state'),
+    validate: (parent: string, name: string) => invoke('projects:validate', parent, name),
+    pickParent: (current?: string) => invoke('projects:pickParent', current),
+    pickExisting: () => invoke('projects:pickExisting'),
+    create: (inp: unknown) => invoke('projects:create', inp),
+    remove: (p: string) => invoke('projects:remove', p),
+    rename: (p: string, name: string) => invoke('projects:rename', p, name),
     pick: () => invoke('projects:pick'),
     isTrusted: (p: string) => invoke('projects:isTrusted', p),
     trust: (p: string) => invoke('projects:trust', p),

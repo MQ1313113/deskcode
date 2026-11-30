@@ -14,8 +14,9 @@ import { initSearch, search, searchStats } from './search'
 import * as services from './services'
 import { detectServices } from './detect'
 import { listModels, initModels } from './models'
+import * as projects from './projects'
 import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
-import type { EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
+import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
 if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
@@ -115,6 +116,8 @@ function buildMenu() {
       label: '文件',
       submenu: [
         { label: '新任务', ...acc('CmdOrCtrl+N'), click: send('newTask') },
+        { label: '新建项目…', ...acc('CmdOrCtrl+Shift+N'), click: send('newProject') },
+        { type: 'separator' },
         { label: '搜索历史…', ...acc('CmdOrCtrl+K'), click: send('search') },
         { label: '在对话中查找…', ...acc('CmdOrCtrl+F'), click: send('find') },
         ...(isMac ? [] : ([{ type: 'separator' }, checkUpdate, { label: '设置…', ...acc('Ctrl+,'), click: send('settings') }, { type: 'separator' }, { role: 'quit', label: '退出' }] as MenuItemConstructorOptions[]))
@@ -296,16 +299,25 @@ function registerIpc() {
   })
 
   // 项目
-  h('projects:recent', async (): Promise<ProjectInfo[]> => {
-    const map = new Map<string, number>()
-    for (const p of store.recentProjects()) map.set(p.path, p.lastUsed)
-    for (const p of await engine.knownProjectDirs()) map.set(p.path, Math.max(map.get(p.path) ?? 0, p.lastUsed))
-    return [...map.entries()]
-      .filter(([path]) => existsSync(path))
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 40)
-      .map(([path, lastUsed]) => ({ path, name: basename(path) || path, lastUsed, trusted: engine.isTrusted(path) }))
+  h('projects:recent', (): Promise<ProjectInfo[]> => projects.recentProjects())
+  h('projects:state', () => projects.projectsState())
+  h('projects:validate', (parent: string, name: string) => projects.validateNew(parent, name))
+  h('projects:pickParent', async (current?: string) => {
+    const r = await dialog.showOpenDialog(win!, {
+      title: '选择项目存放位置',
+      buttonLabel: '选择',
+      defaultPath: current && existsSync(current) ? current : homedir(),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    return r.canceled ? null : r.filePaths[0]
   })
+  h('projects:pickExisting', async () => {
+    const r = await dialog.showOpenDialog(win!, { title: '选择项目文件夹', buttonLabel: '选择', properties: ['openDirectory', 'createDirectory'] })
+    return r.canceled ? null : r.filePaths[0]
+  })
+  h('projects:create', (inp: CreateProjectInput) => projects.createProject(inp))
+  h('projects:remove', (p: string) => projects.removeProject(p))
+  h('projects:rename', (p: string, name: string) => projects.renameProject(p, name))
   h('projects:pick', async () => {
     const r = await dialog.showOpenDialog(win!, { title: '选择工作目录', properties: ['openDirectory', 'createDirectory'] })
     return r.canceled ? null : r.filePaths[0]

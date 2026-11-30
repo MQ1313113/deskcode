@@ -15,7 +15,8 @@ function lastHumanText(messages) {
     if (m.role !== 'user') continue
     const c = m.content
     if (typeof c === 'string') return c
-    const t = (c || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    // Claude Code 会把 CLAUDE.md 等内容作为 <system-reminder> 文本块放在用户消息前面：不算用户说的话
+    const t = (c || []).filter((b) => b.type === 'text' && !String(b.text || '').trim().startsWith('<system-reminder>')).map((b) => b.text).join('\n')
     if (t && !(c || []).some((b) => b.type === 'tool_result')) return t
   }
   return ''
@@ -288,7 +289,9 @@ const server = http.createServer((req, res) => {
       if (isMain) fs.writeFileSync('/tmp/fake-last-main.json', JSON.stringify({ model, messages: body.messages }))
       if (!body.stream || !isMain) {
         // 标题 / 摘要 / 轻量调用
-        const t0 = lastHumanText(body.messages || []).replace(/<deskcode-attachments>[\s\S]*?<\/deskcode-attachments>/g, '').replace(/<\/?session>/g, '').replace(/\s+/g, ' ').trim().slice(0, 18) || '测试任务'
+        const raw = lastHumanText(body.messages || [])
+        const inSession = /<session>([\s\S]*?)<\/session>/.exec(raw)
+        const t0 = (inSession ? inSession[1] : raw).replace(/<deskcode-attachments>[\s\S]*?<\/deskcode-attachments>/g, '').replace(/<\/?session>/g, '').replace(/\s+/g, ' ').trim().slice(0, 18) || '测试任务'
         const titleJson = JSON.stringify({ title: t0 })
         if (body.stream) return streamMessage(res, [{ type: 'text', text: titleJson }], model)
         res.writeHead(200, { 'content-type': 'application/json' })

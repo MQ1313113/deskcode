@@ -12,7 +12,7 @@ const isMac = process.platform === 'darwin'
 type LogFn = (l: EnvLogLine) => void
 
 // ---------- 检测 ----------
-async function detectGit(): Promise<{ ok: boolean; version?: string; detail: string }> {
+export async function detectGit(): Promise<{ ok: boolean; version?: string; detail: string }> {
   const env = await loadShellEnv()
   if (isMac) {
     // macOS 自带的 /usr/bin/git 只是一个触发安装 Xcode 命令行工具的垫片

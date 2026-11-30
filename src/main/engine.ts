@@ -6,7 +6,7 @@ import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropi
 import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
-import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, touchProject, upsertTaskMeta } from './store'
+import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, projectCreatedAt, touchProject, upsertTaskMeta } from './store'
 import { notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
@@ -399,7 +399,8 @@ async function collectTurnOutputs(rt: Runtime) {
   rt.turnFiles = new Set()
   let scanned: string[] = []
   try {
-    scanned = await scanChangedFiles(rt.cwd, rt.turnStart - 2000)
+    // 刚新建的项目：创建时写入的 CLAUDE.md 等不算这一轮的产出
+    scanned = await scanChangedFiles(rt.cwd, Math.max(rt.turnStart - 2000, projectCreatedAt(rt.cwd) + 1))
   } catch {
     /* ignore */
   }

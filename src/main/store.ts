@@ -50,14 +50,32 @@ class JsonFile<T> {
 
 let settingsFile: JsonFile<Settings>
 let tasksFile: JsonFile<Record<string, TaskMeta>>
-let projectsFile: JsonFile<{ recent: { path: string; lastUsed: number }[]; trusted: string[] }>
+export interface MyProject {
+  path: string
+  addedAt: number
+  /** 是否由 DeskCode 新建的文件夹 */
+  created?: boolean
+}
+interface ProjectsData {
+  recent: { path: string; lastUsed: number }[]
+  trusted: string[]
+  /** 用户新建 / 添加的项目 */
+  mine: MyProject[]
+  /** 从列表中移除的项目 */
+  hidden: string[]
+  /** 自定义显示名称 */
+  names: Record<string, string>
+  /** 上次新建项目的存放位置 */
+  lastParent: string
+}
+let projectsFile: JsonFile<ProjectsData>
 let notifFile: JsonFile<AppNotification[]>
 let outputsFile: JsonFile<Record<string, OutputFile[]>>
 
 export function initStore() {
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
-  projectsFile = new JsonFile('projects.json', { recent: [], trusted: [] })
+  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '' })
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
 }
@@ -151,6 +169,53 @@ export function touchProject(path: string) {
   const list = projectsFile.data.recent.filter((p) => p.path !== path)
   list.unshift({ path, lastUsed: Date.now() })
   projectsFile.data.recent = list.slice(0, 40)
+  // 在被移除的项目里又开始了任务：视为重新添加
+  projectsFile.data.hidden = projectsFile.data.hidden.filter((p) => p !== path)
+  projectsFile.save()
+}
+export const myProjects = (): MyProject[] => projectsFile.data.mine
+export const hiddenProjects = (): string[] => projectsFile.data.hidden
+export const projectNames = (): Record<string, string> => projectsFile.data.names
+export const lastProjectParent = (): string => projectsFile.data.lastParent
+export function setLastProjectParent(p: string) {
+  projectsFile.data.lastParent = p
+  projectsFile.save()
+}
+/** 新建 / 添加项目；返回该目录原本是否已在列表中 */
+export function addProject(path: string, opts: { created?: boolean; name?: string } = {}): boolean {
+  const d = projectsFile.data
+  const wasHidden = d.hidden.includes(path)
+  const already = d.mine.some((p) => p.path === path) && !wasHidden
+  d.hidden = d.hidden.filter((p) => p !== path)
+  const mine = d.mine.find((p) => p.path === path)
+  if (!mine) d.mine.unshift({ path, addedAt: Date.now(), ...(opts.created ? { created: true } : {}) })
+  else if (opts.created) Object.assign(mine, { created: true, addedAt: Date.now() }) // 原文件夹被删后又在同一位置新建
+  if (opts.name !== undefined) setName(path, opts.name)
+  d.recent = [{ path, lastUsed: Date.now() }, ...d.recent.filter((p) => p.path !== path)].slice(0, 40)
+  projectsFile.save()
+  return already
+}
+/** DeskCode 新建的项目文件夹：返回创建完成的时间（CLAUDE.md / git init 都在这之前写好），其他返回 0 */
+export function projectCreatedAt(path: string): number {
+  const p = projectsFile.data.mine.find((x) => x.path === path)
+  return p?.created ? p.addedAt : 0
+}
+/** 从列表中移除：只记下不再显示，不动磁盘上的文件和会话记录 */
+export function removeProject(path: string) {
+  const d = projectsFile.data
+  d.mine = d.mine.filter((p) => p.path !== path)
+  d.recent = d.recent.filter((p) => p.path !== path)
+  if (!d.hidden.includes(path)) d.hidden.push(path)
+  projectsFile.save()
+}
+function setName(path: string, name: string) {
+  const n = name.trim()
+  if (n) projectsFile.data.names[path] = n
+  else delete projectsFile.data.names[path]
+}
+/** 只改 DeskCode 里的显示名称；空 = 恢复为文件夹名 */
+export function renameProject(path: string, name: string) {
+  setName(path, name)
   projectsFile.save()
 }
 export function isTrustedByApp(path: string): boolean {

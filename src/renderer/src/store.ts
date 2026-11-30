@@ -11,6 +11,7 @@ import {
   type PermissionMode,
   type PermissionRequestInfo,
   type ProjectInfo,
+  type ProjectsState,
   type SearchKind,
   type Settings,
   type SlashCommandInfo,
@@ -58,6 +59,13 @@ export interface TaskInfo {
   tools?: string[]
 }
 
+/** 新建项目对话框 */
+export interface ProjectDialogState {
+  tab: 'new' | 'existing'
+  /** 使用已有文件夹：预先选好的目录 */
+  path?: string
+}
+
 export interface StartParams {
   cwd: string
   text: string
@@ -89,6 +97,9 @@ interface State {
   perms: PermissionRequestInfo[]
   notifs: AppNotification[]
   projects: ProjectInfo[]
+  /** 我新建 / 添加的项目、已移除的项目、自定义名称 */
+  proj: ProjectsState
+  projectDialog: ProjectDialogState | null
   git: Record<string, { branch: string; dirty: number } | null>
 
   draft: { cwd: string; mode: PermissionMode; model: string }
@@ -119,6 +130,13 @@ interface State {
   init(): Promise<void>
   refreshTasks(): Promise<void>
   refreshProjects(): Promise<void>
+  openProjectDialog(tab?: ProjectDialogState['tab'], path?: string): void
+  /** 选择一个已有文件夹直接加入项目列表并选中（新建任务页用） */
+  addExistingProject(): Promise<string | null>
+  /** 项目创建 / 添加完成：刷新列表，跳到新建任务并选中它 */
+  projectReady(path: string): Promise<void>
+  removeProject(path: string): Promise<void>
+  renameProject(path: string, name: string): Promise<void>
   refreshGit(cwd: string): Promise<void>
   openTask(id: string): Promise<void>
   openNew(cwd?: string): void
@@ -209,6 +227,8 @@ export const useStore = create<State>((set, get) => ({
   perms: [],
   notifs: [],
   projects: [],
+  proj: { mine: [], hidden: [], names: {}, defaultParent: '', gitAvailable: false },
+  projectDialog: null,
   git: {},
 
   draft: { cwd: '', mode: 'default', model: '' },
@@ -314,6 +334,7 @@ export const useStore = create<State>((set, get) => ({
         void api.update.check()
       } else if (cmd === 'settings') s.openSettings()
       else if (cmd === 'newTask') s.openNew()
+      else if (cmd === 'newProject') s.openProjectDialog()
       else if (cmd === 'search') s.openSearch()
       else if (cmd === 'find' && s.view === 'task') set({ findOpen: true })
     })
@@ -346,8 +367,42 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async refreshProjects() {
-    const projects = await api.projects.recent()
-    set({ projects })
+    const [projects, proj] = await Promise.all([api.projects.recent(), api.projects.state()])
+    set({ projects, proj })
+  },
+  openProjectDialog(tab = 'new', path) {
+    set({ projectDialog: { tab, path } })
+  },
+  async addExistingProject() {
+    const p = await api.projects.pickExisting()
+    if (!p) return null
+    const r = await api.projects.create({ mode: 'existing', path: p })
+    if (!r.ok || !r.path) {
+      get().toast(r.error || '添加失败')
+      return null
+    }
+    await get().refreshProjects()
+    set((s) => ({ draft: { ...s.draft, cwd: r.path! } }))
+    const shown = get().proj.names[r.path] || baseName(r.path)
+    get().toast(r.already ? `「${shown}」已在项目列表中` : `已添加项目「${shown}」`)
+    return r.path
+  },
+  async projectReady(path) {
+    await get().refreshProjects()
+    get().openNew(path)
+    void get().loadModels(path)
+  },
+  async removeProject(path) {
+    await api.projects.remove(path)
+    await get().refreshProjects()
+    const s = get()
+    const active = s.tasks.find((t) => t.id === s.activeId)
+    if (s.view === 'task' && active?.cwd === path) s.openNew(s.projects[0]?.path ?? '')
+    else if (s.draft.cwd === path) set((st) => ({ draft: { ...st.draft, cwd: st.projects[0]?.path ?? '' } }))
+  },
+  async renameProject(path, name) {
+    await api.projects.rename(path, name)
+    await get().refreshProjects()
   },
 
   async refreshGit(cwd) {

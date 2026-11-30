@@ -10,6 +10,7 @@ import { Toast } from './components/ui'
 import { ChangelogDialog, UpdateBanner, UpdateDialog } from './components/Update'
 import { SearchPalette } from './components/SearchPalette'
 import { DetectDialog, ServiceEditDialog } from './components/Services'
+import { ProjectDialog } from './components/ProjectDialog'
 
 // 每次打开编辑对话框都是一个新对象：用它给对话框分配 key，保证表单状态按次重置
 const editKeys = new WeakMap<object, number>()
@@ -30,6 +31,7 @@ export default function App() {
   const changelogOpen = useStore((s) => s.changelogOpen)
   const svcEdit = useStore((s) => s.svcEdit)
   const svcDetect = useStore((s) => s.svcDetect)
+  const projectDialog = useStore((s) => s.projectDialog)
   const toast = useStore((s) => s.toastMsg)
   const init = useStore((s) => s.init)
 
@@ -37,7 +39,7 @@ export default function App() {
     void init()
   }, [init])
 
-  // 键盘快捷键：Cmd/Ctrl+N 新任务，Cmd/Ctrl+, 设置，Cmd/Ctrl+K 搜索历史，Cmd/Ctrl+F 在对话中查找
+  // 键盘快捷键：Cmd/Ctrl+N 新任务，Cmd/Ctrl+Shift+N 新建项目，Cmd/Ctrl+, 设置，Cmd/Ctrl+K 搜索历史，Cmd/Ctrl+F 在对话中查找
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey
@@ -45,6 +47,7 @@ export default function App() {
       const k = e.key.toLowerCase()
       const s = useStore.getState()
       if (k === 'n' && !e.shiftKey) (e.preventDefault(), s.openNew())
+      else if (k === 'n' && e.shiftKey) (e.preventDefault(), s.openProjectDialog())
       else if (e.key === ',') (e.preventDefault(), s.openSettings())
       else if (k === 'k' && !e.shiftKey) (e.preventDefault(), s.paletteOpen ? useStore.setState({ paletteOpen: false }) : s.openSearch())
       else if (k === 'f' && !e.shiftKey && s.view === 'task') {
@@ -63,6 +66,7 @@ export default function App() {
       const s = useStore.getState()
       if (s.view === 'task' && s.activeId) void api.ui.setActiveTask(s.activeId)
       void s.refreshTasks()
+      void s.refreshProjects()
     }
     window.addEventListener('focus', h)
     return () => window.removeEventListener('focus', h)
@@ -88,6 +92,7 @@ export default function App() {
       {paletteOpen && <SearchPalette />}
       {svcEdit && <ServiceEditDialog key={keyOf(svcEdit)} />}
       {svcDetect && <DetectDialog key={svcDetect} />}
+      {projectDialog && <ProjectDialog key={keyOf(projectDialog)} />}
       <TrustDialog />
       <Toast msg={toast} />
     </div>

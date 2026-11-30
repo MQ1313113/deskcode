@@ -1,5 +1,8 @@
 import type {
   AppNotification,
+  CreateProjectInput,
+  CreateProjectResult,
+  ProjectsState,
   EnvLogLine,
   EnvReport,
   FileHit,
@@ -105,6 +108,13 @@ export interface Api {
   ui: { setActiveTask(id: string | null): Promise<void> }
   projects: {
     recent(): Promise<ProjectInfo[]>
+    state(): Promise<ProjectsState>
+    validate(parent: string, name: string): Promise<{ path?: string; error?: string }>
+    pickParent(current?: string): Promise<string | null>
+    pickExisting(): Promise<string | null>
+    create(inp: CreateProjectInput): Promise<CreateProjectResult>
+    remove(p: string): Promise<boolean>
+    rename(p: string, name: string): Promise<boolean>
     pick(): Promise<string | null>
     isTrusted(p: string): Promise<boolean>
     trust(p: string): Promise<boolean>

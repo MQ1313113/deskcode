@@ -1,28 +1,27 @@
 import { useEffect } from 'react'
-import { AlertTriangle, Folder, FolderOpen } from 'lucide-react'
-import { api } from '../api'
+import { AlertTriangle, Folder, FolderOpen, FolderPlus } from 'lucide-react'
 import { useStore } from '../store'
 import { baseName, homeShort, isBroadDir, relTime } from '../utils'
 import { Composer } from './Composer'
 import { Select } from './ui'
 
 export function NewTask() {
-  const { draft, projects, app } = useStore()
+  const { draft, projects, app, proj } = useStore()
   const patch = useStore((s) => s.patchDraft)
   const start = useStore((s) => s.startTask)
   const refreshProjects = useStore((s) => s.refreshProjects)
+  const openProjectDialog = useStore((s) => s.openProjectDialog)
+  const addExisting = useStore((s) => s.addExistingProject)
 
   useEffect(() => void refreshProjects(), [refreshProjects])
 
-  const pick = async () => {
-    const p = await api.projects.pick()
-    if (p) patch({ cwd: p })
-  }
+  const nameOf = (p: string) => proj.names[p] || baseName(p)
   const items = [
     ...projects.map((p) => ({ value: p.path, label: p.name, hint: homeShort(p.path, app.home), icon: <Folder size={14} /> })),
-    ...(draft.cwd && !projects.some((p) => p.path === draft.cwd) ? [{ value: draft.cwd, label: baseName(draft.cwd), hint: homeShort(draft.cwd, app.home), icon: <Folder size={14} /> }] : []),
+    ...(draft.cwd && !projects.some((p) => p.path === draft.cwd) ? [{ value: draft.cwd, label: nameOf(draft.cwd), hint: homeShort(draft.cwd, app.home), icon: <Folder size={14} /> }] : []),
     ...(projects.length || draft.cwd ? [{ value: '__div', label: '', divider: true }] : []),
-    { value: '__pick', label: '选择其他文件夹…', icon: <FolderOpen size={14} /> }
+    { value: '__new', label: '新建项目…', hint: '在本地新建一个文件夹', icon: <FolderPlus size={14} /> },
+    { value: '__pick', label: '选择已有文件夹…', hint: '把电脑上的文件夹加为项目', icon: <FolderOpen size={14} /> }
   ]
   const broad = draft.cwd && isBroadDir(draft.cwd, app.home)
 
@@ -37,17 +36,30 @@ export function NewTask() {
             value={draft.cwd}
             items={items}
             width={320}
-            onChange={(v) => (v === '__pick' ? void pick() : patch({ cwd: v }))}
+            onChange={(v) => (v === '__pick' ? void addExisting() : v === '__new' ? openProjectDialog('new') : patch({ cwd: v }))}
             render={() => (
               <>
                 <Folder size={14} />
-                <b>{draft.cwd ? baseName(draft.cwd) : '选择工作目录'}</b>
+                <b>{draft.cwd ? nameOf(draft.cwd) : '选择项目'}</b>
               </>
             )}
           />
           <span>中工作</span>
         </div>
         {draft.cwd && <div className="new-path">{homeShort(draft.cwd, app.home)}</div>}
+        {!draft.cwd && (
+          <div className="new-cta">
+            <p>Claude 需要在一个项目文件夹里工作。先新建一个，或选择电脑上已有的文件夹：</p>
+            <div className="row gap">
+              <button className="btn primary" onClick={() => openProjectDialog('new')}>
+                <FolderPlus size={14} /> 新建项目
+              </button>
+              <button className="btn" onClick={() => void addExisting()}>
+                <FolderOpen size={14} /> 选择已有文件夹
+              </button>
+            </div>
+          </div>
+        )}
         {broad && (
           <div className="inline-warn">
             <AlertTriangle size={14} /> 这是一个范围很大的目录。Claude 可以读取并修改其中的所有文件，建议改选具体的项目文件夹。
@@ -62,12 +74,17 @@ export function NewTask() {
           model={draft.model}
           onMode={(mode) => patch({ mode })}
           onModel={(model) => patch({ model })}
-          placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '请先在上方选择工作目录'}
+          placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '请先在上方新建或选择一个项目'}
           onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model })}
         />
         {projects.length > 0 && (
           <div className="recent">
-            <div className="recent-title">最近项目</div>
+            <div className="recent-title">
+              <span>最近项目</span>
+              <button className="link-btn" onClick={() => openProjectDialog('new')}>
+                <FolderPlus size={13} /> 新建项目
+              </button>
+            </div>
             <div className="recent-list">
               {projects.slice(0, 6).map((p) => (
                 <button key={p.path} className={'recent-item' + (p.path === draft.cwd ? ' on' : '')} onClick={() => patch({ cwd: p.path })}>

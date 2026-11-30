@@ -109,6 +109,11 @@ export function resumeCommand(platform: string, cwd: string, id: string): string
   if (platform === 'win32') return `cd /d "${cwd}" && claude --resume ${id}`
   return `cd '${cwd.replace(/'/g, `'\\''`)}' && claude --resume ${id}`
 }
+/** 在终端里进入项目目录 */
+export function cdCommand(platform: string, cwd: string): string {
+  if (platform === 'win32') return `cd /d "${cwd}"`
+  return `cd '${cwd.replace(/'/g, `'\\''`)}'`
+}
 
 const ACTIONS: Record<string, string> = {
   'task.create': '创建任务',
@@ -128,6 +133,10 @@ const ACTIONS: Record<string, string> = {
   'task.delete': '删除任务',
   'task.error': '任务异常',
   'project.trust': '信任目录',
+  'project.create': '新建项目',
+  'project.add': '添加项目',
+  'project.remove': '移除项目',
+  'project.rename': '重命名项目',
   'settings.change': '修改设置',
   'oplog.export': '导出记录',
   'app.start': '应用启动',

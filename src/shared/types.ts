@@ -130,6 +130,45 @@ export interface ProjectInfo {
   name: string
   lastUsed: number
   trusted: boolean
+  /** 用户在 DeskCode 里新建 / 添加的项目（没有任务也会显示在侧栏） */
+  added?: boolean
+  /** 文件夹是否还在磁盘上 */
+  exists?: boolean
+}
+/** 侧栏 / 新建项目需要的项目信息 */
+export interface ProjectsState {
+  /** 用户新建 / 添加的项目（含已在磁盘上删除的，exists=false） */
+  mine: ProjectInfo[]
+  /** 从列表中移除的项目目录：侧栏不再显示它和它的任务，重新添加即可恢复 */
+  hidden: string[]
+  /** 自定义显示名称：目录 → 名称 */
+  names: Record<string, string>
+  /** 新建项目的默认存放位置（上次使用的位置，或 ~/Projects） */
+  defaultParent: string
+  gitAvailable: boolean
+}
+export interface CreateProjectInput {
+  mode: 'new' | 'existing'
+  /** new：存放位置 */
+  parent?: string
+  /** new：文件夹名；existing：显示名称（可空） */
+  name?: string
+  /** existing：已有文件夹 */
+  path?: string
+  git?: boolean
+  claudeMd?: boolean
+  intro?: string
+  /** existing：同时信任该文件夹 */
+  trust?: boolean
+}
+export interface CreateProjectResult {
+  ok: boolean
+  path?: string
+  error?: string
+  /** 已创建，但附带步骤失败（例如 git init） */
+  warnings?: string[]
+  /** existing：该目录原本就在列表中 */
+  already?: boolean
 }
 
 // ---------- 环境检测 ----------
