@@ -81,6 +81,104 @@ export interface TaskMeta {
   orphanFrom?: string
   /** 退出（或会话中断）时还有事项在等你确认：那些确认被取消了，记在这里，回到任务时提醒 */
   lostPerm?: LostPerm
+  /** 这个任务的工作文件夹是怎么来的：folder = 项目里专属的文件夹，worktree = 独立的 Git 副本，没有 = 直接在项目文件夹里（以前的任务） */
+  dirMode?: 'folder' | 'worktree'
+  /** 专属文件夹（或副本）建在哪个项目文件夹里 */
+  dirOf?: string
+  /** 独立副本所在的分支 */
+  dirBranch?: string
+  /** 专属文件夹 / 独立副本建好的时间：之前就在里面的文件（副本检出的项目文件）不算任务的产出 */
+  dirReadyAt?: number
+  /** 新建任务时自己选了「直接用项目文件夹」：一键整理不再打扰这类任务 */
+  dirShared?: boolean
+  /** 整理前的工作文件夹（以前在项目文件夹里做的文件还在那里）；下一条消息会告诉 Claude 一次 */
+  workDirFrom?: string
+  /** 是否已经告诉过 Claude 工作文件夹换了（workDirFrom 对应的说明） */
+  workDirNoted?: boolean
+  /** Claude 自己记的记忆放在哪：project = 项目里所有任务共用，task = 这个任务单独一份，off = 不记。没有这个字段的以前的任务 = 按项目（沿用原来的位置） */
+  memory?: MemoryMode
+  /** 已经告诉 Claude 的记忆位置（目录路径 / off / default）。续接的会话沿用开始时的系统提示，位置变了要在消息里再说一次 */
+  memoryNotedFor?: string
+}
+
+/** 新任务的工作文件夹：folder = 在项目里给它建一个专属文件夹；worktree = 独立的 Git 副本（有自己的分支）；shared = 直接用项目文件夹 */
+export type DirMode = 'folder' | 'worktree' | 'shared'
+/** Claude 自己记的记忆：project = 项目里所有任务共用，task = 每个任务单独一份，off = 不记 */
+export type MemoryMode = 'project' | 'task' | 'off'
+/** 项目里新建任务时的默认设置 */
+export interface ProjectPrefs {
+  dir: DirMode
+  memory: MemoryMode
+}
+export const DEFAULT_PREFS: ProjectPrefs = { dir: 'folder', memory: 'task' }
+/** 新建任务时的选择（没传的用项目的默认设置） */
+export interface TaskSetup {
+  dir?: DirMode
+  memory?: MemoryMode
+}
+/** 记忆文件夹里的一份文件 */
+export interface MemoryFile {
+  name: string
+  size: number
+  mtime: number
+}
+export interface MemoryInfo {
+  /** 当前生效的方式 */
+  mode: MemoryMode
+  /** 这项记忆放在哪（不记时为空） */
+  dir: string
+  files: MemoryFile[]
+  /** 项目共用的那份记忆有多少个文件（用来决定要不要提示「从项目复制一份」） */
+  projectFiles: number
+  /** 这个任务是不是新建的（以前的任务没有「单独一份」，切换时才会新建） */
+  legacy: boolean
+}
+/** 一键整理：某个项目里共用项目文件夹的任务 */
+export interface OrganizeTask {
+  id: string
+  title: string
+  /** 现在的工作文件夹（= 项目文件夹） */
+  from: string
+  /** 整理后的专属文件夹 */
+  to: string
+  /** 正在运行，这次不整理 */
+  busy?: boolean
+}
+export interface OrganizeProject {
+  path: string
+  name: string
+  tasks: OrganizeTask[]
+  /** 项目里原有的记忆有多少个文件（可以复制给每个任务） */
+  memoryFiles: number
+}
+export interface OrganizePlan {
+  projects: OrganizeProject[]
+}
+export interface OrganizeBatch {
+  id: string
+  ts: number
+  undone?: number
+  copyMemory: boolean
+  tasks: { id: string; title: string; from: string; to: string; project: string }[]
+}
+export interface OrganizeState extends OrganizePlan {
+  /** 这份计划的指纹：点「以后再说」后，计划没变就不再提示 */
+  sig: string
+  dismissed: boolean
+  /** 最近一次还没撤销的整理 */
+  last?: OrganizeBatch
+}
+/** 记忆属于谁：某个任务（按它当前的方式），或某个项目共用的那份 */
+export interface MemScope {
+  taskId?: string
+  project?: string
+}
+export interface OrganizeResult {
+  ok: boolean
+  error?: string
+  batch?: OrganizeBatch
+  /** 因为正在运行等原因跳过的任务数 */
+  skipped?: number
 }
 
 /** 有事项在等你确认时应用退出（或会话中断），这些确认被取消了：记下来，回到任务时提醒一次，可以让 Claude 重新执行 */
@@ -171,6 +269,8 @@ export interface ProjectsState {
   pinned: string[]
   /** 用户拖动排出的项目顺序；不在里面的项目（新建的 / 新出现的）排在最前面 */
   order: string[]
+  /** 每个项目新建任务时的默认设置（没设置过的项目用默认：专属文件夹 + 按任务记忆） */
+  prefs: Record<string, ProjectPrefs>
   /** 新建项目的默认存放位置（上次使用的位置，或 ~/Projects） */
   defaultParent: string
   gitAvailable: boolean

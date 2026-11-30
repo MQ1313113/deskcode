@@ -9,7 +9,8 @@ import { loadShellEnv, run } from './claude'
 import { detectGit } from './env'
 import { relocateFolder, syncFolders } from './folders'
 import { claudeMdTemplate, projectNameError } from '@shared/projects'
-import type { CreateProjectInput, CreateProjectResult, ProjectInfo, ProjectsState } from '@shared/types'
+import { DEFAULT_PREFS, type CreateProjectInput, type CreateProjectResult, type ProjectInfo, type ProjectPrefs, type ProjectsState } from '@shared/types'
+import { canWorktree } from './taskdir'
 
 const isDir = (p: string) => {
   try {
@@ -57,7 +58,7 @@ export async function projectsState(): Promise<ProjectsState> {
   // 文件夹已不在的项目（含只有任务、没手动添加过的）：侧栏显示提示，菜单里可「找到改名后的文件夹」
   const missing = new Set(mine.filter((p) => !p.exists).map((p) => p.path))
   for (const d of await engine.knownProjectDirs()) if (!missing.has(d.path) && !isDir(d.path)) missing.add(d.path)
-  return { mine, hidden: [...store.hiddenProjects()], names: { ...store.projectNames() }, missing: [...missing], pinned: [...store.pinnedProjects()], order: [...store.projectOrder()], defaultParent: defaultParent(), gitAvailable: await gitAvailable() }
+  return { mine, hidden: [...store.hiddenProjects()], names: { ...store.projectNames() }, missing: [...missing], pinned: [...store.pinnedProjects()], order: [...store.projectOrder()], prefs: store.allProjectPrefs(), defaultParent: defaultParent(), gitAvailable: await gitAvailable() }
 }
 
 /** 新建任务页的项目下拉：我的项目 + 最近用过的目录 + Claude 会话里出现过的目录（不含已移除的） */
@@ -152,6 +153,29 @@ export async function removeProject(path: string): Promise<boolean> {
   oplog('user', 'project.remove', { cwd: path, detail: `${name}（文件与会话记录均保留）${back ? `；移进来的 ${back} 个任务回到原来的项目` : ''}${subs.size ? `；子文件夹 ${[...subs].map((s) => basename(s)).join('、').slice(0, 200)} 一起不再显示` : ''}` })
   return true
 }
+
+/** 项目里新建任务的默认设置（工作文件夹方式、记忆方式） */
+export function setPrefs(path: string, p: Partial<ProjectPrefs>): { ok: boolean; prefs?: ProjectPrefs; error?: string } {
+  if (typeof path !== 'string' || !path) return { ok: false, error: '无效的项目' }
+  const patch: Partial<ProjectPrefs> = {}
+  if (p?.dir !== undefined) {
+    if (!['folder', 'worktree', 'shared'].includes(p.dir)) return { ok: false, error: '无效的工作文件夹方式' }
+    patch.dir = p.dir
+  }
+  if (p?.memory !== undefined) {
+    if (!['project', 'task', 'off'].includes(p.memory)) return { ok: false, error: '无效的记忆方式' }
+    patch.memory = p.memory
+  }
+  const before = store.projectPrefs(path)
+  const prefs = store.setProjectPrefs(path, patch)
+  const L = { folder: '每个任务一个专属文件夹', worktree: '每个任务一个独立 Git 副本', shared: '直接用项目文件夹' } as const
+  const M = { project: '按项目记忆', task: '按任务记忆', off: '不记忆' } as const
+  oplog('user', 'project.prefs', { cwd: path, detail: `${displayName(path)}：新任务 ${L[before.dir]} → ${L[prefs.dir]}；${M[before.memory]} → ${M[prefs.memory]}` })
+  return { ok: true, prefs }
+}
+/** 这个项目能不能给任务建独立 Git 副本（不能时写明原因） */
+export const dirOptions = async (path: string) => ({ worktree: await canWorktree(path) })
+export const defaultPrefs = (): ProjectPrefs => ({ ...DEFAULT_PREFS })
 
 export function pinProject(path: string, on: boolean): boolean {
   if (typeof path !== 'string' || !path) return false

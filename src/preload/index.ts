@@ -41,6 +41,7 @@ const api = {
     create: (p: any) => invoke('tasks:create', p),
     send: (id: string, text: string, images: any[], files?: any[]) => invoke('tasks:send', id, text, images, files ?? []),
     interrupt: (id: string) => invoke('tasks:interrupt', id),
+    setMemory: (id: string, mode: string) => invoke('tasks:setMemory', id, mode),
     history: (id: string) => invoke('tasks:history', id),
     setMode: (id: string, m: string) => invoke('tasks:setMode', id, m),
     setModel: (id: string, m: string) => invoke('tasks:setModel', id, m),
@@ -62,6 +63,19 @@ const api = {
   ui: {
     setActiveTask: (id: string | null) => invoke('ui:activeTask', id)
   },
+  memory: {
+    info: (scope: unknown) => invoke('memory:info', scope),
+    read: (scope: unknown, name: string) => invoke('memory:read', scope, name),
+    clear: (scope: unknown) => invoke('memory:clear', scope),
+    copyFromProject: (taskId: string) => invoke('memory:copyFromProject', taskId),
+    reveal: (scope: unknown) => invoke('memory:reveal', scope)
+  },
+  organize: {
+    state: () => invoke('organize:state'),
+    apply: (o: unknown) => invoke('organize:apply', o),
+    undo: (id: string) => invoke('organize:undo', id),
+    dismiss: (sig: string) => invoke('organize:dismiss', sig)
+  },
   projects: {
     recent: () => invoke('projects:recent'),
     state: () => invoke('projects:state'),
@@ -72,6 +86,8 @@ const api = {
     remove: (p: string) => invoke('projects:remove', p),
     rename: (p: string, name: string) => invoke('projects:rename', p, name),
     pin: (p: string, on: boolean) => invoke('projects:pin', p, on),
+    setPrefs: (p: string, prefs: unknown) => invoke('projects:setPrefs', p, prefs),
+    dirOptions: (p: string) => invoke('projects:dirOptions', p),
     reorder: (list: string[]) => invoke('projects:reorder', list),
     readNote: (p: string) => invoke('projects:readNote', p),
     writeNote: (p: string, text: string) => invoke('projects:writeNote', p, text),

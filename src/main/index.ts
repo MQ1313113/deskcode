@@ -16,8 +16,9 @@ import { detectServices } from './detect'
 import { listModels, initModels } from './models'
 import * as projects from './projects'
 import * as folders from './folders'
+import * as organize from './organize'
 import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
-import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
+import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, MemScope, MemoryMode, PermissionDecision, PermissionMode, ProjectInfo, ProjectPrefs, SearchQuery, Settings, ShareTarget, TaskSetup } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
 if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
@@ -260,9 +261,10 @@ function registerIpc() {
 
   // 任务
   h('tasks:list', () => engine.listTasks())
-  h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string }) => {
+  h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }) => {
     try {
-      return { ok: true, task: await engine.createTask(p) }
+      const r = await engine.createTask(p)
+      return { ok: true, task: r.task, warning: r.warning }
     } catch (e: any) {
       return { ok: false, error: String(e?.message ?? e) }
     }
@@ -328,6 +330,26 @@ function registerIpc() {
   h('projects:remove', (p: string) => projects.removeProject(p))
   h('projects:rename', (p: string, name: string) => projects.renameProject(p, name))
   h('projects:pin', (p: string, on: boolean) => projects.pinProject(p, on))
+  h('projects:setPrefs', (p: string, prefs: Partial<ProjectPrefs>) => {
+    const r = projects.setPrefs(p, prefs)
+    if (r.ok) emit('projects:changed', null)
+    return r
+  })
+  h('projects:dirOptions', (p: string) => projects.dirOptions(p))
+  h('tasks:setMemory', (id: string, mode: MemoryMode) => engine.setTaskMemory(id, mode))
+  h('memory:info', (scope: MemScope) => engine.memoryInfo(scope))
+  h('memory:read', (scope: MemScope, name: string) => engine.memoryRead(scope, String(name)))
+  h('memory:clear', (scope: MemScope) => engine.memoryClear(scope))
+  h('memory:copyFromProject', (taskId: string) => engine.memoryCopyFromProject(taskId))
+  h('memory:reveal', async (scope: MemScope) => {
+    const d = await engine.memoryDirOf(scope)
+    if (d && existsSync(d)) void shell.openPath(d)
+    return !!d
+  })
+  h('organize:state', () => organize.buildState())
+  h('organize:apply', (o: { projects?: string[]; copyMemory?: boolean }) => organize.applyOrganize(o ?? {}))
+  h('organize:undo', (id: string) => organize.undoOrganize(String(id)))
+  h('organize:dismiss', (sig: string) => store.setOrganizeDismissed(String(sig)))
   h('projects:reorder', (list: string[]) => projects.reorderProjects(list))
   // 项目说明：项目文件夹里的 CLAUDE.md
   h('projects:readNote', (p: string) => projects.readNote(p))

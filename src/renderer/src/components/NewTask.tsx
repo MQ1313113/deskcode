@@ -4,6 +4,7 @@ import { useStore } from '../store'
 import { baseName, homeShort, isBroadDir, relTime } from '../utils'
 import { Composer } from './Composer'
 import { Select } from './ui'
+import { TaskSetupRow } from './TaskSetup'
 
 export function NewTask() {
   const { draft, projects, app, proj } = useStore()
@@ -47,6 +48,7 @@ export function NewTask() {
           <span>中工作</span>
         </div>
         {draft.cwd && <div className="new-path">{homeShort(draft.cwd, app.home)}</div>}
+        <TaskSetupRow />
         {!draft.cwd && (
           <div className="new-cta">
             <p>Claude 需要在一个项目文件夹里工作。先新建一个，或选择电脑上已有的文件夹：</p>
@@ -75,7 +77,7 @@ export function NewTask() {
           onMode={(mode) => patch({ mode })}
           onModel={(model) => patch({ model })}
           placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '请先在上方新建或选择一个项目'}
-          onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model })}
+          onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model, setup: { dir: draft.dir, memory: draft.memory } })}
         />
         {projects.length > 0 && (
           <div className="recent">

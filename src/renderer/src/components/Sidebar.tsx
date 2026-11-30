@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderInput, FolderMinus, FolderOpen, FolderOutput, FolderPlus, FolderSearch, History, MoreHorizontal, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SquareTerminal, Trash2, Cpu, X } from 'lucide-react'
+import { AlertTriangle, Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderInput, FolderMinus, FolderOpen, FolderOutput, FolderPlus, FolderSearch, FolderTree, History, MoreHorizontal, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SlidersHorizontal, SquareTerminal, Trash2, Cpu, X } from 'lucide-react'
 import type { TaskListItem } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
@@ -7,6 +7,7 @@ import { baseName, cdCommand, copyText, cx, homeShort, relTime, resumeCommand } 
 import { ContextMenu, Modal, Spinner, type CtxItem } from './ui'
 import { VersionChip } from './Update'
 import { modKey } from './SearchPalette'
+import { OrganizeBanner } from './TaskSetup'
 
 type Filter = 'all' | 'active' | 'todo'
 /** 拖动任务时 dataTransfer 里的类型（和拖入文件区分开） */
@@ -150,6 +151,10 @@ export function Sidebar() {
   const leaveTimer = useRef<number | undefined>(undefined)
   const isMissing = (cwd: string) => proj.missing.includes(cwd) || proj.mine.some((p) => p.path === cwd && p.exists === false)
   const pinnedProj = useMemo(() => new Set(proj.pinned), [proj.pinned])
+  const organize = useStore((s) => s.organize)
+  const organizePlan = useMemo(() => new Set((organize?.projects ?? []).map((p) => p.path)), [organize])
+  // 上一次整理涉及的项目：之后想撤销，还能从项目菜单里找到
+  const organizeLast = useMemo(() => new Set((organize?.last?.tasks ?? []).map((t) => t.project)), [organize])
 
   // 任务列表变了：去掉已经不在的选中项
   useEffect(() => {
@@ -453,6 +458,8 @@ export function Sidebar() {
       ...(missing ? [] : [{ value: 'new', label: '在此项目新建任务', icon: <Plus size={14} />, onClick: () => openNew(cwd) }]),
       { value: 'pin', label: isPin ? '取消置顶项目' : '置顶项目', icon: isPin ? <PinOff size={14} /> : <Pin size={14} />, onClick: () => void useStore.getState().pinProject(cwd, !isPin) },
       ...(missing ? [] : [{ value: 'note', label: '项目说明（CLAUDE.md）…', icon: <FileText size={14} />, onClick: () => setNoteFor(cwd) }]),
+      ...(missing ? [] : [{ value: 'prefs', label: '任务与记忆设置…', icon: <SlidersHorizontal size={14} />, onClick: () => useStore.getState().openPrefs(cwd) }]),
+      ...(organizePlan.has(cwd) || organizeLast.has(cwd) ? [{ value: 'organize', label: organizePlan.has(cwd) ? '整理任务文件夹…' : '整理记录与撤销…', icon: <FolderTree size={14} />, onClick: () => useStore.getState().openOrganize(cwd) }] : []),
       ...(live ? [{ value: 'archall', label: '归档全部任务…', icon: <Archive size={14} />, onClick: () => setArchAll(cwd) }] : []),
       { value: 'd1', label: '', divider: true },
       ...(missing
@@ -560,6 +567,7 @@ export function Sidebar() {
         )}
       </div>
 
+      <OrganizeBanner />
       <div className="task-scroll">
         {q.trim() && (
           <button className="hist-search" onClick={() => useStore.getState().openSearch(q.trim())}>

@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { DEFAULT_SETTINGS, type AppNotification, type OutputFile, type Settings, type TaskMeta } from '@shared/types'
+import { DEFAULT_PREFS, DEFAULT_SETTINGS, type AppNotification, type OrganizeBatch, type OutputFile, type ProjectPrefs, type Settings, type TaskMeta } from '@shared/types'
 import { normalize } from '@shared/files'
 
 function dataDir(): string {
@@ -76,6 +76,8 @@ interface ProjectsData {
   pinned: string[]
   /** 用户拖动排出的项目顺序 */
   order: string[]
+  /** 每个项目新建任务时的默认设置（只记改过的项） */
+  prefs: Record<string, Partial<ProjectPrefs>>
 }
 export interface FolderMove {
   from: string
@@ -84,13 +86,15 @@ export interface FolderMove {
 }
 let projectsFile: JsonFile<ProjectsData>
 let notifFile: JsonFile<AppNotification[]>
+let organizeFile: JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>
 let outputsFile: JsonFile<Record<string, OutputFile[]>>
 
 export function initStore() {
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
-  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [] })
+  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [], prefs: {} })
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
+  organizeFile = new JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>('organize.json', { batches: [], dismissed: '' })
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
 }
 
@@ -99,6 +103,7 @@ export function flushStore() {
   tasksFile?.save(true)
   projectsFile?.save(true)
   notifFile?.save(true)
+  organizeFile?.save(true)
   outputsFile?.save(true)
 }
 
@@ -251,6 +256,35 @@ export function setProjectOrder(list: string[]) {
   projectsFile.data.order = [...new Set(list)].slice(0, 500)
   projectsFile.save()
 }
+// ---------- 项目里新建任务的默认设置 ----------
+export const allProjectPrefs = (): Record<string, ProjectPrefs> => {
+  const out: Record<string, ProjectPrefs> = {}
+  for (const [k, v] of Object.entries(projectsFile.data.prefs ?? {})) out[k] = { ...DEFAULT_PREFS, ...v }
+  return out
+}
+export const projectPrefs = (path: string): ProjectPrefs => ({ ...DEFAULT_PREFS, ...(projectsFile.data.prefs?.[path] ?? {}) })
+export function setProjectPrefs(path: string, p: Partial<ProjectPrefs>): ProjectPrefs {
+  const d = projectsFile.data
+  d.prefs = { ...(d.prefs ?? {}), [path]: { ...(d.prefs?.[path] ?? {}), ...p } }
+  projectsFile.save()
+  return projectPrefs(path)
+}
+// ---------- 一键整理的记录 ----------
+export const organizeBatches = (): OrganizeBatch[] => organizeFile.data.batches
+export const organizeDismissed = (): string => organizeFile.data.dismissed
+export function setOrganizeDismissed(sig: string) {
+  organizeFile.data.dismissed = sig
+  organizeFile.save()
+}
+export function addOrganizeBatch(b: OrganizeBatch) {
+  organizeFile.data.batches = [b, ...organizeFile.data.batches].slice(0, 20)
+  organizeFile.save(true)
+}
+export function markOrganizeUndone(id: string) {
+  const b = organizeFile.data.batches.find((x) => x.id === id)
+  if (b) b.undone = Date.now()
+  organizeFile.save(true)
+}
 function setName(path: string, name: string) {
   const n = name.trim()
   if (n) projectsFile.data.names[path] = n
@@ -312,6 +346,9 @@ export function applyFolderMove(from: string, to: string, map: (p: string) => st
     names[n ?? k] = v
   }
   d.names = names
+  const prefs: Record<string, Partial<ProjectPrefs>> = {}
+  for (const [k, v] of Object.entries(d.prefs ?? {})) prefs[m(k)] = v
+  d.prefs = prefs
   if (d.lastParent) d.lastParent = m(d.lastParent)
   const ids: Record<string, string> = {}
   for (const [k, v] of Object.entries(d.ids)) ids[m(k)] = v
@@ -322,6 +359,8 @@ export function applyFolderMove(from: string, to: string, map: (p: string) => st
   for (const meta of Object.values(tasksFile.data)) {
     if (meta.cwd) meta.cwd = m(meta.cwd)
     if (meta.project) meta.project = m(meta.project)
+    if (meta.dirOf) meta.dirOf = m(meta.dirOf)
+    if (meta.workDirFrom) meta.workDirFrom = m(meta.workDirFrom)
     if (meta.attached?.length) meta.attached = meta.attached.map((k) => {
       const dir = k.endsWith('/')
       const n = map(dir ? k.slice(0, -1) : k)
@@ -329,7 +368,18 @@ export function applyFolderMove(from: string, to: string, map: (p: string) => st
     })
   }
   tasksFile.save(true)
-
+  // 整理记录里的路径也跟着换，改名之后仍然可以撤销
+  let batchChanged = false
+  for (const batch of organizeFile?.data.batches ?? []) {
+    for (const t of batch.tasks) {
+      const n = { from: m(t.from), to: m(t.to), project: m(t.project) }
+      if (n.from !== t.from || n.to !== t.to || n.project !== t.project) {
+        Object.assign(t, n)
+        batchChanged = true
+      }
+    }
+  }
+  if (batchChanged) organizeFile.save(true)
   let outChanged = false
   for (const list of Object.values(outputsFile.data)) {
     for (const f of list) {

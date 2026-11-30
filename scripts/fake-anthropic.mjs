@@ -72,6 +72,12 @@ function script(body) {
   const step = stepOf(messages)
   const cwd = cwdOf(body)
   const file = `${cwd}/hello.ts`
+  // 测试记忆隔离：让 Claude 往指定的记忆文件夹写一份文件
+  const wm = /写记忆\s+(\S+)/.exec(prompt)
+  if (wm) {
+    if (step === 0) return [{ type: 'text', text: '好的，我把它记下来。' }, { type: 'tool_use', name: 'Write', input: { file_path: `${wm[1].replace(/\/+$/, '')}/note_test.md`, content: '# 记忆\n\n测试写入。\n' } }]
+    return [{ type: 'text', text: '处理完成。' }]
+  }
 
   if (/标题|title/i.test(prompt) && !/重构|写文件/.test(prompt) && body.system && JSON.stringify(body.system).includes('title')) {
     return [{ type: 'text', text: '示例标题' }]

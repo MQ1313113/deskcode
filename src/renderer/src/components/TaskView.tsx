@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, FolderOpen, GitBranch, ListChecks, PanelRight, Paperclip, ScrollText, Server, SquareTerminal, FilePen } from 'lucide-react'
+import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, ListChecks, PanelRight, Paperclip, ScrollText, Server, SquareTerminal, FilePen } from 'lucide-react'
 import { collectFileChanges } from '@shared/timeline'
 import { isLive } from '@shared/services'
 import { api } from '../api'
@@ -15,6 +15,7 @@ import { FindBar } from './SearchPalette'
 import { ServicePills } from './Services'
 import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
+import { MEM_SHORT } from './TaskSetup'
 
 const STATE_LABEL: Record<string, string> = { idle: '空闲', running: '运行中', waiting: '等待你确认', error: '出错' }
 
@@ -50,6 +51,7 @@ export function TaskView() {
   const setMode = useStore((s) => s.setMode)
   const setModel = useStore((s) => s.setModel)
   const refresh = useStore((s) => s.refreshTasks)
+  const openMemory = useStore((s) => s.openMemory)
   const nPending = useStore((s) => s.perms.filter((p) => p.taskId === task?.id).length)
   const preview = useStore((s) => (task && s.preview?.taskId === task.id ? s.preview : null))
   const findOpen = useStore((s) => s.findOpen)
@@ -152,8 +154,11 @@ export function TaskView() {
             </span>
           </div>
           <div className="top-right">
-            <button className="chip ghost" onClick={() => void api.projects.reveal(task.cwd)} title={task.cwd}>
-              <FolderOpen size={13} /> {baseName(task.cwd)}
+            <button className="chip ghost" onClick={() => void api.projects.reveal(task.cwd)} title={`工作文件夹：${task.cwd}${task.dirMode === 'worktree' ? '（独立的 Git 副本）' : task.dirMode === 'folder' ? '（这个任务的专属文件夹）' : ''}`}>
+              {task.dirMode === 'worktree' ? <GitFork size={13} /> : <FolderOpen size={13} />} {baseName(task.cwd)}
+            </button>
+            <button className="chip ghost" onClick={() => openMemory(task.id)} title="Claude 自己记的记忆放在哪、和谁共用：点开可以查看、修改、清空">
+              <Brain size={13} /> 记忆：{MEM_SHORT[task.memory ?? 'project']}
             </button>
             {git && (
               <span className="chip ghost static" title={`${git.dirty} 个未提交改动`}>
@@ -245,6 +250,7 @@ export function TaskView() {
             />
             <div className="dock-meta">
               <span title={task.cwd}>{homeShort(task.cwd, app.home)}</span>
+              {task.workDirFrom && <span title={`整理前这个任务在 ${task.workDirFrom} 里工作，以前做的文件还在那里`}>· 以前的文件在 {baseName(task.workDirFrom)}</span>}
               {info?.model && <span>· {info.model}</span>}
               <span className="sid" title="会话 ID（终端可用 claude --resume 恢复）">· {task.id.slice(0, 8)}</span>
             </div>

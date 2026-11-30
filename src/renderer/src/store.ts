@@ -3,19 +3,24 @@ import { TimelineBuilder, type TItem } from '@shared/timeline'
 import {
   DEFAULT_SETTINGS,
   type AppNotification,
+  type DirMode,
   type EnvLogLine,
   type EnvReport,
   type ImageAttachment,
+  type MemoryMode,
+  type OrganizeState,
   type OutputFile,
   type PermissionDecision,
   type PermissionMode,
   type PermissionRequestInfo,
   type ProjectInfo,
+  type ProjectPrefs,
   type ProjectsState,
   type SearchKind,
   type Settings,
   type SlashCommandInfo,
   type TaskListItem,
+  type TaskSetup,
   type UpdateState,
   type ModelList
 } from '@shared/types'
@@ -73,6 +78,8 @@ export interface StartParams {
   files: FileAttachment[]
   mode: PermissionMode
   model: string
+  /** 这次新建任务时选的工作文件夹方式 / 记忆方式（没选 = 用项目里设好的默认） */
+  setup?: TaskSetup
 }
 
 interface State {
@@ -102,7 +109,7 @@ interface State {
   projectDialog: ProjectDialogState | null
   git: Record<string, { branch: string; dirty: number } | null>
 
-  draft: { cwd: string; mode: PermissionMode; model: string }
+  draft: { cwd: string; mode: PermissionMode; model: string; dir?: DirMode; memory?: MemoryMode }
   rightOpen: boolean
   rightTab: RightTab
   trustPrompt: { cwd: string; onOk: () => void } | null
@@ -125,11 +132,24 @@ interface State {
   svcEdit: SvcEditState | null
   svcDetect: string | null // 正在识别服务的项目目录
   models: ModelList // Claude Code 当前可用的模型（与 /model 一致）
+  /** 一键整理：哪些项目里的任务共用同一个文件夹 */
+  organize: OrganizeState | null
+  /** 一键整理对话框（only：只整理这个项目） */
+  organizeOpen: { only?: string } | null
+  /** 「任务与记忆设置」对话框：项目路径 */
+  prefsFor: string | null
+  /** 「记忆」面板：任务 id */
+  memoryFor: string | null
   modelsLoading: boolean
 
   init(): Promise<void>
   refreshTasks(): Promise<void>
   refreshProjects(): Promise<void>
+  refreshOrganize(): Promise<void>
+  openOrganize(only?: string): void
+  openPrefs(path: string): void
+  openMemory(taskId: string): void
+  setProjectPrefs(path: string, patch: Partial<ProjectPrefs>): Promise<boolean>
   openProjectDialog(tab?: ProjectDialogState['tab'], path?: string): void
   /** 选择一个已有文件夹直接加入项目列表并选中（新建任务页用） */
   addExistingProject(): Promise<string | null>
@@ -180,6 +200,7 @@ const loaded = new Set<string>()
 const dirty = new Set<string>()
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 let listTimer: ReturnType<typeof setTimeout> | null = null
+let orgTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
 let jumpSeq = 0
@@ -234,7 +255,7 @@ export const useStore = create<State>((set, get) => ({
   perms: [],
   notifs: [],
   projects: [],
-  proj: { mine: [], hidden: [], names: {}, missing: [], pinned: [], order: [], defaultParent: '', gitAvailable: false },
+  proj: { mine: [], hidden: [], names: {}, missing: [], pinned: [], order: [], prefs: {}, defaultParent: '', gitAvailable: false },
   projectDialog: null,
   git: {},
 
@@ -262,6 +283,10 @@ export const useStore = create<State>((set, get) => ({
   svcDetect: null,
   models: { models: FALLBACK_MODELS, source: 'fallback', updatedAt: 0 },
   modelsLoading: false,
+  organize: null,
+  organizeOpen: null,
+  prefsFor: null,
+  memoryFor: null,
 
   async init() {
     if (inited) return
@@ -318,6 +343,8 @@ export const useStore = create<State>((set, get) => ({
         const id = get().activeId
         if (id && get().view === 'task' && document.hasFocus()) void api.ui.setActiveTask(id)
       }, 250)
+      if (orgTimer) clearTimeout(orgTimer)
+      orgTimer = setTimeout(() => void get().refreshOrganize(), 1500)
     })
     api.on('perm:request', (p) => set((s) => ({ perms: [...s.perms.filter((x) => x.requestId !== p.requestId), p] })))
     api.on('perm:resolved', ({ requestId }) => set((s) => ({ perms: s.perms.filter((x) => x.requestId !== requestId) })))
@@ -378,6 +405,7 @@ export const useStore = create<State>((set, get) => ({
     const [perms, notifs, commands, svc] = await Promise.all([api.tasks.pending(), api.notify.list(), api.tasks.commands(), api.services.list()])
     set({ perms, notifs: notifs.slice().sort((a, b) => b.ts - a.ts), commands, services: svc.services, bgTasks: svc.bg })
     await Promise.all([get().refreshTasks(), get().refreshProjects()])
+    void get().refreshOrganize()
     const proj = get().projects
     if (proj.length && !get().draft.cwd) set((s) => ({ draft: { ...s.draft, cwd: proj[0].path } }))
     set({ ready: true })
@@ -399,6 +427,32 @@ export const useStore = create<State>((set, get) => ({
   async refreshProjects() {
     const [projects, proj] = await Promise.all([api.projects.recent(), api.projects.state()])
     set({ projects, proj })
+  },
+  async refreshOrganize() {
+    try {
+      set({ organize: await api.organize.state() })
+    } catch {
+      /* 没有就不提示 */
+    }
+  },
+  openOrganize(only) {
+    void get().refreshOrganize()
+    set({ organizeOpen: { only } })
+  },
+  openPrefs(path) {
+    set({ prefsFor: path })
+  },
+  openMemory(taskId) {
+    set({ memoryFor: taskId })
+  },
+  async setProjectPrefs(path, patch) {
+    const r = await api.projects.setPrefs(path, patch)
+    if (!r.ok) {
+      get().toast(r.error || '没能保存')
+      return false
+    }
+    await get().refreshProjects()
+    return true
   },
   openProjectDialog(tab = 'new', path) {
     set({ projectDialog: { tab, path } })
@@ -536,7 +590,12 @@ export const useStore = create<State>((set, get) => ({
     set((s) => ({ tasks: [item, ...s.tasks], view: 'task', activeId: id }))
     void api.ui.setActiveTask(id)
     void get().refreshGit(p.cwd)
-    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model })
+    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, setup: p.setup })
+    if (r.ok && r.warning) {
+      b.addNotice('warn', r.warning)
+      scheduleFlush(id)
+      get().toast(r.warning)
+    }
     if (!r.ok) {
       b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
       scheduleFlush(id)
@@ -663,7 +722,8 @@ export const useStore = create<State>((set, get) => ({
   },
 
   patchDraft(p) {
-    set((s) => ({ draft: { ...s.draft, ...p } }))
+    // 换了项目：工作文件夹、记忆方式的临时选择作废（回到新项目里设好的默认）
+    set((s) => ({ draft: { ...s.draft, ...(p.cwd !== undefined && p.cwd !== s.draft.cwd ? { dir: undefined, memory: undefined } : {}), ...p } }))
   },
 
   toggleRight(tab) {
@@ -765,4 +825,21 @@ export const projectNameOf = (cwd: string) => baseName(cwd)
 export const EMPTY_ITEMS: TItem[] = []
 
 /** 当前任务所在项目的服务 */
-export const projectServices = (services: ServiceView[], cwd?: string) => (cwd ? services.filter((x) => x.project === projectKey(cwd)) : [])
+let legacyFor: unknown = null
+let legacyMap = new Map<string, string>()
+/** 整理过的任务：整理前共用文件夹里已有的服务也要看得到 */
+const legacyOf = (cwd: string): string => {
+  const ts = useStore.getState().tasks
+  if (ts !== legacyFor) {
+    legacyFor = ts
+    legacyMap = new Map()
+    for (const t of ts) if (t.workDirFrom && t.cwd) legacyMap.set(projectKey(t.cwd), projectKey(t.workDirFrom))
+  }
+  return legacyMap.get(projectKey(cwd)) ?? ''
+}
+export const projectServices = (services: ServiceView[], cwd?: string) => {
+  if (!cwd) return []
+  const k = projectKey(cwd)
+  const old = legacyOf(cwd)
+  return services.filter((x) => x.project === k || (!!old && x.project === old))
+}

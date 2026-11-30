@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename } from 'node:path'
 import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
-import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, touchProject, upsertTaskMeta } from './store'
+import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, projectPrefs, touchProject, trustPath, upsertTaskMeta } from './store'
+import { carryProjectMemory, clearMemory, copyMemory, createTaskDir, listMemory, memoryZoneOf, projectMemoryDir, readMemoryFile, samePlace, taskMemoryDir } from './taskdir'
 import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
@@ -15,7 +16,7 @@ import { updateFromSession } from './models'
 import { mapMoved, movesOf, onFolderMoved, replacePrefix, setTaskDirs, syncFolders } from './folders'
 import { PREVIEW_MARK, baseNameOf, isAbsPath, normalize, resolveIn } from '@shared/files'
 import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
-import type { ImageAttachment, LostPerm, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
+import type { ImageAttachment, LostPerm, MemScope, MemoryInfo, MemoryMode, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskSetup, TaskState } from '@shared/types'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -90,6 +91,9 @@ interface Runtime {
   attached: Map<string, boolean> // 用户随消息附上的文件 / 文件夹（规范化路径 → 是否文件夹），Claude 读取时不再询问
   restartSoon?: boolean // 文件夹改名 / 项目归属或项目说明变了：这一轮结束后关掉进程，下次按新的设置继续
   extraDir?: string // 作为附加目录交给 Claude 的项目文件夹（任务被移进了别的项目）
+  memKey?: string // 这个会话进程用的记忆位置：目录路径 / off / default（沿用 Claude Code 原来的位置）
+  memDir?: string // 记忆文件夹（按项目 / 按任务时；default 与 off 为空）
+  env: Record<string, string> // 启动这个会话时用的环境变量（找 Claude Code 配置文件夹用）
   notes?: Note[] // 下一条用户消息里要捎给 Claude 的说明（文件夹改过名、移进了项目……）
 }
 /** 捎给 Claude 的说明；送出后把 patch 写进任务记录（记下已经说过，下次不再重复） */
@@ -161,6 +165,12 @@ export function homeOf(cwd: string): string {
   }
   return best || cwd
 }
+/** 任务所在的分组：专属文件夹 / 独立副本归到建它的项目，其余按工作文件夹所在的位置 */
+export function homeFor(meta: Pick<TaskMeta, 'dirOf'> | undefined, cwd: string): string {
+  const d = meta?.dirOf
+  if (d && cwd && pathKey(cwd).startsWith(pathKey(d) + '/')) return d
+  return homeOf(cwd)
+}
 const groupOf = (m: Pick<TaskMeta, 'project'>, home: string) => m.project || home
 
 // ---------- 任务列表 ----------
@@ -180,8 +190,8 @@ export async function listTasks(): Promise<TaskListItem[]> {
     const meta = metas[s.sessionId]
     if (!meta && !s.firstPrompt && !s.customTitle) continue
     // 文件夹改过名：改名前开始的会话归到新文件夹；原文件夹删了、改在项目文件夹里继续的，以记下的为准
-    const cwd = meta?.orphanFrom && meta.cwd ? meta.cwd : mapMoved(s.cwd ?? meta?.cwd ?? '', s.createdAt)
-    const home = homeOf(cwd)
+    const cwd = (meta?.orphanFrom || meta?.workDirFrom || meta?.dirMode) && meta.cwd ? meta.cwd : mapMoved(s.cwd ?? meta?.cwd ?? '', s.createdAt)
+    const home = homeFor(meta, cwd)
     const st = stateOf(s.sessionId)
     out.set(s.sessionId, {
       id: s.sessionId,
@@ -200,6 +210,13 @@ export async function listTasks(): Promise<TaskListItem[]> {
       project: meta?.project,
       orphanFrom: meta?.orphanFrom,
       lostPerm: meta?.lostPerm,
+      dirMode: meta?.dirMode,
+      dirOf: meta?.dirOf,
+      dirBranch: meta?.dirBranch,
+      dirShared: meta?.dirShared,
+      workDirFrom: meta?.workDirFrom,
+      workDirNoted: meta?.workDirNoted,
+      memory: meta?.memory,
       group: groupOf(meta ?? {}, home),
       home,
       ...st
@@ -209,12 +226,16 @@ export async function listTasks(): Promise<TaskListItem[]> {
   for (const meta of Object.values(metas)) {
     if (out.has(meta.id)) continue
     if (meta.source !== 'desk') continue
-    const home = homeOf(meta.cwd)
+    const home = homeFor(meta, meta.cwd)
     out.set(meta.id, { ...meta, group: groupOf(meta, home), home, ...stateOf(meta.id) })
   }
   const list = [...out.values()].sort((a, b) => b.updatedAt - a.updatedAt)
   const seen = new Map<string, number>()
-  for (const t of list) if (t.cwd && !seen.has(t.cwd)) seen.set(t.cwd, t.updatedAt)
+  // 任务的专属文件夹 / 独立副本不单独算一个项目：记在它所属的项目文件夹名下
+  for (const t of list) {
+    const c = t.dirMode && t.dirOf ? t.dirOf : t.cwd
+    if (c && !seen.has(c)) seen.set(c, t.updatedAt)
+  }
   lastCwds = [...seen.entries()].slice(0, 60).map(([path, lastUsed]) => ({ path, lastUsed }))
   return list
 }
@@ -225,6 +246,13 @@ setTaskDirs(() => lastCwds.map((x) => x.path))
 
 // 项目文件夹被改名：任务列表缓存跟着换；空闲的会话进程直接关掉，忙碌的这一轮结束后再关（下次在新文件夹里继续）
 onFolderMoved((m) => {
+  // 项目记忆是 Claude Code 按文件夹路径存放的，改名后跟过去，免得“记忆没了”
+  try {
+    const n = carryProjectMemory(m.from, m.to)
+    if (n) oplog('system', 'memory.carry', { cwd: m.to, detail: `项目文件夹改名，项目共用的记忆跟着过来了（${n} 个文件）｜${m.from} → ${m.to}` })
+  } catch {
+    /* 记忆没复制成不影响改名 */
+  }
   lastCwds = lastCwds.map((x) => ({ ...x, path: replacePrefix(x.path, m.from, m.to) ?? x.path }))
   for (const rt of runtimes.values()) {
     const n = replacePrefix(rt.cwd, m.from, m.to)
@@ -249,7 +277,7 @@ export async function knownProjectDirs() {
 export function taskItem(id: string): TaskListItem | null {
   const m = getTaskMeta(id)
   if (!m) return null
-  const home = homeOf(m.cwd)
+  const home = homeFor(m, m.cwd)
   return { ...m, group: groupOf(m, home), home, ...stateOf(id) }
 }
 
@@ -258,7 +286,8 @@ const nameOf = (p: string) => projectNames()[p] || basename(p) || p
 
 /** 移进别的项目的任务：项目文件夹作为附加目录交给 Claude（读取其中的 CLAUDE.md 和文件），工作文件夹不变 */
 function extraDirOf(meta: TaskMeta | undefined, cwd: string): string | undefined {
-  const p = meta?.project
+  // 移进别的项目的任务用项目文件夹；有专属文件夹的任务用建它的项目文件夹（读项目里的共用资料）
+  const p = meta?.project || (meta?.dirMode === 'folder' ? meta.dirOf : undefined)
   if (!p || samePath(p, cwd) || !isDir(p)) return undefined
   // 项目文件夹在工作文件夹里面：本来就能访问
   if (pathKey(p).startsWith(pathKey(cwd) + '/')) return undefined
@@ -386,21 +415,42 @@ const fileSummary = (images: ImageAttachment[], files: FileAttachment[]) => {
   return [images.length ? `${images.length} 张图片` : '', extra ? `${extra} 个文件` : ''].filter(Boolean).join('、')
 }
 
-export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string }): Promise<TaskListItem> {
+/** 范围太大的目录（主文件夹、磁盘根目录）：不在里面给每个任务建文件夹，沿用直接在这个目录里工作 */
+export const isBroadDir = (dir: string) => {
+  const k = pathKey(dir)
+  return k === pathKey(homedir()) || k.split('/').filter(Boolean).length < 2
+}
+export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ task: TaskListItem; warning?: string }> {
   assertDir(p.cwd)
   if (!isTrusted(p.cwd)) throw new Error('UNTRUSTED')
   const id = p.id || randomUUID()
   const files = sanitizeFiles(p.files)
   const named = files.filter((f) => !f.inline).map((f) => f.name)
   const title = p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || (named.length ? named.slice(0, 3).join('、').slice(0, 60) + (named.length > 3 ? ` 等 ${named.length} 个文件` : '') : p.images.length ? '图片任务' : '新任务')
-  upsertTaskMeta(id, { cwd: p.cwd, title, source: 'desk', permissionMode: p.permissionMode, model: p.model, createdAt: Date.now(), updatedAt: Date.now() })
+  // 工作文件夹和记忆：新建时的选择优先，没选的用项目的默认设置
+  const prefs = projectPrefs(p.cwd)
+  const want = isBroadDir(p.cwd) ? 'shared' : p.setup?.dir ?? prefs.dir
+  const memory: MemoryMode = p.setup?.memory ?? prefs.memory
+  let cwd = p.cwd
+  let warning: string | undefined
+  const patch: Partial<TaskMeta> = {}
+  if (want !== 'shared') {
+    const r = await createTaskDir(p.cwd, want, title, id)
+    cwd = r.cwd
+    warning = r.warning
+    trustPath(cwd) // 建在已信任的项目里的专属文件夹，直接信任
+    Object.assign(patch, { dirMode: r.mode, dirOf: p.cwd, dirBranch: r.branch, dirReadyAt: Date.now() })
+    oplog('system', 'task.dir', { taskId: id, cwd, detail: `${r.mode === 'worktree' ? `独立副本（分支 ${r.branch}）` : '专属文件夹'}：${cwd}${warning ? '｜' + warning : ''}` })
+  }
+  if (want === 'shared') patch.dirShared = true
+  upsertTaskMeta(id, { cwd, title, source: 'desk', permissionMode: p.permissionMode, model: p.model, memory, createdAt: Date.now(), updatedAt: Date.now(), ...patch })
   touchProject(p.cwd)
-  oplog('user', 'task.create', { taskId: id, cwd: p.cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''}` })
-  const rt = await startRuntime(id, p.cwd, false, p.permissionMode, p.model)
+  oplog('user', 'task.create', { taskId: id, cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''} · 记忆${MEMORY_LABEL[memory]}${cwd !== p.cwd ? '' : ' · 直接在项目文件夹里'}` })
+  const rt = await startRuntime(id, cwd, false, p.permissionMode, p.model)
   pushUser(rt, p.text, p.images, files)
-  return taskItem(id)!
+  return { task: taskItem(id)!, warning }
 }
-
+const MEMORY_LABEL: Record<MemoryMode, string> = { project: '按项目', task: '按任务', off: '不记' }
 /** 下一条消息会在哪个文件夹里运行（发送前检查是否已信任用）。原文件夹已经不在、也没法改到项目文件夹里继续时返回 null */
 export async function runDirOf(taskId: string): Promise<string | null> {
   const rt = runtimes.get(taskId)
@@ -444,7 +494,12 @@ export async function sendMessage(taskId: string, text: string, images: ImageAtt
     // 续接的会话沿用开始时的系统提示（Claude Code 在会话里存了快照），所以改名说明放进这次的用户消息里
     const mv = movedNote(info?.cwd, info?.createdAt, cwd, meta?.movedNotedAt)
     if (mv) notes.push({ text: mv.text, patch: { movedNotedAt: mv.at } })
-    if (rt.extraDir && !samePath(getTaskMeta(taskId)?.projectNotedFor ?? '', rt.extraDir)) notes.push({ text: projectNote(rt.extraDir, cwd), patch: { projectNotedFor: rt.extraDir } })
+    const fresh = getTaskMeta(taskId)
+    if (rt.extraDir && fresh?.project && samePath(rt.extraDir, fresh.project) && !samePath(fresh.projectNotedFor ?? '', rt.extraDir)) notes.push({ text: projectNote(rt.extraDir, cwd), patch: { projectNotedFor: rt.extraDir } })
+    // 整理 / 撤销整理后工作文件夹换了：告诉 Claude 一次，以前做的文件在哪里
+    if (fresh?.workDirFrom && !fresh.workDirNoted) notes.push({ text: workDirNote(fresh.workDirFrom, cwd, fresh.dirMode === 'folder'), patch: { workDirNoted: true } })
+    // 记忆位置和会话开始时不一样（整理 / 撤销整理、中途改了记忆方式、项目文件夹改名）：系统提示里写的还是旧的，要明确告诉 Claude
+    if (rt.memKey && rt.memKey !== (fresh?.memoryNotedFor ?? 'default')) notes.push({ text: memoryNote(rt, cwd, rt.env), patch: { memoryNotedFor: rt.memKey } })
     if (notes.length) rt.notes = notes
   }
   pushUser(rt, text, images, files)
@@ -459,6 +514,14 @@ function projectNote(project: string, cwd: string): string {
   ].join('\n')
 }
 
+/** 工作文件夹换了（一键整理 / 撤销整理）：以前做的文件还在原来的文件夹里 */
+function workDirNote(from: string, cwd: string, own: boolean): string {
+  return [
+    `Note from DeskCode: the working directory of this conversation has changed. It is now \`${cwd}\` (it used to be \`${from}\`).`,
+    `Files created earlier in this conversation are still under \`${from}\`; use their absolute paths when you need to read or edit them. Put new files in the current working directory.`,
+    own ? `This folder belongs to this task only. Other tasks in the project have their own folders next to it; do not modify those.` : ''
+  ].filter(Boolean).join('\n')
+}
 /** 原文件夹已删除，改在项目文件夹里继续 */
 function orphanNote(from: string, to: string): string {
   return [
@@ -609,12 +672,13 @@ export function openTargets(command: string, cwd: string): string[] | null {
 }
 
 async function collectTurnOutputs(rt: Runtime) {
-  const written = [...rt.turnFiles].filter(isExistingFile)
+  // Claude 自己记的记忆文件（MEMORY.md 等）不算这一轮的产出，不进“文件”列表
+  const written = [...rt.turnFiles].filter((f) => isExistingFile(f) && !memoryZoneOf(f, rt.env))
   rt.turnFiles = new Set()
   let scanned: string[] = []
   try {
     // 刚新建的项目：创建时写入的 CLAUDE.md 等不算这一轮的产出
-    scanned = await scanChangedFiles(rt.cwd, Math.max(rt.turnStart - 2000, projectCreatedAt(rt.cwd) + 1))
+    scanned = await scanChangedFiles(rt.cwd, Math.max(rt.turnStart - 2000, projectCreatedAt(rt.cwd) + 1, (getTaskMeta(rt.taskId)?.dirReadyAt ?? 0) + 1))
   } catch {
     /* ignore */
   }
@@ -625,6 +689,52 @@ async function collectTurnOutputs(rt: Runtime) {
   emit('outputs:changed', { taskId: rt.taskId })
 }
 
+/** Claude 自己记的记忆放在哪：按项目 / 按任务 / 不记（以前的任务没有设置，沿用 Claude Code 原来的位置） */
+function memoryPlan(meta: TaskMeta | undefined, env: Record<string, string>): { mode: MemoryMode; dir: string | null; key: string; env: Record<string, string>; settings?: Record<string, unknown> } {
+  const mode: MemoryMode = meta?.memory ?? 'project'
+  if (mode === 'off') return { mode, dir: '', key: 'off', env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }, settings: { autoMemoryEnabled: false } }
+  let dir: string | null = null
+  if (mode === 'task' && meta) dir = taskMemoryDir(meta.id)
+  else if (meta?.dirMode && meta.dirOf) dir = projectMemoryDir(meta.dirOf, env) // 共用项目的那一份，任务虽然在子文件夹 / 副本里
+  if (dir) {
+    try {
+      mkdirSync(dir, { recursive: true })
+    } catch {
+      /* 建不了就沿用默认位置 */
+    }
+  }
+  return { mode, dir, key: dir || 'default', env: {}, settings: dir ? { autoMemoryDirectory: dir } : undefined }
+}
+/** 续接的会话沿用开始时的系统提示（里面写着旧的记忆位置），记忆位置变了就要在消息里明确告诉 Claude */
+function memoryNote(rt: Runtime, cwd: string, env: Record<string, string>): string {
+  if (rt.memKey === 'off') {
+    return [
+      `Note from DeskCode: the user has turned off automatic memory for this conversation. Ignore the "Memory" section of the system prompt.`,
+      `Do not save anything to any memory directory and do not create or update MEMORY.md or topic files. Previously saved memory is no longer loaded. If the user asks you to remember something, say that memory is turned off for this task.`
+    ].join('\n')
+  }
+  const dir = rt.memDir || projectMemoryDir(cwd, env)
+  const own = !!rt.memDir && rt.memDir.replace(/\\/g, '/').includes('/memory/tasks/')
+  return [
+    `Note from DeskCode: the persistent memory directory of this conversation has changed. It is now \`${dir}\`. The "Memory" section of the system prompt may still name an older directory; that path is outdated, ignore it.`,
+    `From now on read and write memory files (MEMORY.md and the topic files) only in \`${dir}\`, and do not modify any other memory directory. The contents of its MEMORY.md are already loaded into this conversation.`,
+    own ? `This memory belongs to this task only; other tasks in the project keep their own.` : `This memory is shared by the tasks of the project that use project-wide memory.`
+  ].join('\n')
+}
+/** 新任务的专属文件夹 / 独立副本：告诉 Claude 它在哪、该往哪放文件 */
+function taskDirPrompt(meta: TaskMeta | undefined, cwd: string): string {
+  if (!meta?.dirOf || !meta.dirMode) return ''
+  if (meta.dirMode === 'worktree') {
+    return [
+      `This task has its own isolated Git worktree at \`${cwd}\` (branch \`${meta.dirBranch ?? ''}\`), created from the project repository at \`${meta.dirOf}\`. Work and commit here; other tasks have their own worktrees.`,
+      `Do not switch branches or edit files in the main checkout at \`${meta.dirOf}\`. Merging this branch back is the user's decision: only do it when asked.`
+    ].join('\n')
+  }
+  return [
+    `This task has its own working folder \`${cwd}\`, inside the project folder \`${meta.dirOf}\`. Create and edit this task's files here.`,
+    `Other tasks in the project have their own folders next to this one; do not modify them. The project folder is available as an additional directory: read shared material from it, follow the project's CLAUDE.md, and only write there when the user explicitly asks you to.`
+  ].join('\n')
+}
 async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: PermissionMode, model: string): Promise<Runtime> {
   const sdk = await loadSdk()
   const loc = await findClaude()
@@ -633,11 +743,19 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
+  const rt: Runtime = { taskId, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
   // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
-  rt.extraDir = extraDirOf(getTaskMeta(taskId), cwd)
-  if (rt.extraDir) env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD = '1'
+  const meta0 = getTaskMeta(taskId)
+  rt.extraDir = extraDirOf(meta0, cwd)
+  // 只有“移进别的项目”的任务才需要另外读项目文件夹里的 CLAUDE.md；专属文件夹在项目里面，上级目录的 CLAUDE.md 本来就会被读到
+  if (rt.extraDir && meta0?.project && samePath(rt.extraDir, meta0.project)) env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD = '1'
+  const mem = memoryPlan(meta0, env)
+  Object.assign(env, mem.env)
+  rt.memKey = mem.key
+  rt.memDir = mem.dir || undefined
+  // 全新的会话：系统提示里的记忆位置就是现在这个，记下来；续接的会话在 sendMessage 里对比
+  if (!resume) upsertTaskMeta(taskId, { memoryNotedFor: mem.key })
 
   // DeskCode 自带的工具：在客户端里展示文件
   const deskServer = sdk.createSdkMcpServer({
@@ -659,6 +777,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
       ...buildServiceTools(sdk, {
         taskId,
         cwd: () => rt.cwd,
+        also: () => getTaskMeta(taskId)?.workDirFrom,
         confirm: (toolName, toolInput, signal) => {
           const id = rt.toolIds.get(toolKey(toolName, toolInput))?.shift() ?? rt.toolIds.get(toolName)?.pop() ?? randomUUID()
           return handleCanUse(rt, toolName, toolInput, { signal: signal ?? new AbortController().signal, toolUseID: id, forced: true })
@@ -674,13 +793,33 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     permissionMode: mode,
     allowDangerouslySkipPermissions: true,
     includePartialMessages: true,
-    systemPrompt: { type: 'preset', preset: 'claude_code', append: DESK_PROMPT },
+    systemPrompt: { type: 'preset', preset: 'claude_code', append: [DESK_PROMPT, resume ? '' : taskDirPrompt(meta0, cwd)].filter(Boolean).join('\n') },
     settingSources: ['user', 'project', 'local'],
     mcpServers: { deskcode: deskServer },
     // service_add 在工具内部自己弹确认卡片（任何权限模式下都要用户确认），所以这里放行，避免问两次
     allowedTools: ['mcp__deskcode__show_file', ...SERVICE_READONLY, 'mcp__deskcode__service_add'],
     hooks: {
       PreToolUse: [
+        {
+          // 记忆隔离的兜底：续接的会话系统提示里可能还是旧的记忆位置，Claude 要是照着写进去就会串。写进“不是这个任务的记忆文件夹”的一律拦下
+          matcher: 'Write|Edit|MultiEdit|NotebookEdit',
+          hooks: [
+            async (input: any) => {
+              const target = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '')
+              if (!target || !rt.memKey || rt.memKey === 'default') return { continue: true }
+              const zone = memoryZoneOf(resolveIn(rt.cwd, target, homedir()), rt.env)
+              if (!zone || (rt.memDir && samePlace(zone, rt.memDir))) return { continue: true }
+              oplog('system', 'memory.guard', { taskId: rt.taskId, cwd: rt.cwd, detail: `拦下了写入别处的记忆：${target}` })
+              return {
+                hookSpecificOutput: {
+                  hookEventName: 'PreToolUse',
+                  permissionDecision: 'deny',
+                  permissionDecisionReason: rt.memKey === 'off' ? `The user turned off automatic memory for this task, so memory files must not be written. Do not save memory.` : `That is not this task's memory directory. This task's memory directory is \`${rt.memDir}\`; write memory files there instead.`
+                }
+              }
+            }
+          ]
+        },
         {
           matcher: 'Bash|PowerShell',
           hooks: [
@@ -710,6 +849,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   }
   if (model) options.model = model
   if (rt.extraDir) options.additionalDirectories = [rt.extraDir]
+  if (mem.settings) options.settings = mem.settings as Options['settings']
   if (resume) options.resume = taskId
   else options.sessionId = taskId
 
@@ -958,6 +1098,91 @@ export function closeRuntime(taskId: string) {
   }
 }
 
+/** 任务列表变了（一键整理等在引擎之外改了任务记录后通知界面刷新） */
+export const tasksChanged = () => emit('tasks:changed', null)
+/** 任务现在忙不忙：正在运行、等你确认、还有后台命令在跑 */
+export function isTaskBusy(id: string): boolean {
+  const rt = runtimes.get(id)
+  return !!rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size > 0 || !!bgRunningFor(id))
+}
+/** 关掉任务空闲着的会话进程，下一条消息按最新的设置重新启动；忙着的不关，返回 false */
+export async function releaseRuntime(id: string): Promise<boolean> {
+  if (!runtimes.has(id)) return true
+  if (isTaskBusy(id)) return false
+  closeRuntime(id)
+  for (let i = 0; i < 40; i++) {
+    if (!runtimes.has(id)) return true
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  return !runtimes.has(id)
+}
+
+// ---------- 记忆 ----------
+async function metaOf(id: string): Promise<TaskMeta | undefined> {
+  return getTaskMeta(id) ?? (await listTasks()).find((t) => t.id === id)
+}
+async function memTarget(scope: MemScope): Promise<{ dir: string; mode: MemoryMode; project: string; legacy: boolean } | null> {
+  if (scope.taskId) {
+    const m = await metaOf(scope.taskId)
+    if (!m) return null
+    const mode: MemoryMode = m.memory ?? 'project'
+    const project = m.dirOf || homeFor(m, m.cwd)
+    const dir = mode === 'off' ? '' : mode === 'task' ? taskMemoryDir(m.id) : projectMemoryDir(m.dirMode && m.dirOf ? m.dirOf : m.cwd)
+    return { dir, mode, project, legacy: !m.memory }
+  }
+  if (scope.project && isAbsPath(scope.project)) return { dir: projectMemoryDir(scope.project), mode: 'project', project: scope.project, legacy: false }
+  return null
+}
+export async function memoryInfo(scope: MemScope): Promise<MemoryInfo | null> {
+  const t = await memTarget(scope)
+  if (!t) return null
+  return { mode: t.mode, dir: t.dir, files: t.dir ? listMemory(t.dir) : [], projectFiles: listMemory(projectMemoryDir(t.project)).length, legacy: t.legacy }
+}
+export async function memoryRead(scope: MemScope, name: string) {
+  const t = await memTarget(scope)
+  if (!t?.dir) return { ok: false, error: '没有记忆文件夹' }
+  return readMemoryFile(t.dir, name)
+}
+/** 记忆文件夹的位置（用于在访达里打开）；不存在就先建好 */
+export async function memoryDirOf(scope: MemScope): Promise<string> {
+  const t = await memTarget(scope)
+  if (!t?.dir) return ''
+  try {
+    mkdirSync(t.dir, { recursive: true })
+  } catch {
+    /* ignore */
+  }
+  return t.dir
+}
+export async function memoryClear(scope: MemScope): Promise<number> {
+  const t = await memTarget(scope)
+  if (!t?.dir) return 0
+  const n = clearMemory(t.dir)
+  oplog('user', 'memory.clear', { taskId: scope.taskId, cwd: t.project, detail: `${scope.taskId ? '这个任务的记忆' : '项目共用的记忆'}已清空（${n} 项）｜${t.dir}` })
+  return n
+}
+/** 把项目共用的记忆复制一份给这个任务（已有的同名文件不覆盖） */
+export async function memoryCopyFromProject(taskId: string): Promise<number> {
+  const t = await memTarget({ taskId })
+  if (!t?.dir || t.mode !== 'task') return 0
+  const n = copyMemory(projectMemoryDir(t.project), t.dir)
+  oplog('user', 'memory.copy', { taskId, cwd: t.project, detail: `从项目共用的记忆复制了 ${n} 个文件到这个任务` })
+  return n
+}
+/** 改这个任务的记忆方式：从下一条消息起生效（会话进程按新的设置重新启动） */
+export async function setTaskMemory(id: string, mode: MemoryMode): Promise<{ ok: boolean; error?: string }> {
+  if (!['project', 'task', 'off'].includes(mode)) return { ok: false, error: '无效的记忆方式' }
+  const prev = getTaskMeta(id)
+  const t = prev ? undefined : (await listTasks()).find((x) => x.id === id)
+  if (!prev && !t) return { ok: false, error: '找不到这个任务' }
+  if ((prev?.memory ?? 'project') === mode && prev?.memory) return { ok: true }
+  upsertTaskMeta(id, { ...(prev || !t ? {} : { cwd: t.cwd, createdAt: t.createdAt, updatedAt: t.updatedAt, permissionMode: t.permissionMode, source: t.source, title: t.title }), memory: mode })
+  oplog('user', 'task.memory', { taskId: id, cwd: prev?.cwd ?? t?.cwd, detail: `记忆：${MEMORY_LABEL[prev?.memory ?? 'project']} → ${MEMORY_LABEL[mode]}（从下一条消息起生效）` })
+  const rt = runtimes.get(id)
+  if (rt) restartLater(rt)
+  emit('tasks:changed', null)
+  return { ok: true }
+}
 export function shutdownAll() {
   for (const rt of runtimes.values()) {
     try {

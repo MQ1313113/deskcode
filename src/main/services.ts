@@ -154,10 +154,12 @@ export function listServices(): ServiceView[] {
   return db.defs.map((d) => viewOf(liveOf(d)))
 }
 
-export function findService(project: string, ref: string): ServiceDef | undefined {
+/** also：整理前任务共用的旧文件夹，那里已有的服务整理后仍然看得到 */
+export function findService(project: string, ref: string, also?: string): ServiceDef | undefined {
   const p = projectKey(project)
+  const a = also ? projectKey(also) : ''
   const r = (ref || '').trim().toLowerCase()
-  const inProj = db.defs.filter((d) => d.project === p)
+  const inProj = db.defs.filter((d) => d.project === p || (!!a && d.project === a))
   return inProj.find((d) => d.id === ref) ?? inProj.find((d) => d.name.toLowerCase() === r) ?? inProj.find((d) => d.name.toLowerCase().includes(r))
 }
 export const getService = (id: string) => db.defs.find((d) => d.id === id)

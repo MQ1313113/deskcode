@@ -13,6 +13,8 @@ export const SERVICE_READONLY = ['mcp__deskcode__service_list', 'mcp__deskcode__
 export interface ServiceToolCtx {
   taskId: string
   cwd: () => string
+  /** 整理前任务共用的旧文件夹（该文件夹里已有的服务整理后仍可见） */
+  also?: () => string | undefined
   /** 在界面上弹出确认卡片，等用户决定 */
   confirm: (toolName: string, input: Record<string, any>, signal?: AbortSignal) => Promise<{ behavior: 'allow' | 'deny'; updatedInput?: Record<string, any>; message?: string }>
 }
@@ -44,10 +46,14 @@ function describe(v: ServiceView, tail = 30): string {
   return parts.join('\n')
 }
 
+function inScope(ctx: ServiceToolCtx, project: string): boolean {
+  const a = ctx.also?.()
+  return project === projectKey(ctx.cwd()) || (!!a && project === projectKey(a))
+}
 function resolve(ctx: ServiceToolCtx, ref: string): ServiceView | string {
-  const def = findService(ctx.cwd(), ref)
+  const def = findService(ctx.cwd(), ref, ctx.also?.())
   if (!def) {
-    const names = listServices().filter((s) => s.project === projectKey(ctx.cwd())).map((s) => `"${s.name}"`)
+    const names = listServices().filter((s) => inScope(ctx, s.project)).map((s) => `"${s.name}"`)
     return `No service named "${ref}" in this project.${names.length ? ' Existing services: ' + names.join(', ') + '.' : ' There are no services yet; use service_add to create one.'}`
   }
   return listServices().find((s) => s.id === def.id)!
@@ -62,7 +68,7 @@ export function buildServiceTools(sdk: any, ctx: ServiceToolCtx) {
       {},
       async () => {
         const key = projectKey(ctx.cwd())
-        const svcs = listServices().filter((s) => s.project === key)
+        const svcs = listServices().filter((s) => inScope(ctx, s.project))
         const bg = listBgTasks().filter((b) => b.project === key && b.status === 'running')
         if (!svcs.length && !bg.length) return text('No services in this project yet. Use service_add to register (and start) a long-running process.')
         const out = svcs.map((s) => describe(s, 0))
@@ -102,7 +108,7 @@ export function buildServiceTools(sdk: any, ctx: ServiceToolCtx) {
         start: z.boolean().optional().describe('Start it right away (default true)')
       },
       async (a: Record<string, any>, extra: any) => {
-        const existing = findService(ctx.cwd(), String(a.name ?? ''))
+        const existing = findService(ctx.cwd(), String(a.name ?? ''), ctx.also?.())
         const exact = existing && existing.name.toLowerCase() === String(a.name ?? '').trim().toLowerCase() ? existing : undefined
         const ask: Record<string, any> = { ...a, start: a.start !== false, ...(exact ? { replaces: { id: exact.id, command: exact.command } } : {}) }
         const d = await ctx.confirm('mcp__deskcode__service_add', ask, extra?.signal)

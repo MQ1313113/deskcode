@@ -5,6 +5,13 @@ import type {
   ProjectsState,
   EnvLogLine,
   EnvReport,
+  MemoryInfo,
+  MemoryMode,
+  MemScope,
+  OrganizeResult,
+  OrganizeState,
+  ProjectPrefs,
+  TaskSetup,
   FileHit,
   FileStat,
   ImageAttachment,
@@ -93,11 +100,13 @@ export interface Api {
   settings: { get(): Promise<Settings>; set(p: SettingsPatch): Promise<Settings> }
   tasks: {
     list(): Promise<TaskListItem[]>
-    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string }): Promise<{ ok: true; task: TaskListItem } | { ok: false; error: string }>
+    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
     send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
     /** 下一条消息会在哪个文件夹里运行；原文件夹已不在、也没法在项目文件夹里继续时为 null */
     runDir(id: string): Promise<string | null>
     interrupt(id: string): Promise<void>
+    /** 改这个任务的记忆方式：从下一条消息起生效 */
+    setMemory(id: string, mode: MemoryMode): Promise<{ ok: boolean; error?: string }>
     history(id: string): Promise<any[]>
     setMode(id: string, m: PermissionMode): Promise<void>
     setModel(id: string, m: string): Promise<void>
@@ -115,6 +124,22 @@ export interface Api {
   models: { list(cwd?: string, force?: boolean): Promise<ModelList> }
   perm: { respond(requestId: string, d: PermissionDecision): Promise<boolean> }
   ui: { setActiveTask(id: string | null): Promise<void> }
+  /** Claude 自己记的记忆：查看、清空、在访达里打开 */
+  memory: {
+    info(scope: MemScope): Promise<MemoryInfo | null>
+    read(scope: MemScope, name: string): Promise<{ ok: boolean; text?: string; error?: string }>
+    clear(scope: MemScope): Promise<number>
+    /** 把项目共用的记忆复制一份给这个任务 */
+    copyFromProject(taskId: string): Promise<number>
+    reveal(scope: MemScope): Promise<boolean>
+  }
+  /** 一键整理：给共用项目文件夹的任务各建专属文件夹 */
+  organize: {
+    state(): Promise<OrganizeState>
+    apply(o: { projects?: string[]; copyMemory?: boolean }): Promise<OrganizeResult>
+    undo(batchId: string): Promise<OrganizeResult>
+    dismiss(sig: string): Promise<void>
+  }
   projects: {
     recent(): Promise<ProjectInfo[]>
     state(): Promise<ProjectsState>
@@ -125,6 +150,10 @@ export interface Api {
     remove(p: string): Promise<boolean>
     rename(p: string, name: string): Promise<boolean>
     pin(p: string, on: boolean): Promise<boolean>
+    /** 项目里新建任务的默认设置 */
+    setPrefs(p: string, prefs: Partial<ProjectPrefs>): Promise<{ ok: boolean; prefs?: ProjectPrefs; error?: string }>
+    /** 能不能给任务建独立 Git 副本 */
+    dirOptions(p: string): Promise<{ worktree: { ok: boolean; why?: string } }>
     /** 拖动后侧栏里全部项目的新顺序 */
     reorder(list: string[]): Promise<boolean>
     /** 项目说明：项目文件夹里的 CLAUDE.md */
