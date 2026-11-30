@@ -137,6 +137,13 @@ interface State {
   projectReady(path: string): Promise<void>
   removeProject(path: string): Promise<void>
   renameProject(path: string, name: string): Promise<void>
+  /** 项目文件夹被手动改名、没能自动认出：选择改名后的文件夹 */
+  relocateProject(path: string): Promise<void>
+  /** 把任务放进另一个项目分组（只改归属，任务仍在原来的文件夹里运行）；可一次移动多个，返回实际移动的个数 */
+  moveTasks(ids: string[], group: string): Promise<number>
+  pinProject(path: string, on: boolean): Promise<void>
+  /** 拖动调整项目顺序：侧栏里全部项目的新顺序 */
+  reorderProjects(list: string[]): Promise<void>
   refreshGit(cwd: string): Promise<void>
   openTask(id: string): Promise<void>
   openNew(cwd?: string): void
@@ -227,7 +234,7 @@ export const useStore = create<State>((set, get) => ({
   perms: [],
   notifs: [],
   projects: [],
-  proj: { mine: [], hidden: [], names: {}, defaultParent: '', gitAvailable: false },
+  proj: { mine: [], hidden: [], names: {}, missing: [], pinned: [], order: [], defaultParent: '', gitAvailable: false },
   projectDialog: null,
   git: {},
 
@@ -281,6 +288,29 @@ export const useStore = create<State>((set, get) => ({
     api.on('task:init', (p) => {
       set((s) => ({ info: { ...s.info, [p.taskId]: { model: p.model, commands: p.commands, tools: p.tools } }, commands: p.commands.length ? p.commands : s.commands }))
     })
+    // 项目文件夹在访达 / 资源管理器里被改了名：列表、正在编辑的新任务都换到新位置
+    api.on('projects:moved', ({ from, to, manual }) => {
+      const sub = (p: string) => {
+        if (!p) return null
+        const a = p.replace(/[\\/]+$/, '')
+        const b = from.replace(/[\\/]+$/, '')
+        const win = /^[A-Za-z]:/.test(b)
+        const eq = (x: string, y: string) => (win ? x.toLowerCase() === y.toLowerCase() : x === y)
+        if (eq(a, b)) return to
+        const head = a.slice(0, b.length)
+        return eq(head, b) && /^[\\/]/.test(a.slice(b.length)) ? to.replace(/[\\/]+$/, '') + a.slice(b.length) : null
+      }
+      const nc = sub(get().draft.cwd)
+      if (nc) set((s) => ({ draft: { ...s.draft, cwd: nc } }))
+      void get().refreshProjects()
+      void get().refreshTasks()
+      const t = get().tasks.find((x) => x.id === get().activeId)
+      const ac = t && sub(t.cwd)
+      if (ac) void get().refreshGit(ac)
+      get().toast(manual ? `已改用文件夹「${baseName(to)}」（原来是「${baseName(from)}」），左侧列表和历史任务已更新` : `检测到项目文件夹改名：「${baseName(from)}」→「${baseName(to)}」，左侧列表已更新`)
+    })
+    // 有项目文件夹不见了 / 又回来了：刷新侧栏上的提示
+    api.on('projects:changed', () => void get().refreshProjects())
     api.on('tasks:changed', () => {
       if (listTimer) clearTimeout(listTimer)
       listTimer = setTimeout(() => {
@@ -394,7 +424,7 @@ export const useStore = create<State>((set, get) => ({
   },
   async removeProject(path) {
     await api.projects.remove(path)
-    await get().refreshProjects()
+    await Promise.all([get().refreshProjects(), get().refreshTasks()])
     const s = get()
     const active = s.tasks.find((t) => t.id === s.activeId)
     if (s.view === 'task' && active?.cwd === path) s.openNew(s.projects[0]?.path ?? '')
@@ -402,6 +432,32 @@ export const useStore = create<State>((set, get) => ({
   },
   async renameProject(path, name) {
     await api.projects.rename(path, name)
+    await get().refreshProjects()
+  },
+  async relocateProject(path) {
+    const r = await api.projects.relocate(path)
+    if (r.canceled) return
+    // 成功后主进程会推送 projects:moved（刷新列表并提示）
+    if (!r.ok) get().toast(r.error || '没能更新项目文件夹')
+  },
+  async moveTasks(ids, group) {
+    const want = new Set(get().tasks.filter((x) => ids.includes(x.id) && x.group !== group).map((x) => x.id))
+    if (!want.size) return 0
+    // 先在界面上挪过去，再让主进程记下
+    set((s) => ({ tasks: s.tasks.map((x) => (want.has(x.id) ? { ...x, group, project: group === x.home ? undefined : group } : x)) }))
+    const r = await api.tasks.move([...want], group)
+    if (!r.ok) get().toast(r.error || '移动失败')
+    await get().refreshTasks()
+    return r.ok ? (r.moved ?? want.size) : 0
+  },
+  async pinProject(path, on) {
+    set((s) => ({ proj: { ...s.proj, pinned: on ? [...s.proj.pinned.filter((p) => p !== path), path] : s.proj.pinned.filter((p) => p !== path) } }))
+    await api.projects.pin(path, on)
+    await get().refreshProjects()
+  },
+  async reorderProjects(list) {
+    set((s) => ({ proj: { ...s.proj, order: list } }))
+    await api.projects.reorder(list)
     await get().refreshProjects()
   },
 
@@ -463,6 +519,8 @@ export const useStore = create<State>((set, get) => ({
     const item: TaskListItem = {
       id,
       cwd: p.cwd,
+      group: p.cwd,
+      home: p.cwd,
       title: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || p.files.filter((f) => !f.inline).map((f) => f.name).slice(0, 3).join('、').slice(0, 60) || (p.images.length ? '图片任务' : '新任务'),
       pinned: false,
       archived: false,
@@ -493,8 +551,10 @@ export const useStore = create<State>((set, get) => ({
     if (!id) return
     const t = get().tasks.find((x) => x.id === id)
     if (!t) return
-    if (t.cwd && !(await api.projects.isTrusted(t.cwd))) {
-      set({ trustPrompt: { cwd: t.cwd, onOk: () => void get().sendMessage(text, images, files) } })
+    // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续
+    const dir = await api.tasks.runDir(id).catch(() => t.cwd)
+    if (dir && !(await api.projects.isTrusted(dir))) {
+      set({ trustPrompt: { cwd: dir, onOk: () => void get().sendMessage(text, images, files) } })
       return
     }
     const b = builderFor(id)

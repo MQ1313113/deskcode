@@ -286,7 +286,7 @@ const server = http.createServer((req, res) => {
       const model = body.model || 'claude-sonnet-4-5'
       const isMain = Array.isArray(body.tools) && body.tools.length > 3
       if (process.env.FAKE_DUMP && isMain) fs.writeFileSync('/tmp/tools.json', JSON.stringify((body.tools || []).map((t) => t.name)))
-      if (isMain) fs.writeFileSync('/tmp/fake-last-main.json', JSON.stringify({ model, messages: body.messages }))
+      if (isMain) fs.writeFileSync('/tmp/fake-last-main.json', JSON.stringify({ model, system: body.system, messages: body.messages }))
       if (!body.stream || !isMain) {
         // 标题 / 摘要 / 轻量调用
         const raw = lastHumanText(body.messages || [])

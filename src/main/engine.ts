@@ -6,13 +6,14 @@ import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropi
 import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
-import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, projectCreatedAt, touchProject, upsertTaskMeta } from './store'
+import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, touchProject, upsertTaskMeta } from './store'
 import { notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
 import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools } from './serviceTools'
 import { updateFromSession } from './models'
-import { PREVIEW_MARK, baseNameOf, normalize, resolveIn } from '@shared/files'
+import { mapMoved, movesOf, onFolderMoved, replacePrefix, setTaskDirs, syncFolders } from './folders'
+import { PREVIEW_MARK, baseNameOf, isAbsPath, normalize, resolveIn } from '@shared/files'
 import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
 import type { ImageAttachment, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskState } from '@shared/types'
 
@@ -87,6 +88,14 @@ interface Runtime {
   bgCmds: Map<string, { command: string; description: string }> // 后台运行的 Bash：tool_use_id → 命令
   toolIds: Map<string, string[]> // 工具名 + 参数 → tool_use_id（工具内确认卡片关联到时间线）
   attached: Map<string, boolean> // 用户随消息附上的文件 / 文件夹（规范化路径 → 是否文件夹），Claude 读取时不再询问
+  restartSoon?: boolean // 文件夹改名 / 项目归属或项目说明变了：这一轮结束后关掉进程，下次按新的设置继续
+  extraDir?: string // 作为附加目录交给 Claude 的项目文件夹（任务被移进了别的项目）
+  notes?: Note[] // 下一条用户消息里要捎给 Claude 的说明（文件夹改过名、移进了项目……）
+}
+/** 捎给 Claude 的说明；送出后把 patch 写进任务记录（记下已经说过，下次不再重复） */
+interface Note {
+  text: string
+  patch?: Partial<TaskMeta>
 }
 
 const runtimes = new Map<string, Runtime>()
@@ -121,12 +130,43 @@ export function isTrusted(cwd: string): boolean {
 }
 
 function assertDir(cwd: string) {
-  if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw new Error(`工作目录不存在：${cwd}`)
+  if (!isDir(cwd)) throw new Error(`项目文件夹不存在：${cwd}。如果是在访达 / 资源管理器里改了文件夹名，可在左侧该项目的菜单里选「找到改名后的文件夹…」；如果文件夹已经删了，可以把这个任务移到别的项目，之后就在那个项目的文件夹里继续对话`)
 }
+const isDir = (p: string | undefined) => {
+  try {
+    return !!p && existsSync(p) && statSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 没有移到别的项目时任务所在的分组：包含任务文件夹的、你新建 / 添加的项目（取最深的那个），否则就是任务文件夹本身。
+ * 这样在项目的子文件夹里（例如终端里 cd 进去）开始的会话，也归到这个项目下。主文件夹和磁盘根目录不算“上级项目”。
+ */
+export function homeOf(cwd: string): string {
+  if (!cwd) return cwd
+  const k = pathKey(cwd)
+  const home = pathKey(homedir())
+  let best = ''
+  let bestLen = -1
+  for (const p of myProjects()) {
+    const pk = pathKey(p.path)
+    if (k === pk) return p.path
+    if (pk === home || pk.split('/').filter(Boolean).length < 2) continue
+    if (k.startsWith(pk + '/') && pk.length > bestLen) {
+      best = p.path
+      bestLen = pk.length
+    }
+  }
+  return best || cwd
+}
+const groupOf = (m: Pick<TaskMeta, 'project'>, home: string) => m.project || home
 
 // ---------- 任务列表 ----------
 export async function listTasks(): Promise<TaskListItem[]> {
   const sdk = await loadSdk()
+  syncFolders()
   let sessions: Awaited<ReturnType<Sdk['listSessions']>> = []
   try {
     sessions = await sdk.listSessions({ limit: 1500 })
@@ -139,7 +179,9 @@ export async function listTasks(): Promise<TaskListItem[]> {
   for (const s of sessions) {
     const meta = metas[s.sessionId]
     if (!meta && !s.firstPrompt && !s.customTitle) continue
-    const cwd = s.cwd ?? meta?.cwd ?? ''
+    // 文件夹改过名：改名前开始的会话归到新文件夹；原文件夹删了、改在项目文件夹里继续的，以记下的为准
+    const cwd = meta?.orphanFrom && meta.cwd ? meta.cwd : mapMoved(s.cwd ?? meta?.cwd ?? '', s.createdAt)
+    const home = homeOf(cwd)
     const st = stateOf(s.sessionId)
     out.set(s.sessionId, {
       id: s.sessionId,
@@ -155,6 +197,10 @@ export async function listTasks(): Promise<TaskListItem[]> {
       gitBranch: s.gitBranch,
       unread: meta?.unread ?? false,
       lastError: meta?.lastError,
+      project: meta?.project,
+      orphanFrom: meta?.orphanFrom,
+      group: groupOf(meta ?? {}, home),
+      home,
       ...st
     })
   }
@@ -162,7 +208,8 @@ export async function listTasks(): Promise<TaskListItem[]> {
   for (const meta of Object.values(metas)) {
     if (out.has(meta.id)) continue
     if (meta.source !== 'desk') continue
-    out.set(meta.id, { ...meta, ...stateOf(meta.id) })
+    const home = homeOf(meta.cwd)
+    out.set(meta.id, { ...meta, group: groupOf(meta, home), home, ...stateOf(meta.id) })
   }
   const list = [...out.values()].sort((a, b) => b.updatedAt - a.updatedAt)
   const seen = new Map<string, number>()
@@ -173,6 +220,26 @@ export async function listTasks(): Promise<TaskListItem[]> {
 
 /** 终端 / 桌面端用过的项目目录（按最近使用排序） */
 let lastCwds: { path: string; lastUsed: number }[] = []
+setTaskDirs(() => lastCwds.map((x) => x.path))
+
+// 项目文件夹被改名：任务列表缓存跟着换；空闲的会话进程直接关掉，忙碌的这一轮结束后再关（下次在新文件夹里继续）
+onFolderMoved((m) => {
+  lastCwds = lastCwds.map((x) => ({ ...x, path: replacePrefix(x.path, m.from, m.to) ?? x.path }))
+  for (const rt of runtimes.values()) {
+    const n = replacePrefix(rt.cwd, m.from, m.to)
+    if (n === null) continue
+    rt.cwd = n
+    rt.attached = new Map([...rt.attached].map(([k, d]) => [pathKey(replacePrefix(k, m.from, m.to) ?? k), d]))
+    restartLater(rt)
+  }
+})
+
+/** 让会话进程按新的设置重新启动：空闲的直接关掉（下次发消息时自动续接），忙碌的等这一轮结束再关 */
+function restartLater(rt: Runtime) {
+  if (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size) rt.restartSoon = true
+  else closeRuntime(rt.taskId)
+}
+
 export async function knownProjectDirs() {
   if (!lastCwds.length) await listTasks()
   return lastCwds
@@ -181,7 +248,77 @@ export async function knownProjectDirs() {
 export function taskItem(id: string): TaskListItem | null {
   const m = getTaskMeta(id)
   if (!m) return null
-  return { ...m, ...stateOf(id) }
+  const home = homeOf(m.cwd)
+  return { ...m, group: groupOf(m, home), home, ...stateOf(id) }
+}
+
+const samePath = (a: string, b: string) => pathKey(a) === pathKey(b)
+const nameOf = (p: string) => projectNames()[p] || basename(p) || p
+
+/** 移进别的项目的任务：项目文件夹作为附加目录交给 Claude（读取其中的 CLAUDE.md 和文件），工作文件夹不变 */
+function extraDirOf(meta: TaskMeta | undefined, cwd: string): string | undefined {
+  const p = meta?.project
+  if (!p || samePath(p, cwd) || !isDir(p)) return undefined
+  // 项目文件夹在工作文件夹里面：本来就能访问
+  if (pathKey(p).startsWith(pathKey(cwd) + '/')) return undefined
+  // 没被信任的文件夹不交给 Claude（里面的 CLAUDE.md 会被当作指令）
+  return isTrusted(p) ? p : undefined
+}
+
+/**
+ * 把任务放进另一个项目分组：只改 DeskCode 记下的归属，不移动会话记录、不换工作文件夹——
+ * 任务继续在原来的文件夹里运行，终端里 claude --resume 也照常能恢复。
+ * 移进去之后，项目文件夹会作为附加目录交给 Claude（从下一条消息起）。
+ */
+export async function moveTasks(ids: string[], project: string, names: (p: string) => string): Promise<{ ok: boolean; moved?: number; error?: string }> {
+  if (typeof project !== 'string' || !isAbsPath(project)) return { ok: false, error: '无效的项目' }
+  if (!Array.isArray(ids) || !ids.length) return { ok: true, moved: 0 }
+  const all = new Map((await listTasks()).map((t) => [t.id, t]))
+  const moved: TaskListItem[] = []
+  for (const id of new Set(ids)) {
+    const t = all.get(id)
+    if (!t || samePath(t.group, project)) continue
+    const prev = getTaskMeta(id)
+    // 放回它原本所在的分组（任务文件夹，或包含它的项目）：清掉归属，恢复自动归组
+    const back = samePath(project, t.home)
+    const meta = upsertTaskMeta(id, {
+      // 终端里开始的任务第一次有记录：沿用它现在的状态，不要因此跳到列表最上面
+      ...(prev ? {} : { cwd: t.cwd, createdAt: t.createdAt, updatedAt: t.updatedAt, permissionMode: t.permissionMode, source: t.source }),
+      project: back ? undefined : project,
+      projectNotedFor: undefined
+    })
+    moved.push(t)
+    // 附加的项目文件夹变了：会话进程按新的设置重新启动
+    const rt = runtimes.get(id)
+    if (rt && (rt.extraDir ?? '') !== (extraDirOf(meta, rt.cwd) ?? '')) restartLater(rt)
+  }
+  if (!moved.length) return { ok: true, moved: 0 }
+  const t = moved[0]
+  const where = (x: TaskListItem) => (samePath(project, x.home) ? '' : `（仍在 ${x.cwd} 里运行）`)
+  if (moved.length === 1) oplog('user', 'task.move', { taskId: t.id, cwd: project, detail: `「${t.title}」：${names(t.group)} → ${names(project)}${where(t)}` })
+  else oplog('user', 'task.move', { cwd: project, detail: `${moved.length} 个任务 → ${names(project)}：${moved.map((x) => `「${x.title}」`).join('').slice(0, 300)}` })
+  emit('tasks:changed', null)
+  return { ok: true, moved: moved.length }
+}
+
+/** 置顶 / 归档 / 标记已读（可一次处理多个任务） */
+export async function patchTasks(ids: string[], raw: Partial<Pick<TaskMeta, 'pinned' | 'archived' | 'unread'>>) {
+  const list = [...new Set(Array.isArray(ids) ? ids.filter((x) => typeof x === 'string' && x) : [])]
+  const p: Partial<TaskMeta> = {}
+  for (const k of ['pinned', 'archived', 'unread'] as const) if (typeof raw?.[k] === 'boolean') p[k] = raw[k]
+  if (!list.length || !Object.keys(p).length) return
+  // 终端里开始的任务第一次有记录：沿用它现在的状态，不要因此跳到列表最上面
+  const all = list.some((id) => !getTaskMeta(id)) ? new Map((await listTasks()).map((t) => [t.id, t])) : new Map<string, TaskListItem>()
+  const titles: string[] = []
+  for (const id of list) {
+    const t = all.get(id)
+    const seed = getTaskMeta(id) || !t ? {} : { cwd: t.cwd, createdAt: t.createdAt, updatedAt: t.updatedAt, permissionMode: t.permissionMode, source: t.source }
+    upsertTaskMeta(id, { ...seed, ...p })
+    titles.push(`「${t?.title || titleOf(id)}」`)
+  }
+  const one = list.length === 1 ? { taskId: list[0] } : { detail: `${list.length} 个任务：${titles.join('').slice(0, 300)}` }
+  if (p.pinned !== undefined) oplog('user', p.pinned ? 'task.pin' : 'task.unpin', one)
+  if (p.archived !== undefined) oplog('user', p.archived ? 'task.archive' : 'task.unarchive', one)
 }
 
 // ---------- 创建 / 发送 ----------
@@ -263,20 +400,88 @@ export async function createTask(p: { id?: string; cwd: string; text: string; im
   return taskItem(id)!
 }
 
+/** 下一条消息会在哪个文件夹里运行（发送前检查是否已信任用）。原文件夹已经不在、也没法改到项目文件夹里继续时返回 null */
+export async function runDirOf(taskId: string): Promise<string | null> {
+  const rt = runtimes.get(taskId)
+  if (rt) return rt.cwd
+  const meta = getTaskMeta(taskId)
+  let cwd = meta?.cwd
+  if (!cwd) {
+    const info = await findSession(taskId)
+    cwd = mapMoved(info?.cwd ?? '', info?.createdAt)
+  }
+  if (!cwd) return null
+  if (isDir(cwd)) return cwd
+  if (meta?.project && !samePath(meta.project, cwd) && isDir(meta.project)) return meta.project
+  return null
+}
+
 export async function sendMessage(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
   const files = sanitizeFiles(rawFiles)
   let rt = runtimes.get(taskId)
   const meta = getTaskMeta(taskId)
   if (!rt) {
     const info = await findSession(taskId)
-    const cwd = meta?.cwd || info?.cwd || ''
+    let cwd = meta?.cwd || mapMoved(info?.cwd ?? '', info?.createdAt)
+    const notes: Note[] = []
+    // 原来的文件夹已经删了、任务又被移进了某个项目：改在项目文件夹里继续对话
+    if (!isDir(cwd) && meta?.project && !samePath(meta.project, cwd) && isDir(meta.project)) {
+      const from = cwd
+      const to = meta.project
+      if (!isTrusted(to)) throw new Error('UNTRUSTED')
+      cwd = to
+      upsertTaskMeta(taskId, { cwd: to, orphanFrom: meta.orphanFrom || from, project: samePath(homeOf(to), to) ? undefined : to, projectNotedFor: undefined })
+      oplog('system', 'task.continue_in_project', { taskId, cwd: to, detail: `原文件夹 ${from} 已不存在，改在项目「${nameOf(to)}」的文件夹里继续` })
+      notes.push({ text: orphanNote(from, to) })
+      emit('tasks:changed', null)
+    }
     assertDir(cwd)
     if (!isTrusted(cwd)) throw new Error('UNTRUSTED')
     const mode = meta?.permissionMode ?? getSettings().defaultPermissionMode
     upsertTaskMeta(taskId, { cwd, permissionMode: mode, source: meta?.source ?? 'terminal' })
     rt = await startRuntime(taskId, cwd, true, mode, meta?.model ?? '')
+    // 续接的会话沿用开始时的系统提示（Claude Code 在会话里存了快照），所以改名说明放进这次的用户消息里
+    const mv = movedNote(info?.cwd, info?.createdAt, cwd, meta?.movedNotedAt)
+    if (mv) notes.push({ text: mv.text, patch: { movedNotedAt: mv.at } })
+    if (rt.extraDir && !samePath(getTaskMeta(taskId)?.projectNotedFor ?? '', rt.extraDir)) notes.push({ text: projectNote(rt.extraDir, cwd), patch: { projectNotedFor: rt.extraDir } })
+    if (notes.length) rt.notes = notes
   }
   pushUser(rt, text, images, files)
+}
+
+/** 任务被移进了别的项目：告诉 Claude 项目文件夹在哪、项目说明在哪 */
+function projectNote(project: string, cwd: string): string {
+  return [
+    `Note from DeskCode: the user moved this conversation into the DeskCode project "${nameOf(project)}" (folder \`${project}\`).`,
+    `That folder is now available as an additional working directory. Its CLAUDE.md, if present, holds the project's instructions and conventions; follow them, and use the project's files when relevant.`,
+    `The working directory is still \`${cwd}\`; keep creating and editing this task's own files there unless the user asks otherwise.`
+  ].join('\n')
+}
+
+/** 原文件夹已删除，改在项目文件夹里继续 */
+function orphanNote(from: string, to: string): string {
+  return [
+    `Note from DeskCode: this conversation's original working directory \`${from}\` no longer exists (it was deleted, moved or renamed).`,
+    `The user moved the conversation into the DeskCode project "${nameOf(to)}", so it now continues in that project's folder \`${to}\`, which is the current working directory.`,
+    `Files mentioned earlier under \`${from}\` are not available unless they also exist here. Do not recreate the old folder; if something from it is needed, ask the user.`
+  ].join('\n')
+}
+
+/** 会话开始后项目文件夹改过名：告诉 Claude 历史里的旧路径现在在哪，免得它去读不存在的路径、或在旧位置重新建出文件夹 */
+function movedNote(origCwd: string | undefined, createdAt: number | undefined, cwd: string, since = 0): { text: string; at: number } | undefined {
+  if (!origCwd) return undefined
+  // 已经告诉过的改名不再重复说
+  const moves = movesOf(origCwd, createdAt).filter((m) => m.at > since)
+  if (!moves.length || !samePath(mapMoved(origCwd, createdAt), cwd)) return undefined
+  const lines = moves.map((m) => `- \`${m.from}\` → \`${m.to}\``)
+  return {
+    at: Math.max(...moves.map((m) => m.at)),
+    text: [
+      'Note from DeskCode: the project folder was renamed after the earlier messages in this conversation:',
+      ...lines,
+      `The current working directory is now \`${cwd}\`. Paths under the old location that appear earlier in this conversation now live under the new location; always use the new paths, and never recreate the old folder.`
+    ].join('\n')
+  }
 }
 
 async function findSession(id: string) {
@@ -302,7 +507,15 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: F
   const att = fileSummary(images, files)
   oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: (text.trim() ? text : '') + (att ? `${text.trim() ? ' ' : ''}[${att}${files.length ? '：' + files.map((f) => f.name).join('、').slice(0, 200) : ''}]` : '') })
   setState(rt, 'running')
-  rt.input.push({ type: 'user', message: { role: 'user', content: buildContent(text, images, files) }, parent_tool_use_id: null } as SDKUserMessage)
+  let content = buildContent(text, images, files)
+  if (rt.notes?.length) {
+    // 以 system-reminder 形式放在消息最前面：Claude 能看到，历史记录和搜索里不显示
+    const reminder = { type: 'text' as const, text: `<system-reminder>\n${rt.notes.map((n) => n.text).join('\n\n')}\n</system-reminder>` }
+    content = [reminder, ...(typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content)]
+    upsertTaskMeta(rt.taskId, Object.assign({}, ...rt.notes.map((n) => n.patch ?? {})))
+    rt.notes = undefined
+  }
+  rt.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null } as SDKUserMessage)
 }
 
 // ---------- 运行时 ----------
@@ -421,6 +634,9 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
 
   const rt: Runtime = { taskId, cwd, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
+  // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
+  rt.extraDir = extraDirOf(getTaskMeta(taskId), cwd)
+  if (rt.extraDir) env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD = '1'
 
   // DeskCode 自带的工具：在客户端里展示文件
   const deskServer = sdk.createSdkMcpServer({
@@ -492,6 +708,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     canUseTool: (toolName, toolInput, o) => handleCanUse(rt, toolName, toolInput as Record<string, any>, o as any)
   }
   if (model) options.model = model
+  if (rt.extraDir) options.additionalDirectories = [rt.extraDir]
   if (resume) options.resume = taskId
   else options.sessionId = taskId
 
@@ -643,7 +860,8 @@ function onMessage(rt: Runtime, msg: any) {
     const failed = !diagnostic && (msg.is_error || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error') && msg.subtype !== 'error_during_execution'))
     upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: true })
     if (rt.pending.size === 0) setState(rt, 'idle')
-    rt.idleTimer = setTimeout(() => closeRuntime(rt.taskId), IDLE_CLOSE_MS)
+    // 这一轮进行中项目文件夹被改了名 / 项目归属或项目说明变了：稍后关掉进程，下次按新的设置继续
+    rt.idleTimer = setTimeout(() => closeRuntime(rt.taskId), rt.restartSoon ? 1500 : IDLE_CLOSE_MS)
     if (rt.interrupted || diagnostic) {
       oplog('system', 'turn.interrupted', { taskId: rt.taskId })
     } else if (failed) {
@@ -687,6 +905,20 @@ export function shutdownAll() {
     }
   }
   runtimes.clear()
+}
+
+/** 项目说明（CLAUDE.md）改了：这个项目里的任务（含子文件夹里的、移进来的）从下一条消息起按新的说明来 */
+export function reloadProjectNote(dir: string): number {
+  const k = pathKey(dir)
+  let n = 0
+  for (const rt of runtimes.values()) {
+    const c = pathKey(rt.cwd)
+    if (c === k || c.startsWith(k + '/') || (rt.extraDir && samePath(rt.extraDir, dir))) {
+      restartLater(rt)
+      n++
+    }
+  }
+  return n
 }
 
 // ---------- 审批 ----------
@@ -856,14 +1088,19 @@ export async function deleteTask(taskId: string) {
 export async function loadHistory(taskId: string): Promise<any[]> {
   const sdk = await loadSdk()
   const meta = getTaskMeta(taskId)
-  try {
-    return await sdk.getSessionMessages(taskId, meta?.cwd ? { dir: meta.cwd } : undefined)
-  } catch {
+  if (meta?.cwd) {
     try {
-      return await sdk.getSessionMessages(taskId)
+      const r = await sdk.getSessionMessages(taskId, { dir: meta.cwd })
+      if (r.length) return r
     } catch {
-      return []
+      /* 下面按会话 ID 在全部项目里找 */
     }
+  }
+  // 项目文件夹改过名：会话记录还在旧文件夹名下，按会话 ID 在全部项目里找
+  try {
+    return await sdk.getSessionMessages(taskId)
+  } catch {
+    return []
   }
 }
 

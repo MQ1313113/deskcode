@@ -13,6 +13,7 @@ import { loadShellEnv, run } from './claude'
 import { allTaskMeta, dataDir } from './store'
 import { notify, resolveRef } from './notify'
 import { oplog } from './oplog'
+import { onFolderMoved, replacePrefix } from './folders'
 import {
   fmtUptime,
   isLive,
@@ -1138,6 +1139,23 @@ export function initServices(emitter: Emit) {
     console.error('[services] 读取失败', e)
   }
   void adopt()
+  // 项目文件夹被手动改名：服务跟着项目走，运行目录换到新位置（已在运行的进程不受影响）
+  onFolderMoved((m) => {
+    let n = 0
+    for (const d of db.defs) {
+      const p = replacePrefix(d.project, m.from, m.to)
+      const c = replacePrefix(d.cwd, m.from, m.to)
+      if (p !== null) d.project = projectKey(p)
+      if (c !== null) d.cwd = c
+      if (p !== null || c !== null) n++
+    }
+    for (const b of bg.values()) {
+      const p = replacePrefix(b.project, m.from, m.to)
+      if (p !== null) b.project = projectKey(p)
+    }
+    if (n) saveDb(true)
+    changed()
+  })
 }
 
 export function logDirOf(id: string) {

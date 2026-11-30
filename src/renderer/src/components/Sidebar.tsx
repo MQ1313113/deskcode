@@ -1,14 +1,18 @@
-import { useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FolderMinus, FolderOpen, FolderPlus, History, MoreHorizontal, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SquareTerminal, Trash2, Cpu } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderInput, FolderMinus, FolderOpen, FolderOutput, FolderPlus, FolderSearch, History, MoreHorizontal, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SquareTerminal, Trash2, Cpu, X } from 'lucide-react'
 import type { TaskListItem } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
 import { baseName, cdCommand, copyText, cx, homeShort, relTime, resumeCommand } from '../utils'
-import { ContextMenu, Modal, Spinner } from './ui'
+import { ContextMenu, Modal, Spinner, type CtxItem } from './ui'
 import { VersionChip } from './Update'
 import { modKey } from './SearchPalette'
 
 type Filter = 'all' | 'active' | 'todo'
+/** 拖动任务时 dataTransfer 里的类型（和拖入文件区分开） */
+const DND_TASK = 'application/x-deskcode-task'
+/** 拖动项目（调整顺序） */
+const DND_PROJ = 'application/x-deskcode-project'
 
 function StatusMark({ t }: { t: TaskListItem }) {
   if (t.state === 'running') return <span className="st running" title="运行中"><Spinner size={12} /></span>
@@ -36,6 +40,71 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (v: string 
   )
 }
 
+/** 项目说明：编辑项目文件夹里的 CLAUDE.md */
+function ProjectNote({ cwd, name, onClose }: { cwd: string; name: string; onClose: () => void }) {
+  const toast = useStore((s) => s.toast)
+  const home = useStore((s) => s.app.home)
+  const [st, setSt] = useState<{ loading: boolean; exists?: boolean; file?: string; error?: string }>({ loading: true })
+  const [text, setText] = useState('')
+  const [orig, setOrig] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    void api.projects.readNote(cwd).then((r) => {
+      setSt({ loading: false, exists: r.exists, file: r.file, error: r.ok ? undefined : r.error })
+      setText(r.text ?? '')
+      setOrig(r.text ?? '')
+    })
+  }, [cwd])
+  const save = async () => {
+    setSaving(true)
+    const r = await api.projects.writeNote(cwd, text)
+    setSaving(false)
+    if (!r.ok) return setSt((s) => ({ ...s, error: r.error || '保存失败' }))
+    onClose()
+    toast(`已保存「${name}」的项目说明，项目里的任务从下一条消息起按新的说明执行`)
+  }
+  const blocked = st.loading || (!!st.error && st.exists !== false && !text && !orig)
+  return (
+    <Modal
+      title={`项目说明 · ${name}`}
+      width={640}
+      onClose={onClose}
+      className="note-modal"
+      footer={
+        <>
+          {st.file && <span className="note-file" title={st.file}>{homeShort(st.file, home)}{st.exists === false && '（保存后新建）'}</span>}
+          {st.exists && (
+            <button className="btn" onClick={() => void api.projects.open(st.file!)}>
+              <FolderOpen size={14} /> 用其他应用打开
+            </button>
+          )}
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn primary solid" disabled={blocked || saving || text === orig} onClick={() => void save()}>
+            {saving ? '保存中…' : '保存'}
+          </button>
+        </>
+      }
+    >
+      <p className="muted note-tip">
+        写给 Claude 的长期说明：项目背景、约定、常用命令、注意事项等。保存在项目文件夹的 <code>CLAUDE.md</code> 里。这个项目里的任务（包括从别的项目移进来的）从下一条消息起按它执行，在终端里用 <code>claude</code> 也会读取。
+      </p>
+      {st.error && <div className="note-err"><AlertTriangle size={13} /> {st.error}</div>}
+      <textarea
+        className="note-edit"
+        autoFocus
+        spellCheck={false}
+        disabled={st.loading}
+        value={text}
+        placeholder={st.loading ? '读取中…' : '例如：\n- 这是一个 React + TypeScript 项目，用 pnpm 管理依赖\n- 回答和代码注释都用中文\n- 改完代码后运行 pnpm test'}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === 's') (e.preventDefault(), !blocked && text !== orig && void save())
+        }}
+      />
+    </Modal>
+  )
+}
+
 export function Sidebar() {
   const { tasks, activeId, view, notifs, perms, app, proj } = useStore()
   const openTask = useStore((s) => s.openTask)
@@ -47,70 +116,221 @@ export function Sidebar() {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [more, setMore] = useState<Record<string, boolean>>({})
   const [showArchived, setShowArchived] = useState(false)
-  const [menu, setMenu] = useState<{ x: number; y: number; t: TaskListItem } | null>(null)
+  const [menu, setMenu] = useState<{ x: number; y: number; ts: TaskListItem[]; move?: boolean } | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
-  const [delTask, setDelTask] = useState<TaskListItem | null>(null)
+  const [delTasks, setDelTasks] = useState<TaskListItem[] | null>(null)
   const [pmenu, setPmenu] = useState<{ x: number; y: number; cwd: string } | null>(null)
   const [renamingProj, setRenamingProj] = useState<string | null>(null)
   const [rmProj, setRmProj] = useState<string | null>(null)
+  const [noteFor, setNoteFor] = useState<string | null>(null)
+  const [archAll, setArchAll] = useState<string | null>(null)
   const openProjectDialog = useStore((s) => s.openProjectDialog)
   const projName = (cwd: string) => proj.names[cwd] || baseName(cwd)
   const refresh = useStore((s) => s.refreshTasks)
   const toast = useStore((s) => s.toast)
+  const moveTasksTo = useStore((s) => s.moveTasks)
+  const relocate = useStore((s) => s.relocateProject)
+  const [dropOn, setDropOn] = useState<string | null>(null)
+  const [pdrop, setPdrop] = useState<{ cwd: string; after: boolean } | null>(null)
+  const dragging = useRef<TaskListItem[] | null>(null)
+  const pdrag = useRef<string | null>(null)
+  // 多选：⌘ / Ctrl 点选，Shift 选一段
+  const [sel, setSel] = useState<string[]>([])
+  const anchor = useRef<string | null>(null)
+  // 用户主动清空过选择（Esc / × / 批量操作完成）：之后再 ⌘ 点选就不再自动带上正在看的任务，直到换了任务
+  const noAuto = useRef(false)
+  useEffect(() => {
+    noAuto.current = false
+  }, [activeId])
+  const clearSel = () => {
+    noAuto.current = true
+    setSel([])
+  }
+  // 在分组内的子元素之间移动也会触发 dragleave：稍等一下，期间又收到 dragover 就不取消高亮
+  const leaveTimer = useRef<number | undefined>(undefined)
+  const isMissing = (cwd: string) => proj.missing.includes(cwd) || proj.mine.some((p) => p.path === cwd && p.exists === false)
+  const pinnedProj = useMemo(() => new Set(proj.pinned), [proj.pinned])
 
-  const empty = !tasks.some((t) => !proj.hidden.includes(t.cwd)) && !proj.mine.some((p) => !proj.hidden.includes(p.path))
+  // 任务列表变了：去掉已经不在的选中项
+  useEffect(() => {
+    setSel((s) => (s.length && s.some((id) => !tasks.some((t) => t.id === id)) ? s.filter((id) => tasks.some((t) => t.id === id)) : s))
+  }, [tasks])
+  useEffect(() => {
+    if (!sel.length) return
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('.modal-mask, .pop.ctx') && clearSel()
+    document.addEventListener('keydown', k)
+    return () => document.removeEventListener('keydown', k)
+  }, [sel.length])
+  const selTasks = useMemo(() => tasks.filter((t) => sel.includes(t.id)), [tasks, sel])
+
+  /** 放进另一个项目分组：只改它显示在哪个项目下，任务仍在原来的文件夹里运行 */
+  const moveTo = async (ts: TaskListItem[], group: string) => {
+    const list = ts.filter((t) => t.group !== group)
+    if (!list.length) return
+    setCollapsed((c) => ({ ...c, [group]: false }))
+    const n = await moveTasksTo(list.map((t) => t.id), group)
+    if (!n) return
+    clearSel()
+    if (list.length > 1) {
+      const back = list.every((t) => t.home === group)
+      return toast(back ? `已把 ${n} 个任务放回「${projName(group)}」` : `已把 ${n} 个任务移到「${projName(group)}」，它们仍在各自的文件夹里运行`)
+    }
+    const t = list[0]
+    const where = t.pinned ? '（它是置顶任务，仍显示在「置顶」里）' : t.archived ? '（仍在「已归档」里）' : ''
+    if (group === t.home) toast(`已放回「${projName(group)}」${where}`)
+    else if (isMissing(t.cwd)) toast(`已移到「${projName(group)}」。原文件夹「${baseName(t.cwd)}」已不在，下次发消息时会在项目文件夹里继续对话${where}`)
+    else toast(`已移到「${projName(group)}」，仍在「${baseName(t.cwd)}」文件夹里运行；从下一条消息起可以用项目的说明和文件${where}`)
+  }
+  /** 移出项目：各自回到原来所在的分组 */
+  const moveOut = async (ts: TaskListItem[]) => {
+    const homes = new Map<string, TaskListItem[]>()
+    for (const t of ts) if (t.project) homes.set(t.home, [...(homes.get(t.home) ?? []), t])
+    if (homes.size === 1) return moveTo([...homes.values()][0], [...homes.keys()][0])
+    let n = 0
+    for (const [home, list] of homes) n += await moveTasksTo(list.map((t) => t.id), home)
+    if (n) (clearSel(), toast(`已把 ${n} 个任务放回原来的项目`))
+  }
+  const patchMany = (ts: TaskListItem[], p: { pinned?: boolean; archived?: boolean }) => {
+    clearSel()
+    void api.tasks.patch(ts.map((t) => t.id), p).then(refresh)
+    if (ts.length > 1) toast(`已${p.archived === true ? '归档' : p.archived === false ? '取消归档' : p.pinned ? '置顶' : '取消置顶'} ${ts.length} 个任务`)
+  }
+
+  const empty = !tasks.some((t) => !proj.hidden.includes(t.group)) && !proj.mine.some((p) => !proj.hidden.includes(p.path))
   const strongPending = notifs.filter((n) => n.level === 'strong' && !n.handled).length
   const unreadCount = notifs.filter((n) => !n.read).length
   const badge = Math.max(strongPending, 0) || unreadCount
 
+  // 侧栏里全部项目（不受搜索 / 筛选影响）的顺序：置顶的在前；拖动排过的按你的顺序；没排过的（新建的 / 新出现的）排最前，按最近使用
+  const projOrder = useMemo(() => {
+    const hidden = new Set(proj.hidden)
+    const at = new Map<string, number>()
+    for (const p of proj.mine) if (!hidden.has(p.path)) at.set(p.path, Math.max(at.get(p.path) ?? 0, p.lastUsed))
+    for (const t of tasks) {
+      const k = t.group || t.cwd
+      if (k && !hidden.has(k)) at.set(k, Math.max(at.get(k) ?? 0, t.updatedAt))
+    }
+    const idx = new Map(proj.order.map((p, i) => [p, i]))
+    return [...at.keys()].sort((a, b) => {
+      const pa = pinnedProj.has(a)
+      if (pa !== pinnedProj.has(b)) return pa ? -1 : 1
+      const ia = idx.get(a)
+      const ib = idx.get(b)
+      if (ia === undefined || ib === undefined) return ia === ib ? at.get(b)! - at.get(a)! : ia === undefined ? -1 : 1
+      return ia - ib
+    })
+  }, [tasks, proj, pinnedProj])
+
   const { pinned, groups, archived, counts } = useMemo(() => {
     const s = q.trim().toLowerCase()
     const match = (t: TaskListItem) => {
-      if (s && !`${t.title} ${t.cwd}`.toLowerCase().includes(s)) return false
+      if (s && !`${t.title} ${t.cwd} ${projName(t.group)}`.toLowerCase().includes(s)) return false
       if (filter === 'active') return t.state === 'running' || t.state === 'waiting'
       if (filter === 'todo') return t.state === 'waiting' || t.state === 'error' || t.unread
       return true
     }
     // 从列表中移除的项目：它的任务也不在侧栏显示（重新添加即可恢复）
     const hidden = new Set(proj.hidden)
-    const visible = tasks.filter((t) => !hidden.has(t.cwd))
+    const visible = tasks.filter((t) => !hidden.has(t.group))
     const live = visible.filter((t) => !t.archived && match(t))
     const pinned = live.filter((t) => t.pinned)
     const rest = live.filter((t) => !t.pinned)
     const map = new Map<string, TaskListItem[]>()
     for (const t of rest) {
-      const k = t.cwd || '未知目录'
+      // 按所属项目分组：拖到别的项目里的任务跟着项目走，子文件夹里的任务归到上级项目，其余按它所在的文件夹
+      const k = t.group || t.cwd || '未知目录'
       if (!map.has(k)) map.set(k, [])
       map.get(k)!.push(t)
     }
-    const mineAt = new Map(proj.mine.map((p) => [p.path, p.lastUsed]))
-    const groups = [...map.entries()].map(([cwd, list]) => ({ cwd, list, latest: Math.max(mineAt.get(cwd) ?? 0, ...list.map((x) => x.updatedAt)), missing: false }))
+    const groups = [...map.entries()].map(([cwd, list]) => ({ cwd, list, missing: isMissing(cwd) }))
     // 新建 / 添加的项目即使还没有任务也显示
     if (filter === 'all') {
       for (const p of proj.mine) {
         if (map.has(p.path) || hidden.has(p.path)) continue
         if (s && !`${p.name} ${p.path}`.toLowerCase().includes(s)) continue
-        groups.push({ cwd: p.path, list: [], latest: p.lastUsed, missing: p.exists === false })
+        groups.push({ cwd: p.path, list: [], missing: isMissing(p.path) })
       }
     }
-    groups.sort((a, b) => b.latest - a.latest)
+    const rank = new Map(projOrder.map((k, i) => [k, i]))
+    groups.sort((a, b) => (rank.get(a.cwd) ?? -1) - (rank.get(b.cwd) ?? -1))
     return {
       pinned,
       groups,
       archived: visible.filter((t) => t.archived && match(t)),
       counts: { active: visible.filter((t) => !t.archived && (t.state === 'running' || t.state === 'waiting')).length, todo: visible.filter((t) => !t.archived && (t.state === 'waiting' || t.state === 'error' || t.unread)).length }
     }
-  }, [tasks, q, filter, proj])
+  }, [tasks, q, filter, proj, projOrder])
+
+  // 侧栏里看得见的任务（按显示顺序）：Shift 选一段时用
+  const shown: string[] = []
+  for (const t of pinned) shown.push(t.id)
+  for (const g of groups) if (!collapsed[g.cwd]) for (const t of g.list.slice(0, more[g.cwd] ? 999 : 8)) shown.push(t.id)
+  if (showArchived) for (const t of archived) shown.push(t.id)
+
+  const clickRow = (e: React.MouseEvent, t: TaskListItem) => {
+    if (e.metaKey || e.ctrlKey) {
+      // 第一次 ⌘ 点选时，把正在看的任务也算进来，和访达 / 资源管理器的习惯一致
+      const auto = !noAuto.current && activeId && activeId !== t.id && view === 'task' && shown.includes(activeId)
+      const base = sel.length ? sel : auto ? [activeId] : []
+      setSel(base.includes(t.id) ? base.filter((x) => x !== t.id) : [...base, t.id])
+      anchor.current = t.id
+      return
+    }
+    if (e.shiftKey) {
+      const from = anchor.current && shown.includes(anchor.current) ? anchor.current : activeId && shown.includes(activeId) ? activeId : t.id
+      const a = shown.indexOf(from)
+      const b = shown.indexOf(t.id)
+      if (a >= 0 && b >= 0) {
+        setSel(shown.slice(Math.min(a, b), Math.max(a, b) + 1))
+        anchor.current = from
+        return
+      }
+    }
+    setSel([])
+    noAuto.current = false
+    anchor.current = t.id
+    void openTask(t.id)
+  }
 
   const row = (t: TaskListItem) => {
     const on = view === 'task' && activeId === t.id
     const isRen = renaming === t.id
+    const isSel = sel.includes(t.id)
+    const gone = isMissing(t.cwd)
+    const sub = !t.project && t.home !== t.cwd && t.cwd.length > t.home.length ? t.cwd.slice(t.home.length).replace(/^[\\/]+/, '') : ''
     return (
       <div
         key={t.id}
-        className={cx('task-row', on && 'on', t.state === 'waiting' && 'waiting')}
-        onClick={() => !isRen && void openTask(t.id)}
-        onContextMenu={(e) => (e.preventDefault(), setMenu({ x: e.clientX, y: e.clientY, t }))}
+        className={cx('task-row', on && 'on', isSel && 'sel', t.state === 'waiting' && 'waiting')}
+        draggable={!isRen}
+        onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+        onDragStart={(e) => {
+          // 拖动选中的任务之一：选中的一起移动
+          const list = isSel && selTasks.length > 1 ? selTasks : [t]
+          dragging.current = list
+          e.dataTransfer.setData(DND_TASK, list.map((x) => x.id).join(','))
+          e.dataTransfer.effectAllowed = 'move'
+          if (list.length > 1) {
+            const ghost = document.createElement('div')
+            ghost.className = 'drag-ghost'
+            ghost.textContent = `${list.length} 个任务`
+            document.body.appendChild(ghost)
+            e.dataTransfer.setDragImage(ghost, 12, 12)
+            setTimeout(() => ghost.remove(), 0)
+          }
+        }}
+        onDragEnd={() => {
+          dragging.current = null
+          window.clearTimeout(leaveTimer.current)
+          setDropOn(null)
+        }}
+        onClick={(e) => !isRen && clickRow(e, t)}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          if (isSel && selTasks.length > 1) return setMenu({ x: e.clientX, y: e.clientY, ts: selTasks })
+          if (sel.length) clearSel()
+          setMenu({ x: e.clientX, y: e.clientY, ts: [t] })
+        }}
       >
         <StatusMark t={t} />
         {isRen ? (
@@ -123,6 +343,21 @@ export function Sidebar() {
           />
         ) : (
           <span className="task-title">{t.title}</span>
+        )}
+        {!isRen && gone && t.project && (
+          <span className="task-dir warn" title={`原文件夹「${baseName(t.cwd)}」已不在。下次发消息时，会在「${projName(t.group)}」的项目文件夹里继续对话\n${homeShort(t.cwd, app.home)}`}>
+            <AlertTriangle size={11} />
+          </span>
+        )}
+        {!isRen && !gone && t.project && (
+          <span className="task-dir" title={`从「${projName(t.home)}」移过来的任务，仍在「${baseName(t.cwd)}」文件夹里运行；从下一条消息起可以用这个项目的说明和文件\n${homeShort(t.cwd, app.home)}`}>
+            <Folder size={11} />
+          </span>
+        )}
+        {!isRen && !!sub && (
+          <span className="task-dir" title={`在子文件夹「${sub}」里运行\n${homeShort(t.cwd, app.home)}`}>
+            <Folder size={11} />
+          </span>
         )}
         {!isRen && (
           <>
@@ -141,23 +376,85 @@ export function Sidebar() {
     )
   }
 
-  const menuItems = (t: TaskListItem) => [
-    { value: 'rename', label: '重命名', icon: <Pencil size={14} />, onClick: () => setRenaming(t.id) },
-    { value: 'pin', label: t.pinned ? '取消置顶' : '置顶', icon: t.pinned ? <PinOff size={14} /> : <Pin size={14} />, onClick: () => void api.tasks.patch(t.id, { pinned: !t.pinned }).then(refresh) },
-    { value: 'arch', label: t.archived ? '取消归档' : '归档', icon: t.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />, onClick: () => void api.tasks.patch(t.id, { archived: !t.archived }).then(refresh) },
-    { value: 'd1', label: '', divider: true },
-    { value: 'term', label: '在终端中继续', icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.id)) },
-    { value: 'copy', label: '复制终端恢复命令', icon: <Copy size={14} />, onClick: () => (copyText(resumeCommand(app.platform, t.cwd, t.id)), toast('已复制')) },
-    { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示项目' : '在资源管理器中显示项目', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(t.cwd) },
-    { value: 'd2', label: '', divider: true },
-    { value: 'del', label: '删除任务…', icon: <Trash2 size={14} />, danger: true, onClick: () => setDelTask(t) }
-  ]
+  /** 「移到项目」子菜单：侧栏里的全部项目，再加上任务原来所在的分组 */
+  const moveItems = (ts: TaskListItem[]): CtxItem[] => {
+    const keys = [...projOrder]
+    for (const t of ts) if (t.home && !keys.includes(t.home) && !proj.hidden.includes(t.home)) keys.push(t.home)
+    const list = keys.filter((k) => !ts.every((t) => t.group === k))
+    const dup = new Map<string, number>()
+    for (const k of list) dup.set(projName(k), (dup.get(projName(k)) ?? 0) + 1)
+    if (!list.length) return [{ value: 'none', label: '没有其他项目', disabled: true }]
+    return list.map((k) => ({
+      value: k,
+      label: projName(k),
+      hint: dup.get(projName(k))! > 1 ? homeShort(k, app.home) : undefined,
+      icon: pinnedProj.has(k) ? <Pin size={13} /> : <Folder size={13} />,
+      tag: ts.length === 1 && ts[0].project && ts[0].home === k ? <span className="pop-tag">原来所在</span> : undefined,
+      onClick: () => void moveTo(ts, k)
+    }))
+  }
 
-  const projMenuItems = (cwd: string) => {
-    const mine = proj.mine.find((p) => p.path === cwd)
-    const missing = mine?.exists === false
+  /** 选中操作栏里的「移到」：直接列出项目 */
+  const moveOnlyItems = (ts: TaskListItem[]): CtxItem[] => {
+    const moved = ts.filter((t) => t.project)
     return [
-      ...(missing ? [] : [{ value: 'new', label: '在此项目新建任务', icon: <Plus size={14} />, onClick: () => openNew(cwd) }, { value: 'd0', label: '', divider: true }]),
+      { value: 'head', label: `把 ${ts.length} 个任务移到…`, disabled: true },
+      ...moveItems(ts),
+      ...(moved.length ? [{ value: 'd', label: '', divider: true }, { value: 'out', label: `移出项目（${moved.length} 个）`, hint: '各自回到原来所在的项目', icon: <FolderOutput size={14} />, onClick: () => void moveOut(moved) }] : [])
+    ]
+  }
+
+  const menuItems = (ts: TaskListItem[]): CtxItem[] => {
+    const moved = ts.filter((t) => t.project)
+    const outItem: CtxItem[] = moved.length
+      ? [
+          ts.length === 1
+            ? { value: 'out', label: `从「${projName(ts[0].group)}」移出`, hint: `回到「${projName(ts[0].home)}」`, icon: <FolderOutput size={14} />, onClick: () => void moveOut(ts) }
+            : { value: 'out', label: `移出项目（${moved.length} 个）`, hint: '各自回到原来所在的项目', icon: <FolderOutput size={14} />, onClick: () => void moveOut(moved) }
+        ]
+      : []
+    const moveItem: CtxItem = { value: 'move', label: '移到项目', icon: <FolderInput size={14} />, children: moveItems(ts) }
+    if (ts.length > 1) {
+      const allPinned = ts.every((t) => t.pinned)
+      const allArch = ts.every((t) => t.archived)
+      return [
+        { value: 'head', label: `已选 ${ts.length} 个任务`, disabled: true },
+        { value: 'd0', label: '', divider: true },
+        moveItem,
+        ...outItem,
+        { value: 'pin', label: allPinned ? '取消置顶' : '置顶', icon: allPinned ? <PinOff size={14} /> : <Pin size={14} />, onClick: () => patchMany(ts, { pinned: !allPinned }) },
+        { value: 'arch', label: allArch ? '取消归档' : '归档', icon: allArch ? <ArchiveRestore size={14} /> : <Archive size={14} />, onClick: () => patchMany(ts, { archived: !allArch }) },
+        { value: 'd2', label: '', divider: true },
+        { value: 'del', label: `删除 ${ts.length} 个任务…`, icon: <Trash2 size={14} />, danger: true, onClick: () => setDelTasks(ts) }
+      ]
+    }
+    const t = ts[0]
+    return [
+      { value: 'rename', label: '重命名', icon: <Pencil size={14} />, onClick: () => setRenaming(t.id) },
+      { value: 'pin', label: t.pinned ? '取消置顶' : '置顶', icon: t.pinned ? <PinOff size={14} /> : <Pin size={14} />, onClick: () => void api.tasks.patch(t.id, { pinned: !t.pinned }).then(refresh) },
+      { value: 'arch', label: t.archived ? '取消归档' : '归档', icon: t.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />, onClick: () => void api.tasks.patch(t.id, { archived: !t.archived }).then(refresh) },
+      moveItem,
+      ...outItem,
+      { value: 'd1', label: '', divider: true },
+      { value: 'term', label: '在终端中继续', icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.id)) },
+      { value: 'copy', label: '复制终端恢复命令', icon: <Copy size={14} />, onClick: () => (copyText(resumeCommand(app.platform, t.cwd, t.id)), toast('已复制')) },
+      { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示所在文件夹' : '在资源管理器中显示所在文件夹', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(t.cwd) },
+      { value: 'd2', label: '', divider: true },
+      { value: 'del', label: '删除任务…', icon: <Trash2 size={14} />, danger: true, onClick: () => setDelTasks([t]) }
+    ]
+  }
+
+  const projMenuItems = (cwd: string): CtxItem[] => {
+    const missing = isMissing(cwd)
+    const live = tasks.filter((t) => t.group === cwd && !t.archived).length
+    const isPin = pinnedProj.has(cwd)
+    return [
+      ...(missing ? [{ value: 'relocate', label: '找到改名后的文件夹…', icon: <FolderSearch size={14} />, onClick: () => void relocate(cwd) }, { value: 'd0', label: '', divider: true }] : []),
+      ...(missing ? [] : [{ value: 'new', label: '在此项目新建任务', icon: <Plus size={14} />, onClick: () => openNew(cwd) }]),
+      { value: 'pin', label: isPin ? '取消置顶项目' : '置顶项目', icon: isPin ? <PinOff size={14} /> : <Pin size={14} />, onClick: () => void useStore.getState().pinProject(cwd, !isPin) },
+      ...(missing ? [] : [{ value: 'note', label: '项目说明（CLAUDE.md）…', icon: <FileText size={14} />, onClick: () => setNoteFor(cwd) }]),
+      ...(live ? [{ value: 'archall', label: '归档全部任务…', icon: <Archive size={14} />, onClick: () => setArchAll(cwd) }] : []),
+      { value: 'd1', label: '', divider: true },
       ...(missing
         ? []
         : [
@@ -165,13 +462,27 @@ export function Sidebar() {
             { value: 'term', label: '在终端中打开', icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(cdCommand(app.platform, cwd)) }
           ]),
       { value: 'copy', label: '复制路径', icon: <Copy size={14} />, onClick: () => (copyText(cwd), toast('已复制路径')) },
-      { value: 'd1', label: '', divider: true },
+      { value: 'd2', label: '', divider: true },
       { value: 'rename', label: '重命名…', icon: <Pencil size={14} />, onClick: () => setRenamingProj(cwd) },
       { value: 'remove', label: '从列表中移除…', icon: <FolderMinus size={14} />, danger: true, onClick: () => setRmProj(cwd) }
     ]
   }
-  const rmTasks = rmProj ? tasks.filter((t) => t.cwd === rmProj) : []
+  const rmTasks = rmProj ? tasks.filter((t) => t.group === rmProj) : []
+  // 从别的项目移进来的任务：移除后回到原来的项目，不跟着隐藏
+  const rmBack = rmTasks.filter((t) => t.project === rmProj).length
   const rmBusy = rmTasks.filter((t) => t.state === 'running' || t.state === 'waiting').length
+  const archList = archAll ? tasks.filter((t) => t.group === archAll && !t.archived) : []
+  const archBusy = archList.filter((t) => t.state === 'running' || t.state === 'waiting').length
+
+  /** 拖动项目调整顺序：把 from 放到 to 的前面 / 后面 */
+  const reorder = (from: string, to: string, after: boolean) => {
+    const list = projOrder.filter((k) => k !== from)
+    const i = list.indexOf(to)
+    if (i < 0) return
+    list.splice(after ? i + 1 : i, 0, from)
+    if (list.join('\n') === projOrder.join('\n')) return
+    void useStore.getState().reorderProjects(list)
+  }
 
   // 侧栏宽度拖拽
   const width = useStore((s) => s.settings.sidebarWidth)
@@ -194,6 +505,8 @@ export function Sidebar() {
     document.addEventListener('mouseup', up)
   }
 
+  const selAllArch = selTasks.length > 0 && selTasks.every((t) => t.archived)
+
   return (
     <aside className="sidebar" style={{ width: w ?? width }}>
       <div className="sidebar-top drag" />
@@ -215,11 +528,36 @@ export function Sidebar() {
           />
           <button className="kbd" title="在全部历史记录中搜索" onClick={() => useStore.getState().openSearch(q.trim())}>{modKey()}K</button>
         </div>
-        <div className="filters">
-          <button className={cx(filter === 'all' && 'on')} onClick={() => setFilter('all')}>全部</button>
-          <button className={cx(filter === 'active' && 'on')} onClick={() => setFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
-          <button className={cx(filter === 'todo' && 'on')} onClick={() => setFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
-        </div>
+        {sel.length > 0 ? (
+          <div className="sel-bar">
+            <span className="sel-count">已选 {sel.length} 个</span>
+            <button
+              className="sel-btn"
+              title="移到项目"
+              onClick={(e) => {
+                const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+                setMenu({ x: r.left, y: r.bottom + 4, ts: selTasks, move: true })
+              }}
+            >
+              <FolderInput size={13} /> 移到
+            </button>
+            <button className="sel-btn" title={selAllArch ? '取消归档' : '归档'} onClick={() => patchMany(selTasks, { archived: !selAllArch })}>
+              {selAllArch ? <ArchiveRestore size={13} /> : <Archive size={13} />} {selAllArch ? '取消归档' : '归档'}
+            </button>
+            <button className="sel-btn danger" title="删除" onClick={() => setDelTasks(selTasks)}>
+              <Trash2 size={13} />
+            </button>
+            <button className="icon-btn sm" title="取消选择（Esc）" onClick={clearSel}>
+              <X size={13} />
+            </button>
+          </div>
+        ) : (
+          <div className="filters">
+            <button className={cx(filter === 'all' && 'on')} onClick={() => setFilter('all')}>全部</button>
+            <button className={cx(filter === 'active' && 'on')} onClick={() => setFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
+            <button className={cx(filter === 'todo' && 'on')} onClick={() => setFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
+          </div>
+        )}
       </div>
 
       <div className="task-scroll">
@@ -246,13 +584,70 @@ export function Sidebar() {
           const isCol = collapsed[g.cwd]
           const lim = more[g.cwd] ? 999 : 8
           const isRen = renamingProj === g.cwd
+          const isPin = pinnedProj.has(g.cwd)
           return (
-            <div className="group" key={g.cwd}>
+            <div
+              className={cx('group', dropOn === g.cwd && 'drop-on', pdrop?.cwd === g.cwd && (pdrop.after ? 'drop-after' : 'drop-before'))}
+              key={g.cwd}
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes(DND_PROJ)) {
+                  const from = pdrag.current
+                  // 置顶的和没置顶的各排各的
+                  if (!from || from === g.cwd || pinnedProj.has(from) !== isPin) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  const r = e.currentTarget.getBoundingClientRect()
+                  const after = e.clientY > r.top + r.height / 2
+                  if (pdrop?.cwd !== g.cwd || pdrop.after !== after) setPdrop({ cwd: g.cwd, after })
+                  return
+                }
+                if (!e.dataTransfer.types.includes(DND_TASK) || (dragging.current ?? []).every((t) => t.group === g.cwd)) return
+                e.preventDefault()
+                e.dataTransfer.dropEffect = 'move'
+                window.clearTimeout(leaveTimer.current)
+                if (dropOn !== g.cwd) setDropOn(g.cwd)
+              }}
+              onDragLeave={(e) => {
+                if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) return
+                window.clearTimeout(leaveTimer.current)
+                leaveTimer.current = window.setTimeout(() => {
+                  setDropOn((d) => (d === g.cwd ? null : d))
+                  setPdrop((d) => (d?.cwd === g.cwd ? null : d))
+                }, 120)
+              }}
+              onDrop={(e) => {
+                window.clearTimeout(leaveTimer.current)
+                if (e.dataTransfer.types.includes(DND_PROJ)) {
+                  const from = pdrag.current
+                  const at = pdrop
+                  setPdrop(null)
+                  if (!from || !at || at.cwd !== g.cwd) return
+                  e.preventDefault()
+                  return reorder(from, g.cwd, at.after)
+                }
+                const ids = e.dataTransfer.getData(DND_TASK).split(',').filter(Boolean)
+                const ts = dragging.current ?? tasks.filter((x) => ids.includes(x.id))
+                setDropOn(null)
+                if (!ts.length) return
+                e.preventDefault()
+                void moveTo(ts, g.cwd)
+              }}
+            >
               <div
                 className={cx('group-head', pmenu?.cwd === g.cwd && 'menu-on')}
+                draggable={!isRen}
+                onDragStart={(e) => {
+                  pdrag.current = g.cwd
+                  e.dataTransfer.setData(DND_PROJ, g.cwd)
+                  e.dataTransfer.effectAllowed = 'move'
+                }}
+                onDragEnd={() => {
+                  pdrag.current = null
+                  setPdrop(null)
+                }}
                 onClick={() => !isRen && setCollapsed((c) => ({ ...c, [g.cwd]: !c[g.cwd] }))}
                 onContextMenu={(e) => (e.preventDefault(), setPmenu({ x: e.clientX, y: e.clientY, cwd: g.cwd }))}
-                title={homeShort(g.cwd, app.home)}
+                title={`${homeShort(g.cwd, app.home)}\n拖动可调整项目顺序`}
               >
                 {isCol ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 {isRen ? (
@@ -266,7 +661,16 @@ export function Sidebar() {
                 ) : (
                   <span className="group-name">{projName(g.cwd)}</span>
                 )}
-                {g.missing && <AlertTriangle size={12} className="group-warn" />}
+                {!isRen && isPin && (
+                  <span className="group-pin" title="置顶的项目">
+                    <Pin size={11} />
+                  </span>
+                )}
+                {g.missing && (
+                  <span className="group-warn" title="文件夹不见了（可能在访达 / 资源管理器里被改名、移动或删除）。可在项目菜单里「找到改名后的文件夹…」">
+                    <AlertTriangle size={12} />
+                  </span>
+                )}
                 {!isRen && g.list.length > 0 && <span className="group-count">{g.list.length}</span>}
                 {!isRen && (
                   <>
@@ -292,7 +696,9 @@ export function Sidebar() {
               {!isCol && g.list.slice(0, lim).map(row)}
               {!isCol && g.list.length === 0 &&
                 (g.missing ? (
-                  <button className="proj-empty warn" onClick={() => setRmProj(g.cwd)}>文件夹已不存在 · <b>从列表中移除</b></button>
+                  <div className="proj-empty warn">
+                    文件夹不见了 · <b role="button" onClick={() => void relocate(g.cwd)}>找到改名后的文件夹</b> · <b role="button" onClick={() => setRmProj(g.cwd)}>移除</b>
+                  </div>
                 ) : (
                   <button className={cx('proj-empty', view === 'new' && useStore.getState().draft.cwd === g.cwd && 'on')} onClick={() => openNew(g.cwd)}>
                     还没有任务 · <b>新建任务</b>
@@ -346,8 +752,37 @@ export function Sidebar() {
       </div>
       <div className="resizer" onMouseDown={startDrag} />
 
-      {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu.t)} onClose={() => setMenu(null)} />}
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.move ? moveOnlyItems(menu.ts) : menuItems(menu.ts)} onClose={() => setMenu(null)} />}
       {pmenu && <ContextMenu x={pmenu.x} y={pmenu.y} items={projMenuItems(pmenu.cwd)} onClose={() => setPmenu(null)} />}
+      {noteFor && <ProjectNote cwd={noteFor} name={projName(noteFor)} onClose={() => setNoteFor(null)} />}
+      {archAll && (
+        <Modal
+          title={`归档「${projName(archAll)}」的全部任务`}
+          width={440}
+          onClose={() => setArchAll(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setArchAll(null)}>取消</button>
+              <button
+                className="btn primary solid"
+                onClick={() => {
+                  const list = archList
+                  setArchAll(null)
+                  void api.tasks.patch(list.map((t) => t.id), { archived: true }).then(refresh)
+                  toast(`已归档 ${list.length} 个任务`)
+                }}
+              >
+                归档 {archList.length} 个任务
+              </button>
+            </>
+          }
+        >
+          <p>
+            这个项目里的 {archList.length} 个任务会移到侧栏底部的「已归档」。对话记录都会保留，随时可以取消归档；项目本身仍留在列表里。
+            {archBusy > 0 && <>其中 {archBusy} 个正在运行或等待你确认，归档后会继续运行。</>}
+          </p>
+        </Modal>
+      )}
       {rmProj && (
         <Modal
           title={rmBusy ? '暂时不能移除' : `从列表中移除「${projName(rmProj)}」`}
@@ -378,25 +813,47 @@ export function Sidebar() {
           ) : (
             <>
               <div className="trust-path">{homeShort(rmProj, app.home)}</div>
-              <p>只是不在 DeskCode 里显示，<b>不会删除</b>磁盘上的文件夹和文件，也不会删除 Claude 的会话记录。{rmTasks.length > 0 && <>这个项目下的 {rmTasks.length} 个任务会一起隐藏。</>}</p>
-              <p className="muted">以后在「新建项目 → 使用已有文件夹」里重新选择这个文件夹，或在它里面开始新任务，就会全部恢复。</p>
+              <p>
+                只是不在 DeskCode 里显示，<b>不会删除</b>磁盘上的文件夹和文件，也不会删除 Claude 的会话记录。
+                {rmTasks.length - rmBack > 0 && <>这个项目下的 {rmTasks.length - rmBack} 个任务会一起隐藏。</>}
+                {rmBack > 0 && <>从其他项目移进来的 {rmBack} 个任务会回到原来的项目。</>}
+              </p>
+              <p className="muted">以后在「新建项目 → 使用已有文件夹」里重新选择这个文件夹，或在它里面开始新任务，这个项目{rmTasks.length - rmBack > 0 ? '和它的任务' : ''}就会恢复显示。</p>
             </>
           )}
         </Modal>
       )}
-      {delTask && (
+      {delTasks && (
         <Modal
-          title="删除任务"
+          title={delTasks.length > 1 ? `删除 ${delTasks.length} 个任务` : '删除任务'}
           width={420}
-          onClose={() => setDelTask(null)}
+          onClose={() => setDelTasks(null)}
           footer={
             <>
-              <button className="btn" onClick={() => setDelTask(null)}>取消</button>
-              <button className="btn danger solid" onClick={() => { const id = delTask.id; setDelTask(null); void api.tasks.delete(id).then(() => { if (useStore.getState().activeId === id) openNew(); void refresh() }) }}>删除</button>
+              <button className="btn" onClick={() => setDelTasks(null)}>取消</button>
+              <button
+                className="btn danger solid"
+                onClick={() => {
+                  const ids = delTasks.map((t) => t.id)
+                  setDelTasks(null)
+                  clearSel()
+                  void api.tasks.delete(ids).then(() => {
+                    if (ids.includes(useStore.getState().activeId ?? '')) openNew()
+                    void refresh()
+                  })
+                }}
+              >
+                删除
+              </button>
             </>
           }
         >
-          <p>将永久删除「{delTask.title}」的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl），终端里的 <code>claude --resume</code> 也将无法再恢复它。此操作不可撤销。</p>
+          {delTasks.length > 1 ? (
+            <p>将永久删除选中的 {delTasks.length} 个任务的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl），终端里的 <code>claude --resume</code> 也将无法再恢复它们。此操作不可撤销。</p>
+          ) : (
+            <p>将永久删除「{delTasks[0].title}」的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl），终端里的 <code>claude --resume</code> 也将无法再恢复它。此操作不可撤销。</p>
+          )}
+          {delTasks.some((t) => t.state === 'running' || t.state === 'waiting') && <p className="muted">其中有正在运行的任务，删除时会先停止它。</p>}
         </Modal>
       )}
     </aside>

@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron'
-import { join, basename } from 'node:path'
+import { join, basename, dirname } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import * as store from './store'
@@ -15,6 +15,7 @@ import * as services from './services'
 import { detectServices } from './detect'
 import { listModels, initModels } from './models'
 import * as projects from './projects'
+import * as folders from './folders'
 import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
 import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, PermissionDecision, PermissionMode, ProjectInfo, SearchQuery, Settings, ShareTarget } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
@@ -279,12 +280,15 @@ function registerIpc() {
   h('tasks:setMode', (id: string, m: PermissionMode) => engine.setPermissionMode(id, m))
   h('tasks:setModel', (id: string, m: string) => engine.setModel(id, m))
   h('tasks:rename', (id: string, t: string) => engine.renameTask(id, t))
-  h('tasks:patch', (id: string, p: any) => {
-    engine.patchTask(id, p)
+  // 拖到其他项目分组（只改归属，不动工作文件夹和会话记录）
+  h('tasks:runDir', (id: string) => engine.runDirOf(id))
+  h('tasks:move', (ids: string | string[], project: string) => engine.moveTasks(Array.isArray(ids) ? ids : [ids], project, projects.displayName))
+  h('tasks:patch', async (ids: string | string[], p: any) => {
+    await engine.patchTasks(Array.isArray(ids) ? ids : [ids], p)
     emit('tasks:changed', null)
   })
-  h('tasks:delete', async (id: string) => {
-    await engine.deleteTask(id)
+  h('tasks:delete', async (ids: string | string[]) => {
+    for (const id of new Set(Array.isArray(ids) ? ids : [ids])) if (typeof id === 'string' && id) await engine.deleteTask(id)
     emit('tasks:changed', null)
   })
   h('tasks:pending', () => engine.pendingPermissions())
@@ -318,6 +322,23 @@ function registerIpc() {
   h('projects:create', (inp: CreateProjectInput) => projects.createProject(inp))
   h('projects:remove', (p: string) => projects.removeProject(p))
   h('projects:rename', (p: string, name: string) => projects.renameProject(p, name))
+  h('projects:pin', (p: string, on: boolean) => projects.pinProject(p, on))
+  h('projects:reorder', (list: string[]) => projects.reorderProjects(list))
+  // 项目说明：项目文件夹里的 CLAUDE.md
+  h('projects:readNote', (p: string) => projects.readNote(p))
+  h('projects:writeNote', (p: string, text: string) => projects.writeNote(p, text))
+  // 文件夹被手动改名、又没能自动认出（例如连上级文件夹一起改了）：让用户指出改名后的文件夹
+  h('projects:relocate', async (from: string) => {
+    const par = dirname(from)
+    const r = await dialog.showOpenDialog(win!, {
+      title: `找到「${basename(from) || from}」改名后的文件夹`,
+      buttonLabel: '就是这个',
+      defaultPath: par && existsSync(par) ? par : homedir(),
+      properties: ['openDirectory']
+    })
+    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true }
+    return projects.relocateProject(from, r.filePaths[0])
+  })
   h('projects:pick', async () => {
     const r = await dialog.showOpenDialog(win!, { title: '选择工作目录', properties: ['openDirectory', 'createDirectory'] })
     return r.canceled ? null : r.filePaths[0]
@@ -363,25 +384,34 @@ function registerIpc() {
   })
 
   // 文件预览 / 文件操作 / 分享
-  h('files:stat', (paths: string[]) => files.statFiles(paths))
-  h('files:preview', (p: string) => files.readPreview(p))
-  h('files:htmlUrl', (p: string, root?: string) => files.htmlPreviewUrl(p, root))
-  h('files:thumb', (p: string, w?: number, hgt?: number) => files.thumbOf(p, w, hgt))
+  h('files:stat', async (paths: string[]) => {
+    // 文件夹改过名的旧路径：按新位置查，结果里仍用原路径（渲染端按原路径对应）
+    const real = (paths ?? []).map(folders.resolveFile)
+    const r: any[] = await files.statFiles(real)
+    return r.map((x, i) => (x && typeof x === 'object' && real[i] !== paths[i] ? { ...x, path: paths[i] } : x))
+  })
+  h('files:preview', (p: string) => files.readPreview(folders.resolveFile(p)))
+  h('files:htmlUrl', (p: string, root?: string) => files.htmlPreviewUrl(folders.resolveFile(p), root && folders.resolveFile(root)))
+  h('files:thumb', (p: string, w?: number, hgt?: number) => files.thumbOf(folders.resolveFile(p), w, hgt))
   h('files:open', async (p: string, taskId?: string) => {
+    p = folders.resolveFile(p)
     const err = await files.openWithDefault(p)
     oplog('user', 'file.open', { taskId, detail: p + (err ? ` · ${err}` : '') })
     return err
   })
   h('files:reveal', (p: string, taskId?: string) => {
+    p = folders.resolveFile(p)
     files.reveal(p)
     oplog('user', 'file.reveal', { taskId, detail: p })
   })
   h('files:saveAs', async (paths: string[], taskId?: string) => {
+    paths = paths.map(folders.resolveFile)
     const r = await files.saveAs(win, paths)
     if (r.ok) oplog('user', 'file.saveAs', { taskId, detail: `${paths.length > 1 ? `${paths.length} 个文件` : paths[0]} → ${r.dest}` })
     return r
   })
   h('files:zipSave', async (paths: string[], taskId?: string) => {
+    paths = paths.map(folders.resolveFile)
     try {
       const zip = await files.zipFiles(paths)
       const r = await files.saveAs(win, [zip])
@@ -392,11 +422,13 @@ function registerIpc() {
     }
   })
   h('files:copy', async (paths: string[], taskId?: string) => {
+    paths = paths.map(folders.resolveFile)
     const r = await files.copyFilesToClipboard(paths)
     oplog('user', 'file.copy', { taskId, detail: `${paths.join(', ')} · ${r}` })
     return r
   })
   h('files:share', async (paths: string[], target: ShareTarget, taskId?: string) => {
+    paths = paths.map(folders.resolveFile)
     const r = await files.share(win, paths, target)
     oplog('user', `file.share.${target}`, { taskId, detail: `${paths.join(', ')}${r.ok ? '' : ' · ' + (r.error || '失败')}` })
     return r
@@ -544,6 +576,21 @@ if (!gotLock) {
     services.initServices(emit)
     initUpdater({ emit, getWin: () => win })
     initSearch(emit)
+    // 项目文件夹在访达 / 资源管理器里被改名：通知界面刷新左侧列表
+    folders.onFolderMoved((m, how) => {
+      emit('projects:moved', { from: m.from, to: m.to, name: projects.displayName(m.to), manual: how === 'manual' })
+      emit('tasks:changed', null)
+    })
+    // 项目文件夹不见了（或又回来了）：刷新侧栏提示，不用等窗口重新获得焦点
+    folders.onMissingChanged(() => emit('projects:changed', null))
+    // 窗口在前台时每 5 秒、在后台时每 30 秒看一眼项目文件夹还在不在（只 stat，开销很小）
+    let lastSync = 0
+    setInterval(() => {
+      const fg = !!win && !win.isDestroyed() && win.isFocused()
+      if (Date.now() - lastSync < (fg ? 4_500 : 29_500)) return
+      lastSync = Date.now()
+      folders.syncFolders()
+    }, 5_000).unref?.()
     registerIpc()
     buildMenu()
     createWindow()

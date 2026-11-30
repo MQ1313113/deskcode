@@ -2,6 +2,7 @@ import { app, safeStorage } from 'electron'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { DEFAULT_SETTINGS, type AppNotification, type OutputFile, type Settings, type TaskMeta } from '@shared/types'
+import { normalize } from '@shared/files'
 
 function dataDir(): string {
   const dir = join(app.getPath('userData'), 'data')
@@ -67,6 +68,19 @@ interface ProjectsData {
   names: Record<string, string>
   /** 上次新建项目的存放位置 */
   lastParent: string
+  /** 项目文件夹的磁盘身份（设备号:文件编号:创建时间），用来认出在访达 / 资源管理器里被改名的文件夹 */
+  ids: Record<string, string>
+  /** 认出的文件夹改名（按时间先后）：at 之前在 from 里开始的会话都归到 to */
+  moved: FolderMove[]
+  /** 置顶的项目 */
+  pinned: string[]
+  /** 用户拖动排出的项目顺序 */
+  order: string[]
+}
+export interface FolderMove {
+  from: string
+  to: string
+  at: number
 }
 let projectsFile: JsonFile<ProjectsData>
 let notifFile: JsonFile<AppNotification[]>
@@ -75,7 +89,7 @@ let outputsFile: JsonFile<Record<string, OutputFile[]>>
 export function initStore() {
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
-  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '' })
+  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [] })
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
 }
@@ -186,10 +200,14 @@ export function addProject(path: string, opts: { created?: boolean; name?: strin
   const d = projectsFile.data
   const wasHidden = d.hidden.includes(path)
   const already = d.mine.some((p) => p.path === path) && !wasHidden
-  d.hidden = d.hidden.filter((p) => p !== path)
+  // 移除项目时，它子文件夹里任务所在的文件夹也一起隐藏了：重新添加时一并恢复（单独添加过的子项目保持原样）
+  const under = (p: string) => p.length > path.length && (p.startsWith(path + '/') || p.startsWith(path + '\\'))
+  d.hidden = d.hidden.filter((p) => p !== path && !(wasHidden && under(p) && !d.mine.some((m) => m.path === p)))
   const mine = d.mine.find((p) => p.path === path)
   if (!mine) d.mine.unshift({ path, addedAt: Date.now(), ...(opts.created ? { created: true } : {}) })
   else if (opts.created) Object.assign(mine, { created: true, addedAt: Date.now() }) // 原文件夹被删后又在同一位置新建
+  // 新建 / 新添加的项目排在最前面（不在手动顺序里的项目排最前）
+  if (!already) d.order = d.order.filter((p) => p !== path)
   if (opts.name !== undefined) setName(path, opts.name)
   d.recent = [{ path, lastUsed: Date.now() }, ...d.recent.filter((p) => p.path !== path)].slice(0, 40)
   projectsFile.save()
@@ -205,7 +223,32 @@ export function removeProject(path: string) {
   const d = projectsFile.data
   d.mine = d.mine.filter((p) => p.path !== path)
   d.recent = d.recent.filter((p) => p.path !== path)
+  d.pinned = d.pinned.filter((p) => p !== path)
+  d.order = d.order.filter((p) => p !== path)
   if (!d.hidden.includes(path)) d.hidden.push(path)
+  projectsFile.save()
+}
+/** 子文件夹里的任务归到上级项目：移除上级项目时，这些子文件夹也一起不再显示 */
+export function hideFolders(paths: string[]) {
+  const d = projectsFile.data
+  let changed = false
+  for (const p of paths) {
+    if (d.hidden.includes(p)) continue
+    d.hidden.push(p)
+    changed = true
+  }
+  if (changed) projectsFile.save()
+}
+export const pinnedProjects = (): string[] => projectsFile.data.pinned
+export const projectOrder = (): string[] => projectsFile.data.order
+export function setProjectPinned(path: string, on: boolean) {
+  const d = projectsFile.data
+  d.pinned = d.pinned.filter((p) => p !== path)
+  if (on) d.pinned.push(path)
+  projectsFile.save()
+}
+export function setProjectOrder(list: string[]) {
+  projectsFile.data.order = [...new Set(list)].slice(0, 500)
   projectsFile.save()
 }
 function setName(path: string, name: string) {
@@ -226,6 +269,78 @@ export function trustPath(path: string) {
     projectsFile.data.trusted.push(path)
     projectsFile.save()
   }
+}
+
+// ---------- 文件夹改名 ----------
+export const folderIds = (): Record<string, string> => projectsFile.data.ids
+export const folderMoves = (): FolderMove[] => projectsFile.data.moved
+export function setFolderId(path: string, id: string) {
+  const ids = projectsFile.data.ids
+  if (ids[path] === id) return
+  delete ids[path]
+  ids[path] = id
+  const keys = Object.keys(ids)
+  if (keys.length > 400) for (const k of keys.slice(0, keys.length - 400)) delete ids[k]
+  projectsFile.save()
+}
+const attachKey = (p: string) => {
+  const n = normalize(p).replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' || /^[A-Za-z]:/.test(n) ? n.toLowerCase() : n
+}
+/**
+ * 文件夹 from 被改名为 to：把 DeskCode 自己记的项目数据一起迁过去。
+ * map：from（含子文件夹）下的路径换成 to 下对应的路径；不在 from 下的返回 null。
+ */
+export function applyFolderMove(from: string, to: string, map: (p: string) => string | null, keepTrust: boolean) {
+  const d = projectsFile.data
+  const m = (p: string) => map(p) ?? p
+  const uniq = <T>(list: T[], key: (x: T) => string) => {
+    const seen = new Set<string>()
+    return list.filter((x) => (seen.has(key(x)) ? false : (seen.add(key(x)), true)))
+  }
+  d.mine = uniq(d.mine.map((p) => ({ ...p, path: m(p.path) })), (p) => p.path)
+  d.recent = uniq(d.recent.map((p) => ({ ...p, path: m(p.path) })), (p) => p.path)
+  d.trusted = [...new Set(d.trusted.map(m))]
+  if (keepTrust && !d.trusted.includes(to)) d.trusted.push(to)
+  d.hidden = [...new Set(d.hidden.map(m))]
+  d.pinned = [...new Set(d.pinned.map(m))]
+  d.order = [...new Set(d.order.map(m))]
+  const names: Record<string, string> = {}
+  for (const [k, v] of Object.entries(d.names)) {
+    const n = map(k)
+    // 项目名称和文件夹名称各管各的：自定义过名称的项目保留名称，没自定义过的跟着显示新文件夹名
+    names[n ?? k] = v
+  }
+  d.names = names
+  if (d.lastParent) d.lastParent = m(d.lastParent)
+  const ids: Record<string, string> = {}
+  for (const [k, v] of Object.entries(d.ids)) ids[m(k)] = v
+  d.ids = ids
+  d.moved = [...d.moved, { from, to, at: Date.now() }].slice(-200)
+  projectsFile.save(true)
+
+  for (const meta of Object.values(tasksFile.data)) {
+    if (meta.cwd) meta.cwd = m(meta.cwd)
+    if (meta.project) meta.project = m(meta.project)
+    if (meta.attached?.length) meta.attached = meta.attached.map((k) => {
+      const dir = k.endsWith('/')
+      const n = map(dir ? k.slice(0, -1) : k)
+      return n === null ? k : attachKey(n) + (dir ? '/' : '')
+    })
+  }
+  tasksFile.save(true)
+
+  let outChanged = false
+  for (const list of Object.values(outputsFile.data)) {
+    for (const f of list) {
+      const n = map(f.path)
+      if (n !== null) {
+        f.path = n
+        outChanged = true
+      }
+    }
+  }
+  if (outChanged) outputsFile.save(true)
 }
 
 // ---------- 站内信 ----------

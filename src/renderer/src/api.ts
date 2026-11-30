@@ -44,6 +44,8 @@ export interface Events {
   'task:state': { taskId: string; state: TaskState; pendingCount: number }
   'task:init': { taskId: string; model?: string; tools?: string[]; permissionMode?: string; commands: SlashCommandInfo[]; mcp?: any[] }
   'tasks:changed': null
+  'projects:moved': { from: string; to: string; name: string; manual?: boolean }
+  'projects:changed': null
   'perm:request': PermissionRequestInfo
   'perm:resolved': { taskId: string; requestId: string }
   'notify:new': AppNotification
@@ -93,13 +95,18 @@ export interface Api {
     list(): Promise<TaskListItem[]>
     create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string }): Promise<{ ok: true; task: TaskListItem } | { ok: false; error: string }>
     send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
+    /** 下一条消息会在哪个文件夹里运行；原文件夹已不在、也没法在项目文件夹里继续时为 null */
+    runDir(id: string): Promise<string | null>
     interrupt(id: string): Promise<void>
     history(id: string): Promise<any[]>
     setMode(id: string, m: PermissionMode): Promise<void>
     setModel(id: string, m: string): Promise<void>
     rename(id: string, t: string): Promise<void>
-    patch(id: string, p: Partial<Pick<TaskMeta, 'pinned' | 'archived' | 'unread'>>): Promise<void>
-    delete(id: string): Promise<void>
+    /** 置顶 / 归档 / 已读：可一次传多个任务 */
+    patch(id: string | string[], p: Partial<Pick<TaskMeta, 'pinned' | 'archived' | 'unread'>>): Promise<void>
+    /** 放进另一个项目分组（任务仍在原来的文件夹里运行）：可一次传多个任务 */
+    move(id: string | string[], project: string): Promise<{ ok: boolean; moved?: number; error?: string }>
+    delete(id: string | string[]): Promise<void>
     pending(): Promise<PermissionRequestInfo[]>
     commands(): Promise<SlashCommandInfo[]>
   }
@@ -115,6 +122,14 @@ export interface Api {
     create(inp: CreateProjectInput): Promise<CreateProjectResult>
     remove(p: string): Promise<boolean>
     rename(p: string, name: string): Promise<boolean>
+    pin(p: string, on: boolean): Promise<boolean>
+    /** 拖动后侧栏里全部项目的新顺序 */
+    reorder(list: string[]): Promise<boolean>
+    /** 项目说明：项目文件夹里的 CLAUDE.md */
+    readNote(p: string): Promise<{ ok: boolean; file?: string; exists?: boolean; text?: string; error?: string }>
+    writeNote(p: string, text: string): Promise<{ ok: boolean; file?: string; reloaded?: number; error?: string }>
+    /** 文件夹被手动改名后，让用户指出改名后的文件夹 */
+    relocate(from: string): Promise<{ ok: boolean; canceled?: boolean; path?: string; name?: string; error?: string }>
     pick(): Promise<string | null>
     isTrusted(p: string): Promise<boolean>
     trust(p: string): Promise<boolean>

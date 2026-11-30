@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, parse as parsePath, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { baseNameOf, dirNameOf, extOf, kindOf, mimeOf } from '@shared/files'
+import { resolveFile } from './folders'
 import type { FileStat, PreviewData, SheetData, ShareTarget } from '@shared/types'
 
 // ---------------- dcfile:// 协议 ----------------
@@ -42,7 +43,7 @@ function localPathFromUrl(u: URL): string | null {
   }
   if (u.hostname === 'local') {
     if (process.platform === 'win32') p = p.replace(/^\/([A-Za-z]:)/, '$1')
-    return p
+    return resolveFile(p) // 历史里的旧路径：项目文件夹改过名就到新位置找
   }
   const root = htmlRoots.get(u.hostname)
   if (!root) return null

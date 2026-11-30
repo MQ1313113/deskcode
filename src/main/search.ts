@@ -9,6 +9,7 @@ import { extractAttachments } from '@shared/attachments'
 import type { SearchHit, SearchKind, SearchQuery, SearchResult } from '@shared/types'
 import { loadShellEnv } from './claude'
 import { dataDir } from './store'
+import { mapMoved } from './folders'
 
 interface Entry {
   k: 'u' | 'a' | 'c' | 'f'
@@ -262,12 +263,14 @@ export async function search(q: SearchQuery): Promise<SearchResult> {
   if (tokens.length) {
     const want = q.kind && q.kind !== 'all' ? q.kind : null
     for (const s of sessions) {
-      if (q.cwd && s.cwd !== q.cwd) continue
+      // 项目文件夹改过名：改名前的会话算在新文件夹下
+      const cwd = mapMoved(s.cwd, s.e.find((x) => x.ts)?.ts)
+      if (q.cwd && cwd !== q.cwd) continue
       if (q.since && s.ts && s.ts < q.since) continue
-      const tl = `${s.title} ${s.first} ${baseNameOf(s.cwd)}`.toLowerCase()
+      const tl = `${s.title} ${s.first} ${baseNameOf(cwd)}`.toLowerCase()
       if (tokens.every((t) => tl.includes(t))) {
         counts.task++
-        if (!want || want === 'task') hits.push({ kind: 'task', sid: s.sid, cwd: s.cwd, title: s.title, ts: s.ts, snippet: s.last || s.first, count: s.n })
+        if (!want || want === 'task') hits.push({ kind: 'task', sid: s.sid, cwd, title: s.title, ts: s.ts, snippet: s.last || s.first, count: s.n })
       }
       let low = lower.get(s.sid)
       if (!low) {
@@ -286,7 +289,7 @@ export async function search(q: SearchQuery): Promise<SearchResult> {
         }
         counts[en.k]++
         if (want && want !== en.k) continue
-        hits.push({ kind: en.k, sid: s.sid, cwd: s.cwd, title: s.title, ts: en.ts || s.ts, snippet: en.k === 'f' ? en.t : snippet(en.t, lt, tokens[0]), id: en.id, path: en.k === 'f' ? en.t : undefined, op: en.op })
+        hits.push({ kind: en.k, sid: s.sid, cwd, title: s.title, ts: en.ts || s.ts, snippet: en.k === 'f' ? en.t : snippet(en.t, lt, tokens[0]), id: en.id, path: en.k === 'f' ? en.t : undefined, op: en.op })
       }
     }
   }

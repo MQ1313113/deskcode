@@ -71,9 +71,21 @@ export interface TaskMeta {
   lastError?: string
   /** 用户随消息附上过的文件 / 文件夹（规范化路径，文件夹以 / 结尾），Claude 读取它们时不再询问 */
   attached?: string[]
+  /** 所属项目（分组）：拖到其他项目后记下的项目路径；没有时按 cwd 归到它所在文件夹的项目。只影响侧栏分组，任务仍在 cwd 里运行 */
+  project?: string
+  /** 已经在对话里告诉过 Claude 的最近一次项目文件夹改名时间（避免每次继续对话都重复说） */
+  movedNotedAt?: number
+  /** 已经告诉过 Claude「这个任务放进了哪个项目」的项目路径（项目文件夹作为附加目录交给 Claude） */
+  projectNotedFor?: string
+  /** 原来的工作文件夹已不存在，移进项目后改在项目文件夹（cwd）里继续：记下原来的文件夹 */
+  orphanFrom?: string
 }
 
 export interface TaskListItem extends TaskMeta {
+  /** 侧栏里归属的项目分组（= project ?? home） */
+  group: string
+  /** 没有移到别的项目时所在的分组：包含任务文件夹的项目（子文件夹里的任务归到上级项目），否则就是任务文件夹 */
+  home: string
   state: TaskState
   pendingCount: number // 等待你确认的事项数
 }
@@ -143,6 +155,12 @@ export interface ProjectsState {
   hidden: string[]
   /** 自定义显示名称：目录 → 名称 */
   names: Record<string, string>
+  /** 文件夹已不在磁盘上的项目目录（被改名 / 删除），侧栏显示提示 */
+  missing: string[]
+  /** 置顶的项目（排在项目列表最前面） */
+  pinned: string[]
+  /** 用户拖动排出的项目顺序；不在里面的项目（新建的 / 新出现的）排在最前面 */
+  order: string[]
   /** 新建项目的默认存放位置（上次使用的位置，或 ~/Projects） */
   defaultParent: string
   gitAvailable: boolean

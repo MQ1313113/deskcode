@@ -1,12 +1,13 @@
 // 项目：在本地新建文件夹或选择已有文件夹作为项目，侧栏按项目组织任务
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import * as store from './store'
 import * as engine from './engine'
 import { oplog } from './oplog'
 import { loadShellEnv, run } from './claude'
 import { detectGit } from './env'
+import { relocateFolder, syncFolders } from './folders'
 import { claudeMdTemplate, projectNameError } from '@shared/projects'
 import type { CreateProjectInput, CreateProjectResult, ProjectInfo, ProjectsState } from '@shared/types'
 
@@ -43,6 +44,7 @@ async function gitAvailable(): Promise<boolean> {
 export const displayName = (path: string) => store.projectNames()[path] || basename(path) || path
 
 export async function projectsState(): Promise<ProjectsState> {
+  syncFolders() // 文件夹在访达 / 资源管理器里被改了名：先跟上
   const recent = new Map(store.recentProjects().map((p) => [p.path, p.lastUsed]))
   const mine: ProjectInfo[] = store.myProjects().map((p) => ({
     path: p.path,
@@ -52,7 +54,10 @@ export async function projectsState(): Promise<ProjectsState> {
     added: true,
     exists: isDir(p.path)
   }))
-  return { mine, hidden: [...store.hiddenProjects()], names: { ...store.projectNames() }, defaultParent: defaultParent(), gitAvailable: await gitAvailable() }
+  // 文件夹已不在的项目（含只有任务、没手动添加过的）：侧栏显示提示，菜单里可「找到改名后的文件夹」
+  const missing = new Set(mine.filter((p) => !p.exists).map((p) => p.path))
+  for (const d of await engine.knownProjectDirs()) if (!missing.has(d.path) && !isDir(d.path)) missing.add(d.path)
+  return { mine, hidden: [...store.hiddenProjects()], names: { ...store.projectNames() }, missing: [...missing], pinned: [...store.pinnedProjects()], order: [...store.projectOrder()], defaultParent: defaultParent(), gitAvailable: await gitAvailable() }
 }
 
 /** 新建任务页的项目下拉：我的项目 + 最近用过的目录 + Claude 会话里出现过的目录（不含已移除的） */
@@ -130,11 +135,76 @@ export async function createProject(inp: CreateProjectInput): Promise<CreateProj
   return { ok: true, path, warnings }
 }
 
-export function removeProject(path: string): boolean {
+export async function removeProject(path: string): Promise<boolean> {
   const name = displayName(path)
+  // 子文件夹里开始的任务归在这个项目下：一起不再显示（不然移除后它们会按各自的子文件夹冒出来）
+  const subs = new Set<string>()
+  for (const t of await engine.listTasks()) if (t.home === path && t.cwd !== path && !t.project) subs.add(t.cwd)
   store.removeProject(path)
-  oplog('user', 'project.remove', { cwd: path, detail: `${name}（文件与会话记录均保留）` })
+  store.hideFolders([...subs])
+  // 从别的项目移进来的任务：回到它们所在文件夹的项目，不跟着一起隐藏
+  let back = 0
+  for (const m of Object.values(store.allTaskMeta())) {
+    if (m.project !== path) continue
+    store.upsertTaskMeta(m.id, { project: undefined })
+    back++
+  }
+  oplog('user', 'project.remove', { cwd: path, detail: `${name}（文件与会话记录均保留）${back ? `；移进来的 ${back} 个任务回到原来的项目` : ''}${subs.size ? `；子文件夹 ${[...subs].map((s) => basename(s)).join('、').slice(0, 200)} 一起不再显示` : ''}` })
   return true
+}
+
+export function pinProject(path: string, on: boolean): boolean {
+  if (typeof path !== 'string' || !path) return false
+  store.setProjectPinned(path, !!on)
+  oplog('user', on ? 'project.pin' : 'project.unpin', { cwd: path, detail: displayName(path) })
+  return true
+}
+
+/** 拖动调整项目顺序：传入侧栏里全部项目的新顺序 */
+export function reorderProjects(list: string[]): boolean {
+  if (!Array.isArray(list)) return false
+  store.setProjectOrder(list.filter((p) => typeof p === 'string' && p))
+  oplog('user', 'project.reorder', { detail: list.slice(0, 12).map((p) => displayName(p)).join(' · ') })
+  return true
+}
+
+// ---------- 项目说明（项目文件夹里的 CLAUDE.md） ----------
+const NOTE_MAX = 512 * 1024
+/** 已有的 CLAUDE.md（根目录优先，其次 .claude/CLAUDE.md）；都没有时用根目录的 CLAUDE.md */
+function noteFile(dir: string): string {
+  const a = join(dir, 'CLAUDE.md')
+  const b = join(dir, '.claude', 'CLAUDE.md')
+  return !existsSync(a) && existsSync(b) ? b : a
+}
+export function readNote(dir: string): { ok: boolean; file?: string; exists?: boolean; text?: string; error?: string } {
+  if (typeof dir !== 'string' || !isDir(dir)) return { ok: false, error: '项目文件夹不存在' }
+  const file = noteFile(dir)
+  if (!existsSync(file)) return { ok: true, file, exists: false, text: '' }
+  try {
+    if (statSync(file).size > NOTE_MAX) return { ok: false, file, exists: true, error: 'CLAUDE.md 太大（超过 512 KB），请用编辑器打开修改' }
+    return { ok: true, file, exists: true, text: readFileSync(file, 'utf8') }
+  } catch (e) {
+    return { ok: false, file, exists: true, error: `读取失败：${errMsg(e)}` }
+  }
+}
+export function writeNote(dir: string, text: string): { ok: boolean; file?: string; reloaded?: number; error?: string } {
+  if (typeof dir !== 'string' || !isDir(dir)) return { ok: false, error: '项目文件夹不存在' }
+  if (typeof text !== 'string') return { ok: false, error: '内容无效' }
+  if (Buffer.byteLength(text, 'utf8') > NOTE_MAX) return { ok: false, error: '内容太长（超过 512 KB）' }
+  const file = noteFile(dir)
+  const existed = existsSync(file)
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = `${file}.deskcode-tmp`
+    writeFileSync(tmp, text, 'utf8')
+    renameSync(tmp, file)
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException
+    return { ok: false, file, error: err?.code === 'EACCES' || err?.code === 'EPERM' ? '没有权限写入这个文件夹' : `保存失败：${errMsg(e)}` }
+  }
+  const reloaded = engine.reloadProjectNote(dir)
+  oplog('user', 'project.instructions', { cwd: dir, detail: `${displayName(dir)} · ${existed ? '更新' : '新建'} ${file.slice(dir.length + 1)}（${text.length} 字）` })
+  return { ok: true, file, reloaded }
 }
 
 export function renameProject(path: string, name: string): boolean {
@@ -142,4 +212,10 @@ export function renameProject(path: string, name: string): boolean {
   store.renameProject(path, name.trim() === basename(path) ? '' : name)
   oplog('user', 'project.rename', { cwd: path, detail: `${before} → ${displayName(path)}` })
   return true
+}
+
+/** 项目文件夹不见了、又没能自动认出改名：用户手动指定改名后的文件夹 */
+export function relocateProject(from: string, to: string): { ok: boolean; path?: string; name?: string; error?: string } {
+  const r = relocateFolder(from, resolve(to))
+  return r.ok && r.move ? { ok: true, path: r.move.to, name: displayName(r.move.to) } : { ok: false, error: r.error }
 }
