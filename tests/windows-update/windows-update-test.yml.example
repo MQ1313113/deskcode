@@ -1,0 +1,82 @@
+name: Windows 更新原生回归（手动）
+
+on:
+  workflow_dispatch:
+    inputs:
+      electron:
+        description: '额外运行真实 Electron ZIP 闭环（需要公开 npm 依赖）'
+        type: boolean
+        default: false
+      nsis:
+        description: '额外运行真实 NSIS 自定义目录闭环（仅临时 hosted runner）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  helper:
+    name: 原生 helper 黑盒（无 npm ci）
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: 读取公开仓库源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 使用公开 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 框架自检（不代替原生测试）
+        run: node tests/windows-update/run.mjs --check
+      - name: 真实 Windows helper 回归
+        run: node tests/windows-update/run.mjs
+      - name: 保留中文日志和失败证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-update-native-helper
+          path: .cache/windows-update/results/helper/
+          if-no-files-found: warn
+          retention-days: 7
+
+  electron:
+    name: 可选真实 Electron 和 NSIS 闭环
+    if: inputs.electron || inputs.nsis
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      ELECTRON_BUILDER_ALLOW_UNRESOLVED_DEPENDENCIES: 'false'
+    steps:
+      - name: 读取公开仓库源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 使用公开 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 仅为本次手动闭环安装公开依赖
+        run: npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund
+      - name: 为本次回归构建真实产品（不改日常构建脚本）
+        run: npm run build
+      - name: 为本次回归打包真实 Windows 应用（不发布）
+        run: node node_modules/electron-builder/cli.js --win --x64 --dir --publish never --config.directories.output=.cache/windows-update/package
+      - name: 真实 Electron ZIP 本地源闭环
+        run: node tests/windows-update/run.mjs --electron
+      - name: 真实 NSIS 自定义目录本地源闭环
+        if: inputs.nsis
+        env:
+          DC_TEST_ALLOW_NSIS: '1'
+        run: node tests/windows-update/run.mjs --installed
+      - name: 保留闭环日志和本地请求审计（不上传真实用户数据）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-update-electron
+          path: .cache/windows-update/results/electron-*/
+          if-no-files-found: warn
+          retention-days: 7

@@ -466,9 +466,17 @@ export interface UpdateProgress {
   conns?: number // 正在使用的连接数
   note?: string // 例如“网络波动，正在自动重连…”
 }
+export interface UpdateInstallResult {
+  ok: boolean
+  /** 用户拒绝本次退出；不是安装错误，也没有启动 updater。 */
+  canceled?: boolean
+  error?: string
+}
 export type UpdateStatus = 'idle' | 'checking' | 'uptodate' | 'available' | 'downloading' | 'ready' | 'installing' | 'error'
 export interface UpdateState {
   status: UpdateStatus
+  /** 主进程正在询问退出 / 准备安装；不代表 helper 已经启动。 */
+  installPending?: boolean
   current: string
   repo: string // 当前实际使用的更新源
   info?: UpdateInfo

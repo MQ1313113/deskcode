@@ -1,7 +1,8 @@
 import { app, net, session, shell, type BrowserWindow } from 'electron'
 import { execFile, spawn } from 'node:child_process'
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { isNewer } from '@shared/version'
 import { DEFAULT_UPDATE_REPO } from '@shared/update-config'
@@ -10,6 +11,7 @@ import { BUILTIN_MIRRORS, download, isTransient, mirrorLabel, sha256File, type D
 import { notify, refreshBadge } from './notify'
 import { oplog } from './oplog'
 import * as store from './store'
+import { WINDOWS_HELPER_BASE64, WINDOWS_HELPER_SHA256 } from './windows-updater/helper-resource'
 
 const execFileP = promisify(execFile)
 type Emit = (channel: string, payload: any) => void
@@ -19,6 +21,10 @@ let timer: NodeJS.Timeout | null = null
 let dlAbort: AbortController | null = null
 let proxyApplied = false
 let readyDir = '' // 解压好的新版本所在目录
+type WindowsKind = 'portable' | 'installed' | 'blocked'
+let windowsKind: WindowsKind = 'portable'
+let windowsPayload: { kind: WindowsKind; version: string; source: string; installerHash?: string; exeHash?: string; asarHash?: string } | null = null
+let activeWinJob: { id: string; cancel: string; cancelled: boolean } | null = null
 let notifiedFound = ''
 let notifiedReady = ''
 let apiBlockedUntil = 0 // 接口额度恢复时间；在此之前直接走备用通道，不再浪费请求
@@ -51,6 +57,44 @@ const updatesDir = () => {
 }
 const logFile = () => join(updatesDir(), 'install.log')
 const pendingFile = () => join(updatesDir(), 'pending.json')
+
+/** GUI 子系统 helper 嵌入 JS，随现有 app.asar 打包，无需额外资源钩子。
+ * 固定内容哈希目录可避免在更新期间覆盖正在运行的 helper。 */
+function windowsHelper(): string {
+  const dir = join(updatesDir(), 'windows-helper', WINDOWS_HELPER_SHA256)
+  const exe = join(dir, 'helper.exe')
+  const hash = (b: Buffer) => createHash('sha256').update(b).digest('hex')
+  if (existsSync(exe) && hash(readFileSync(exe)) === WINDOWS_HELPER_SHA256) return exe
+  const bytes = Buffer.from(WINDOWS_HELPER_BASE64, 'base64')
+  if (hash(bytes) !== WINDOWS_HELPER_SHA256) throw new Error('更新助手资源校验失败，请到发布页手动下载安装。')
+  mkdirSync(dir, { recursive: true })
+  const tmp = join(dir, `helper-${randomUUID()}.tmp`)
+  try { writeFileSync(tmp, bytes); renameSync(tmp, exe) } finally { rmSync(tmp, { force: true }) }
+  return exe
+}
+async function detectWindowsKind(): Promise<WindowsKind> {
+  if (process.platform !== 'win32' || DRY_RUN()) return windowsKind
+  // 非 detached 的 GUI 程序可直接获取 stdout；不会启动任何控制台。
+  const r = await execFileP(windowsHelper(), ['--probe', process.execPath], { timeout: 5000, windowsHide: true, encoding: 'utf8' })
+  const k = r.stdout.trim()
+  if (!['portable', 'installed', 'blocked'].includes(k)) throw new Error('无法识别 Windows 安装位置，请到发布页手动下载安装。')
+  windowsKind = k as WindowsKind
+  return windowsKind
+}
+function readHelperResult(path: string): { phase?: string; reason?: string; win32?: number } | null {
+  try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
+}
+function helperFailure(reason?: string): string {
+  if (reason === 'parent-exit-timeout-no-files-changed') return '应用在 60 秒内没有退出，更新已安全停止，没有替换任何文件。请先结束任务与服务后重试。'
+  if (reason?.startsWith('cancelled')) return '更新已取消，没有继续安装。'
+  if (reason === 'nsis-single-quote-path-unsupported') return '当前 NSIS 安装器无法安全处理安装目录中的单引号，更新已停止，应用不会退出。请从发布页手动安装到合适目录；免安装 ZIP 更新不受此限制。'
+  if (reason === 'helper-interrupted') return '上次更新助手意外中断，无法确认安装完成。请保留安装包、恢复备份与日志，核对原安装目录后手动处理。'
+  if (reason === 'installer-nonzero-exit') return '安装器报告失败，未自动重启。请保留安装包与日志，关闭应用后到发布页手动安装。'
+  if (reason === 'installation-timeout') return '安装超过 10 分钟，更新已停止，未自动重启。请查看日志并手动处理，勿直接删除恢复备份。'
+  if (reason === 'old-file-locked') return '安装文件仍被占用，更新已停止并尝试回滚。请关闭相关进程后重试；恢复备份与日志已保留。'
+  if (reason === 'restart-launch-failed') return '新版本已核验，但自动启动失败。请从原安装目录手动打开 DeskCode.exe。'
+  return `更新助手未完成安装${reason ? `（${reason}）` : ''}，未自动重启。请查看日志，必要时到发布页手动下载安装。`
+}
 
 // ---------- 状态 ----------
 let state: UpdateState = { status: 'idle', current: '', repo: '', canAutoInstall: false }
@@ -101,6 +145,7 @@ function computeInstallability(): { ok: boolean; reason?: string } {
     return { ok: true }
   }
   if (process.platform === 'win32') {
+    if (windowsKind === 'blocked') return { ok: false, reason: '此安装为系统级安装，或卸载登记与当前目录不一致。为避免更新到错误位置，请从发布页手动下载安装；免安装版不会自动转为安装版。' }
     try {
       accessSync(dirname(process.execPath), constants.W_OK)
     } catch {
@@ -186,6 +231,7 @@ interface GhRelease {
 
 function assetKey(): string {
   const plat = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux'
+  if (process.platform === 'win32' && windowsKind === 'installed' && !DRY_RUN()) return `win-${process.arch}-setup.exe`
   return `${plat}-${process.arch}.zip`
 }
 const pickAsset = (r: GhRelease) => (r.assets || []).find((a) => a.name.toLowerCase().endsWith(assetKey().toLowerCase()))
@@ -396,6 +442,10 @@ export async function checkForUpdate(opts: { manual: boolean }): Promise<UpdateS
   // 已经下载好了新版本，后台定时检查不要把状态冲掉
   if (state.status === 'ready' && !opts.manual) return getUpdateState()
   const repo = repoOf()
+  try { await detectWindowsKind() } catch (e: any) {
+    setState({ status: opts.manual ? 'error' : 'idle', canAutoInstall: false, manualReason: String(e?.message || e), error: opts.manual ? String(e?.message || e) : undefined })
+    return getUpdateState()
+  }
   const inst = computeInstallability()
   setState({ canAutoInstall: inst.ok, manualReason: inst.reason })
   if (!validRepo(repo)) {
@@ -481,9 +531,11 @@ async function expectedSha256(rel: GhRelease, asset: GhAsset, signal: AbortSigna
         // 校验值必须直接从 GitHub 取，不能经过加速线路——否则镜像可以同时篡改文件和校验值
         const res = await net.fetch(priv ? sums.url : sums.browser_download_url, { headers: headers(priv ? { Accept: 'application/octet-stream' } : {}), signal: t.signal })
         if (!res.ok) return null
-        const line = (await res.text()).split(/\r?\n/).find((l) => l.trim().endsWith(asset.name))
-        const m = line?.match(/^([0-9a-f]{64})\s/i)
-        return m ? m[1].toLowerCase() : null
+        for (const line of (await res.text()).split(/\r?\n/)) {
+          const m = /^([0-9a-f]{64})\s+\*?(.+?)\s*$/i.exec(line)
+          if (m && m[2] === asset.name) return m[1].toLowerCase()
+        }
+        return null
       } finally {
         t.done()
       }
@@ -523,6 +575,10 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
   const info = state.info
   if (!info || state.status === 'downloading') return getUpdateState()
   if (state.status !== 'available' && state.status !== 'error') return getUpdateState()
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(info.version) || info.version.length > 100) {
+    setState({ status: 'error', error: '发布版本号不符合安全格式，请到发布页手动下载安装。' })
+    return getUpdateState()
+  }
   clearAutoRetry()
   if (!opts.retry || autoRetry.version !== info.version) autoRetry = { version: info.version, n: 0, timer: null }
   const repo = repoOf()
@@ -532,6 +588,8 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
   oplog(opts.manual ? 'user' : 'system', 'update.download.start', { detail: `v${info.version}${opts.retry ? `（自动重试第 ${autoRetry.n} 次）` : ''}` })
   setState({ status: 'downloading', progress: { received: 0, total: info.assetSize || 0 }, error: undefined, retryAt: undefined })
   try {
+    await detectWindowsKind()
+    windowsPayload = null
     const fresh = lastRel && lastRel.repo === repo && Date.now() - lastRel.at < 30 * 60 * 1000 && String(lastRel.rel.tag_name).replace(/^v/i, '') === info.version
     const rel = fresh && lastRel ? lastRel.rel : await fetchLatest(repo, signal)
     if (String(rel.tag_name).replace(/^v/i, '') !== info.version) throw new Error('发布页刚刚又有了更新的版本，请重新检查更新。')
@@ -547,6 +605,8 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
     const ua = `DeskCode/${app.getVersion()}`
     // 先拿校验值再下载：只有拿到了 GitHub 官方的校验值，才允许经过加速线路
     const want = await expectedSha256(rel, asset, signal)
+    if (process.platform === 'win32' && !DRY_RUN() && !want) throw new Error('发布里没有可从 GitHub 官方获取的 SHA-256 校验值，无法安全自动安装。请到发布页手动下载安装。')
+    if (basename(asset.name) !== asset.name || /[\\/\x00]/.test(asset.name)) throw new Error('发布附件文件名无效，已放弃更新。')
     const direct: DlSource = priv
       ? { id: 'direct', label: 'GitHub 直连', url: asset.url, headers: headers({ Accept: 'application/octet-stream' }), resolve: true, mirror: false }
       : { id: 'direct', label: 'GitHub 直连', url: asset.browser_download_url, headers: { 'User-Agent': ua }, resolve: true, mirror: false }
@@ -590,11 +650,22 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
     })
     setState({ progress: { received: r.size, total: r.size } })
     const unpacked = join(dir, 'unpacked')
-    await extract(zip, unpacked)
-    const exe = process.platform === 'darwin' ? join(unpacked, 'DeskCode.app', 'Contents', 'MacOS', 'DeskCode') : process.platform === 'win32' ? join(unpacked, 'DeskCode.exe') : unpacked
-    if (!existsSync(exe)) throw new Error('解压后的安装包不完整，已放弃更新。')
-    readyDir = unpacked
-    rmSync(zip, { force: true })
+    if (process.platform === 'win32' && windowsKind === 'installed' && !DRY_RUN()) {
+      // 安装版让 NSIS 保持卸载项/快捷方式完整；不手工补写注册表。
+      windowsPayload = { kind: 'installed', version: info.version, source: zip, installerHash: got }
+      readyDir = dir // 保留已校验的安装器，失败时可人工使用。
+    } else {
+      await extract(zip, unpacked)
+      const exe = process.platform === 'darwin' ? join(unpacked, 'DeskCode.app', 'Contents', 'MacOS', 'DeskCode') : process.platform === 'win32' ? join(unpacked, 'DeskCode.exe') : unpacked
+      if (!existsSync(exe)) throw new Error('解压后的安装包不完整，已放弃更新。')
+      if (process.platform === 'win32' && !DRY_RUN()) {
+        const asar = join(unpacked, 'resources', 'app.asar')
+        if (!existsSync(asar)) throw new Error('解压后的应用资源不完整，已放弃更新。')
+        windowsPayload = { kind: 'portable', version: info.version, source: unpacked, exeHash: await sha256File(exe), asarHash: await sha256File(asar) }
+      }
+      readyDir = unpacked
+      rmSync(zip, { force: true })
+    }
     autoRetry = { version: '', n: 0, timer: null }
     setState({ status: 'ready', progress: undefined })
     oplog('system', 'update.download.done', { detail: `v${info.version} 已就绪` })
@@ -659,43 +730,99 @@ echo "新版本已就位"
 [ -n "$DC_NO_OPEN" ] || open "$DC_TARGET"
 `
 }
-export function winScript(): string {
-  // 只用 ASCII，避免 cmd 代码页问题
-  return `@echo off
-rem DeskCode updater: wait for the old process to exit, copy the new files over, restart.
-set "N=0"
-:wait
-set /a N+=1
-if %N% GTR 180 goto copy
-tasklist /FI "PID eq %DC_PID%" 2>nul | find "%DC_PID%" >nul
-if errorlevel 1 goto copy
-timeout /t 1 /nobreak >nul
-goto wait
-:copy
-echo [%date% %time%] copy start >> "%DC_LOG%"
-robocopy "%DC_NEW%" "%DC_TARGET%" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS >> "%DC_LOG%" 2>&1
-if errorlevel 8 echo robocopy failed >> "%DC_LOG%"
-rem setup.exe installs register an uninstall entry; keep its version in sync (only if it exists)
-set "DC_UNKEY=HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\449b313d-1c20-4c5e-8cdd-2c697cb3c01e"
-reg query "%DC_UNKEY%" /v DisplayVersion >nul 2>&1
-if not errorlevel 1 if not "%DC_VER%"=="" reg add "%DC_UNKEY%" /v DisplayVersion /t REG_SZ /d "%DC_VER%" /f >> "%DC_LOG%" 2>&1
-start "" "%DC_TARGET%\\DeskCode.exe"
-`
+
+/** 退出确认被取消时调用；helper 看到标记后安全停止，不杀应用、不重启旧版。
+ * 即使调用方不接此接口，60 秒父进程等待超时也不会继续安装。 */
+export function cancelInstallUpdate(): void {
+  if (!activeWinJob) return
+  activeWinJob.cancelled = true
+  try { writeFileSync(activeWinJob.cancel, 'cancelled\n', 'utf8') } catch (e) { console.warn('[update] 写取消标记失败，助手将在等待超时后停止', e) }
+  const p = readHelperResult(pendingFile()) as ({ id?: string } | null)
+  if (p?.id === activeWinJob.id) rmSync(pendingFile(), { force: true })
+  setState({ status: 'ready', error: undefined })
+  oplog('user', 'update.install.cancel', { detail: '退出已取消，Windows 更新助手将停止等待。' })
 }
 
-export function installUpdate(): { ok: boolean; error?: string } {
+export async function installUpdate(): Promise<{ ok: boolean; error?: string }> {
   if (state.status !== 'ready' || !state.info || !readyDir) return { ok: false, error: '新版本还没有准备好。' }
   const inst = computeInstallability()
   if (!inst.ok) return { ok: false, error: inst.reason }
   const target = installTarget()
   const newPath = process.platform === 'darwin' || DRY_RUN() ? join(readyDir, 'DeskCode.app') : readyDir
   oplog('user', 'update.install', { detail: `v${app.getVersion()} → v${state.info.version}` })
+  setState({ status: 'installing' }) // 在异步预检前锁住重复点击。
+  let failedJobResult = ''
   try {
-    writeFileSync(pendingFile(), JSON.stringify({ from: app.getVersion(), to: state.info.version, ts: Date.now(), target, backup: process.platform === 'darwin' || DRY_RUN() ? `${target}.old` : '', dir: join(updatesDir(), state.info.version) }), 'utf8')
     writeFileSync(logFile(), `\n=== ${new Date().toISOString()} v${app.getVersion()} -> v${state.info.version}\n`, { flag: 'a' })
+    if (process.platform === 'win32' && !DRY_RUN()) {
+      const payload = windowsPayload
+      if (!payload || payload.version !== state.info.version || payload.kind !== await detectWindowsKind()) throw new Error('应用安装形态或待安装包已经变化，请重新检查并下载更新。')
+      const id = randomUUID()
+      const dir = join(updatesDir(), state.info.version)
+      const jobDir = join(dir, `job-${id}`)
+      mkdirSync(jobDir, { recursive: true })
+      const ready = join(jobDir, 'ready.json')
+      const result = join(jobDir, 'result.json')
+      failedJobResult = result
+      const cancel = join(jobDir, 'cancel')
+      const backup = payload.kind === 'portable' ? join(target, `.deskcode-update-${id}.backup`) : join(jobDir, 'unused-backup')
+      const helper = windowsHelper()
+      const job = { id, cancel, cancelled: false }
+      activeWinJob = job
+      writeFileSync(pendingFile(), JSON.stringify({ id, from: app.getVersion(), to: state.info.version, ts: Date.now(), target, backup: payload.kind === 'portable' ? backup : '', dir, result, installKind: payload.kind }), 'utf8')
+      writeFileSync(logFile(), `Windows ${payload.kind}; target=${target}; payload=${payload.source}; backup=${backup}\n失败时不要删除恢复备份；请关闭应用后使用保留的安装器，或从发布页手动下载 ZIP 到新目录。\n`, { flag: 'a' })
+      const child = spawn(helper, [], {
+        // GUI 子系统本来就不创建控制台；刻意不用 detached + windowsHide。
+        detached: true, stdio: 'ignore', env: {
+          ...process.env, DC_MODE: payload.kind, DC_PID: String(process.pid), DC_PARENT_EXE: process.execPath,
+          DC_SOURCE: payload.source, DC_TARGET: target, DC_LOG: logFile(), DC_VER: state.info.version,
+          DC_READY: ready, DC_RESULT: result, DC_CANCEL: cancel, DC_BACKUP: backup,
+          DC_INSTALLER_SHA256: payload.installerHash || '', DC_EXE_SHA256: payload.exeHash || '', DC_ASAR_SHA256: payload.asarHash || ''
+        }
+      })
+      let accepted = false
+      const onStopped = (spawnError?: Error) => {
+        if (activeWinJob?.id !== id) return
+        activeWinJob = null
+        if (!accepted || job.cancelled || state.status !== 'installing') return
+        const r = readHelperResult(result)
+        const error = `${spawnError?.message || helperFailure(r?.reason)} 日志：${logFile()}`
+        setState({ status: 'ready', error })
+        oplog('system', 'update.install.fail', { detail: error })
+        notify({ kind: 'error', level: 'strong', title: '更新没有完成', body: error, ref: `update:failed:${payload.version}` })
+      }
+      child.once('error', onStopped)
+      child.once('exit', () => onStopped())
+      child.unref()
+      await new Promise<void>((ok, reject) => {
+        let finished = false
+        const finish = (error?: Error) => {
+          if (finished) return
+          finished = true
+          clearInterval(poll); clearTimeout(limit)
+          child.removeListener('error', failed); child.removeListener('exit', stopped)
+          error ? reject(error) : ok()
+        }
+        const failed = (e: Error) => finish(e)
+        const stopped = () => finish(new Error(helperFailure(readHelperResult(result)?.reason)))
+        const poll = setInterval(() => {
+          if (job.cancelled) return finish(new Error('更新已取消。'))
+          if (readHelperResult(ready)?.phase === 'ready') { accepted = true; finish() }
+        }, 100)
+        const limit = setTimeout(() => {
+          // 父进程仍存活，所以 helper 不可能已经开始覆盖安装文件。
+          try { writeFileSync(cancel, 'ready-timeout\n', 'utf8') } catch (e) { console.warn('[update] 无法写取消标记', e) }
+          child.kill()
+          finish(new Error(`更新助手未在 15 秒内完成预检，已停止，应用不会退出。日志：${logFile()}`))
+        }, 15000)
+        child.once('error', failed); child.once('exit', stopped)
+      })
+      resolveUpdateNotifs()
+      return { ok: true } // 由调用方协调退出；helper 已握住准确原进程句柄。
+    }
+    writeFileSync(pendingFile(), JSON.stringify({ from: app.getVersion(), to: state.info.version, ts: Date.now(), target, backup: process.platform === 'darwin' || DRY_RUN() ? `${target}.old` : '', dir: join(updatesDir(), state.info.version) }), 'utf8')
     const env = { ...process.env, DC_PID: String(process.pid), DC_NEW: newPath, DC_TARGET: target, DC_LOG: logFile(), DC_VER: state.info.version, ...(DRY_RUN() ? { DC_NO_OPEN: '1' } : {}) }
     resolveUpdateNotifs()
-    setState({ status: 'installing' })
     if (DRY_RUN()) {
       // 测试模式：真实执行 macOS 脚本里的替换逻辑（在 Linux 上用 cp 代替 ditto），但不退出
       oplog('system', 'update.install.dryrun', { detail: `target=${target} new=${newPath}` })
@@ -710,19 +837,23 @@ export function installUpdate(): { ok: boolean; error?: string } {
       const sh = join(updatesDir(), 'install.sh')
       writeFileSync(sh, macScript(), { mode: 0o755 })
       spawn('/bin/bash', [sh], { detached: true, stdio: 'ignore', env }).unref()
-    } else if (process.platform === 'win32') {
-      const cmd = join(updatesDir(), 'install.cmd')
-      writeFileSync(cmd, winScript().replace(/\r?\n/g, '\r\n'), 'utf8')
-      spawn('cmd.exe', ['/c', cmd], { detached: true, stdio: 'ignore', env, windowsHide: true }).unref()
     } else {
       setState({ status: 'ready' })
       return { ok: false, error: '当前系统暂不支持应用内更新。' }
     }
-    setTimeout(() => app.quit(), 300)
     return { ok: true }
   } catch (e: any) {
-    setState({ status: 'ready' })
-    return { ok: false, error: String(e?.message || e) }
+    if (activeWinJob) {
+      activeWinJob.cancelled = true
+      try { writeFileSync(activeWinJob.cancel, 'preflight-failed\n', 'utf8') } catch { /* helper 最多等待 60 秒，不会强行覆盖 */ }
+    }
+    if (failedJobResult && !readHelperResult(failedJobResult)) {
+      try { writeFileSync(failedJobResult, JSON.stringify({ phase: 'failed', reason: 'helper-start-failed' }), 'utf8') } catch { /* 日志和 pending 留供人工核对 */ }
+    }
+    const error = String(e?.message || e)
+    setState({ status: 'ready', error })
+    oplog('system', 'update.install.fail', { detail: `${error}｜日志 ${logFile()}` })
+    return { ok: false, error }
   }
 }
 
@@ -757,20 +888,37 @@ export function resolveUpdateNotifs() {
 }
 
 // ---------- 启动 ----------
-function afterRestartCheck() {
+async function afterRestartCheck() {
   try {
     if (!existsSync(pendingFile())) return
-    const p = JSON.parse(readFileSync(pendingFile(), 'utf8')) as { from: string; to: string; backup?: string; dir?: string }
+    const p = JSON.parse(readFileSync(pendingFile(), 'utf8')) as { from: string; to: string; backup?: string; dir?: string; result?: string; target?: string; installKind?: WindowsKind }
+    let result = p.result ? readHelperResult(p.result) : null
+    // 原应用仍存活时被手工再次打开，不得把等待中的事务当成安装失败并删除。
+    if (p.installKind && !result) {
+      try {
+        const r = await execFileP(windowsHelper(), ['--busy', p.target || dirname(process.execPath)], { timeout: 5000, windowsHide: true, encoding: 'utf8' })
+        if (r.stdout.trim() === 'busy') return
+      } catch { /* 事务无法确认存活时报告中断，而不是永久忽略 pending。 */ }
+      result = { phase: 'failed', reason: 'helper-interrupted' }
+    }
+    const atTarget = !p.target || resolve(p.target).toLowerCase() === resolve(dirname(process.execPath)).toLowerCase()
+    const helperVerified = !p.installKind || (atTarget && (result?.phase === 'installed' || result?.reason === 'restart-launch-failed'))
     rmSync(pendingFile(), { force: true })
-    if (p.to === app.getVersion()) {
+    if (p.to === app.getVersion() && helperVerified) {
       oplog('system', 'update.installed', { detail: `v${p.from} → v${p.to}` })
       resolveUpdateNotifs() // 之前关于这次更新的强提醒都算处理完了
       notify({ kind: 'system', level: 'normal', title: `已更新到 v${p.to}`, body: `从 v${p.from} 更新成功。` })
-      if (p.backup) rmSync(p.backup, { recursive: true, force: true })
-      if (p.dir) rmSync(p.dir, { recursive: true, force: true })
-    } else if (p.from === app.getVersion()) {
-      oplog('system', 'update.install.fail', { detail: `仍是 v${app.getVersion()}，目标 v${p.to}；日志 ${logFile()}` })
-      notify({ kind: 'error', level: 'strong', title: '上次更新没有完成', body: `当前仍是 v${app.getVersion()}。请到发布页手动下载安装；排查日志：${logFile()}`, ref: `update:failed:${p.to}` })
+      // Windows 仅删 helper 本次创建的备份，绝不递归删任意 pending 路径。
+      if (p.backup && (!p.installKind || (p.target && dirname(resolve(p.backup)) === resolve(p.target) && /^\.deskcode-update-[0-9a-f-]+\.backup$/.test(basename(p.backup))))) {
+        try { rmSync(p.backup, { recursive: true, force: true }) } catch (e) { console.warn('[update] 保留未能清理的备份', e) }
+      }
+      if (p.dir && dirname(resolve(p.dir)) === resolve(updatesDir()) && basename(p.dir) === p.to) {
+        try { rmSync(p.dir, { recursive: true, force: true }) } catch (e) { console.warn('[update] 保留未能清理的安装包', e) }
+      }
+    } else {
+      const why = p.installKind ? helperFailure(result?.reason) : `当前仍是 v${app.getVersion()}。`
+      oplog('system', 'update.install.fail', { detail: `当前 v${app.getVersion()}，目标 v${p.to}；${result?.reason || ''}；日志 ${logFile()}` })
+      notify({ kind: 'error', level: 'strong', title: '上次更新没有完成', body: `${why} 安装包和恢复备份已保留。排查日志：${logFile()}`, ref: `update:failed:${p.to}` })
     }
   } catch (e) {
     console.warn('[update] 检查上次更新结果失败', e)
@@ -781,7 +929,7 @@ export function initUpdater(opts: { emit: Emit; getWin: () => BrowserWindow | nu
   emit = opts.emit
   const inst = computeInstallability()
   state = { status: 'idle', current: app.getVersion(), repo: repoOf(), canAutoInstall: inst.ok, manualReason: inst.reason }
-  afterRestartCheck()
+  void afterRestartCheck()
   const schedule = () => {
     if (!store.getSettings().autoCheckUpdate) return
     if (state.lastCheck && Date.now() - state.lastCheck < MIN_AUTO_GAP_MS) return

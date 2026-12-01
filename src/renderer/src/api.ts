@@ -30,6 +30,7 @@ import type {
   TaskListItem,
   TaskMeta,
   TaskState,
+  UpdateInstallResult,
   UpdateState,
   ModelList
 } from '@shared/types'
@@ -83,7 +84,7 @@ export interface Api {
     check(): Promise<UpdateState>
     download(): Promise<UpdateState>
     cancel(): Promise<void>
-    install(): Promise<{ ok: boolean; error?: string }>
+    install(): Promise<UpdateInstallResult>
     skip(): Promise<void>
     openPage(): Promise<void>
     seen(): Promise<void>

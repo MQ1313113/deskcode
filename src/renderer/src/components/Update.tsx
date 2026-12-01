@@ -18,15 +18,33 @@ export function UpdateDialog() {
   const running = useStore((s) => s.tasks.filter((t) => t.state === 'running' || t.state === 'waiting').length)
   const toast = useStore((s) => s.toast)
   const [busy, setBusy] = useState(false)
+  const installLock = useRef(false)
+  const [installError, setInstallError] = useState('')
   if (!u) return null
   const info = u.info
   const asset = !!info?.assetName
+  const installing = busy || !!u.installPending || u.status === 'installing'
 
   const doInstall = async () => {
+    if (installLock.current || installing) return
+    installLock.current = true
     setBusy(true)
-    const r = await api.update.install()
-    setBusy(false)
-    if (!r.ok) toast(r.error || '更新失败')
+    setInstallError('')
+    try {
+      const r = await api.update.install()
+      if (!r.ok && !r.canceled) {
+        const error = r.error || '更新失败'
+        setInstallError(error)
+        toast(error)
+      }
+    } catch (e: any) {
+      const error = String(e?.message || e || '更新请求失败')
+      setInstallError(error)
+      toast(error)
+    } finally {
+      installLock.current = false
+      setBusy(false)
+    }
   }
 
   let body: React.ReactNode
@@ -65,7 +83,11 @@ export function UpdateDialog() {
     body = (
       <>
         <div className="upd-head">v{info.version} 已下载并校验通过</div>
-        <div className="upd-sub">点击“重启并更新”，应用会自动退出、替换文件并重新打开。你的任务历史、设置和登录状态都不会受影响。</div>
+        <div className="upd-sub">点击“重启并更新”，会先询问正在运行的任务和服务是否退出；确认后启动更新程序，自动替换文件并重新打开。你的任务历史、设置和登录状态都不会受影响。</div>
+        {(installError || u.error) && (
+          <div className="upd-warn bad" role="alert"><CircleAlert size={14} /> {installError || u.error}</div>
+        )}
+        {installing && <div className="upd-line"><Spinner size={14} /> 正在确认退出并准备更新…</div>}
         {running > 0 && (
           <div className="upd-warn">
             <CircleAlert size={14} /> 现在有 {running} 个任务正在运行，重启会中断它们。建议等任务结束后再更新。
@@ -76,9 +98,9 @@ export function UpdateDialog() {
     )
     footer = (
       <>
-        <button className="btn ghost" onClick={closeDialog}>稍后</button>
-        <button className={cx('btn', running > 0 ? 'warn' : 'primary')} disabled={busy} onClick={() => void doInstall()}>
-          {running > 0 ? '仍然重启并更新' : '重启并更新'}
+        <button className="btn ghost" disabled={installing} onClick={closeDialog}>稍后</button>
+        <button className={cx('btn', running > 0 ? 'warn' : 'primary')} disabled={installing} onClick={() => void doInstall()}>
+          {installing ? '正在准备更新…' : running > 0 ? '仍然重启并更新' : '重启并更新'}
         </button>
       </>
     )
@@ -167,7 +189,7 @@ export function UpdateDialog() {
     )
   }
   return (
-    <Modal title="版本更新" width={520} onClose={closeDialog} footer={footer}>
+    <Modal title="版本更新" width={520} onClose={closeDialog} closable={!installing} footer={footer}>
       <div className="upd">{body}</div>
     </Modal>
   )

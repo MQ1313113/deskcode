@@ -18,7 +18,7 @@ import * as projects from './projects'
 import * as folders from './folders'
 import * as organize from './organize'
 import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
-import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, MemScope, MemoryMode, PermissionDecision, PermissionMode, ProjectInfo, ProjectPrefs, SearchQuery, Settings, ShareTarget, TaskSetup } from '@shared/types'
+import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, MemScope, MemoryMode, PermissionDecision, PermissionMode, ProjectInfo, ProjectPrefs, SearchQuery, Settings, ShareTarget, TaskSetup, UpdateInstallResult, UpdateState } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
 if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
@@ -60,6 +60,13 @@ function createWindow() {
       sandbox: false,
       spellcheck: false,
       plugins: true // 内置 PDF 预览
+    }
+  })
+  win.on('close', (e) => {
+    // 安装询问 / helper 启动期间保留窗口；失败后必须还能显示错误。
+    if (!quitReady && (exitKind === 'update' || process.platform !== 'darwin')) {
+      e.preventDefault()
+      if (!exitRequest) void requestExit('quit')
     }
   })
   win.on('ready-to-show', () => win?.show())
@@ -215,12 +222,22 @@ function registerIpc() {
   h('app:info', () => ({ version: app.getVersion(), platform: process.platform, arch: process.arch, userData: app.getPath('userData'), home: homedir() }))
   h('app:openExternal', (url: string) => /^https?:\/\//.test(url) && shell.openExternal(url))
   // 版本校验与更新
-  h('update:state', () => getUpdateState())
-  h('update:check', () => checkForUpdate({ manual: true }))
-  h('update:download', () => downloadUpdate({ manual: true }))
+  h('update:state', () => publicUpdateState())
+  h('update:check', async () => {
+    if (exitRequest || installStarted) return publicUpdateState()
+    installError = undefined
+    await checkForUpdate({ manual: true })
+    return publicUpdateState()
+  })
+  h('update:download', async () => {
+    if (exitRequest || installStarted) return publicUpdateState()
+    installError = undefined
+    await downloadUpdate({ manual: true })
+    return publicUpdateState()
+  })
   h('update:cancel', () => cancelDownload())
-  h('update:install', () => installUpdate())
-  h('update:skip', () => skipVersion())
+  h('update:install', () => requestExit('update'))
+  h('update:skip', () => { if (!exitRequest && !installStarted) skipVersion() })
   h('update:openPage', () => openReleasePage())
   h('update:seen', () => resolveUpdateNotifs())
 
@@ -543,86 +560,165 @@ function registerIpc() {
   })
 }
 
-// ---------- 退出时还有服务在运行 ----------
+// ---------- 统一退出协调：所有询问都在启动 updater 之前，许可只对本次请求有效 ----------
+type ExitKind = 'quit' | 'update'
+type ServiceQuitMode = 'stop' | 'keep'
 let quitReady = false
-let quitAsking = false
-// ---------- 退出时还有事项在等你确认 ----------
-let pendingQuitOk = false
-async function quitWithPending(list: ReturnType<typeof engine.pendingPermissions>) {
-  if (quitAsking) return
-  quitAsking = true
-  try {
-    if (win && !win.isDestroyed()) {
-      if (win.isMinimized()) win.restore()
-      win.show()
+let quitDone = false
+let exitKind: ExitKind | null = null
+let exitRequest: Promise<UpdateInstallResult> | null = null
+let installStarted = false
+let installError: string | undefined
+
+function publicUpdateState(state: UpdateState = getUpdateState()): UpdateState {
+  return { ...state, installPending: exitKind === 'update', error: installError ?? state.error }
+}
+const publishUpdateState = () => emit('update:state', publicUpdateState())
+
+function showMainWindow() {
+  if (!win || win.isDestroyed()) createWindow()
+  if (win!.isMinimized()) win!.restore()
+  win!.show()
+  win!.focus()
+}
+
+async function confirmPending(list: ReturnType<typeof engine.pendingPermissions>): Promise<boolean> {
+  showMainWindow()
+  const lines = list.slice(0, 6).map((p) => {
+    const t = engine.describePermission(p)
+    return `· ${store.getTaskMeta(p.taskId)?.title || '任务'}：${t.title.replace(/^需要你确认：/, '')}${t.detail ? ' · ' + t.detail.slice(0, 60) : ''}`
+  })
+  const r = await dialog.showMessageBox(win!, {
+    type: 'warning', buttons: ['回去处理', '仍然退出'], defaultId: 0, cancelId: 0, noLink: true,
+    title: 'DeskCode', message: `还有 ${list.length} 项在等你确认`,
+    detail: lines.join('\n') + (list.length > 6 ? `\n…等 ${list.length} 项` : '') + '\n\n现在退出会取消这些确认，Claude 不会执行它们。下次打开时，任务里会提示你，可以一键让 Claude 重新执行。'
+  })
+  if (r.response !== 1) {
+    oplog('user', 'app.quit.cancel', { detail: `${list.length} 项在等你确认` })
+    showMainWindow()
+    emit('notify:open', { taskId: list[0].taskId, id: '' })
+    return false
+  }
+  return true
+}
+
+async function confirmExit(kind: ExitKind): Promise<ServiceQuitMode | null> {
+  const approved = new Set<string>()
+  const approvePending = async () => {
+    for (;;) {
+      const waiting = engine.pendingPermissions().filter((p) => !approved.has(p.requestId))
+      if (!waiting.length) return true
+      if (!await confirmPending(waiting)) return false
+      for (const p of waiting) approved.add(p.requestId)
     }
-    const nameOf = (id: string) => store.getTaskMeta(id)?.title || '任务'
-    const lines = list.slice(0, 6).map((p) => {
-      const t = engine.describePermission(p)
-      return `· ${nameOf(p.taskId)}：${t.title.replace(/^需要你确认：/, '')}${t.detail ? ' · ' + t.detail.slice(0, 60) : ''}`
+  }
+  if (!await approvePending()) return null
+  if (kind === 'update') {
+    const running = (await engine.listTasks()).filter((t) => t.state === 'running' || t.state === 'waiting')
+    if (running.length) {
+      showMainWindow()
+      const r = await dialog.showMessageBox(win!, {
+        type: 'warning', buttons: ['稍后更新', '中断任务并更新'], defaultId: 0, cancelId: 0, noLink: true,
+        title: 'DeskCode', message: `还有 ${running.length} 个任务正在运行`,
+        detail: running.slice(0, 8).map((t) => `· ${t.title}`).join('\n') + '\n\n重启更新会中断这些任务。任务历史会保留，稍后可以继续。'
+      })
+      if (r.response !== 1) {
+        oplog('user', 'app.quit.cancel', { detail: `${running.length} 个任务正在运行` })
+        return null
+      }
+    }
+  }
+  let mode = store.getSettings().servicesOnQuit ?? 'ask'
+  const live = services.liveServices()
+  if (live.length && mode === 'ask') {
+    showMainWindow()
+    const r = await dialog.showMessageBox(win!, {
+      type: 'question', buttons: ['停止服务并退出', '保持运行并退出', '取消'], defaultId: 0, cancelId: 2, noLink: true,
+      title: 'DeskCode', message: `还有 ${live.length} 个服务在运行`,
+      detail: live.slice(0, 8).map((s) => `· ${s.name}${s.run.pid ? `（PID ${s.run.pid}）` : ''}`).join('\n') + (live.length > 8 ? `\n…等 ${live.length} 个` : '') + '\n\n选择“保持运行”，退出 DeskCode 后服务会继续运行，下次打开时自动接管。',
+      checkboxLabel: '记住我的选择（可在设置里修改）', checkboxChecked: false
     })
-    const opts = {
-      type: 'warning' as const,
-      buttons: ['回去处理', '仍然退出'],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-      title: 'DeskCode',
-      message: `还有 ${list.length} 项在等你确认`,
-      detail: lines.join('\n') + (list.length > 6 ? `\n…等 ${list.length} 项` : '') + '\n\n现在退出会取消这些确认，Claude 不会执行它们。下次打开时，任务里会提示你，可以一键让 Claude 重新执行。'
+    if (r.response !== 0 && r.response !== 1) {
+      oplog('user', 'app.quit.cancel', { detail: `${live.length} 个服务在运行` })
+      showMainWindow()
+      return null
     }
-    const r = win && !win.isDestroyed() ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
-    if (r.response === 0) {
-      oplog('user', 'app.quit.cancel', { detail: `${list.length} 项在等你确认` })
-      if (BrowserWindow.getAllWindows().length === 0) createWindow()
-      win?.focus()
-      emit('notify:open', { taskId: list[0].taskId, id: '' })
-      return
-    }
-    oplog('user', 'app.quit.dropPending', { detail: `${list.length} 项在等你确认` })
-    pendingQuitOk = true
-    setTimeout(() => app.quit(), 0)
+    mode = r.response === 0 ? 'stop' : 'keep'
+    if (r.checkboxChecked) store.patchSettings({ servicesOnQuit: mode })
+  }
+  // 询问运行任务 / 服务期间可能新出现审批；不能被前一次许可永久放行。
+  if (!await approvePending()) return null
+  // 停止服务可能等待数秒，期间任务仍可发起审批；同样属于本次退出许可范围。
+  if (mode === 'stop' && !(kind === 'update' && process.env.DESKCODE_UPDATE_DRYRUN)) {
+    await stopServicesForQuit()
+    if (!await approvePending()) return null
+  }
+  return mode === 'stop' ? 'stop' : 'keep'
+}
+
+async function stopServicesForQuit() {
+  if (!services.liveServices().length) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      services.stopAll(),
+      new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('停止服务超时，请先在服务面板停止服务后重试。')), 12_000) })
+    ])
+    if (services.liveServices().length) throw new Error('部分服务仍在运行，请先在服务面板停止服务后重试。')
   } finally {
-    quitAsking = false
+    if (timer) clearTimeout(timer)
   }
 }
-async function quitWithServices(live: ReturnType<typeof services.liveServices>) {
-  if (quitAsking) return
-  quitAsking = true
-  try {
-    let mode = store.getSettings().servicesOnQuit ?? 'ask'
-    const updating = getUpdateState().status === 'installing'
-    if (mode === 'ask') {
-      if (win && !win.isDestroyed()) win.show()
-      const buttons = updating ? ['停止服务并退出', '保持运行并退出'] : ['停止服务并退出', '保持运行并退出', '取消']
-      const opts = {
-        type: 'question' as const,
-        buttons,
-        defaultId: 0,
-        cancelId: updating ? 1 : 2,
-        noLink: true,
-        title: 'DeskCode',
-        message: `还有 ${live.length} 个服务在运行`,
-        detail: live.slice(0, 8).map((s) => `· ${s.name}${s.run.pid ? `（PID ${s.run.pid}）` : ''}`).join('\n') + (live.length > 8 ? `\n…等 ${live.length} 个` : '') + '\n\n选择“保持运行”，退出 DeskCode 后服务会继续运行，下次打开时自动接管。',
-        checkboxLabel: '记住我的选择（可在设置里修改）',
-        checkboxChecked: false
-      }
-      const r = win && !win.isDestroyed() ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
-      if (!updating && r.response === 2) {
-        oplog('user', 'app.quit.cancel', { detail: `${live.length} 个服务在运行` })
-        if (BrowserWindow.getAllWindows().length === 0) createWindow()
-        return
-      }
-      mode = r.response === 0 ? 'stop' : 'keep'
-      if (r.checkboxChecked) store.patchSettings({ servicesOnQuit: mode })
-    }
-    if (mode === 'stop') await Promise.race([services.stopAll(), new Promise((res) => setTimeout(res, 12_000))])
-    else services.detachAll()
-    quitReady = true
-    app.quit()
-  } finally {
-    quitAsking = false
+
+function requestExit(kind: ExitKind): Promise<UpdateInstallResult> {
+  if (exitRequest) {
+    if (exitKind === kind) return exitRequest // 主进程单飞：包括重复 IPC 和重挂载的 UI
+    return Promise.resolve({ ok: false, error: '应用正在处理退出请求，请稍后重试。' })
   }
+  if (installStarted && kind === 'update') return Promise.resolve({ ok: true })
+  if (quitReady || quitDone) return Promise.resolve({ ok: false, error: '应用正在退出。' })
+  if (kind === 'update') {
+    const state = getUpdateState()
+    if (state.status !== 'ready') return Promise.resolve({ ok: false, error: '新版本还没有准备好。' })
+    if (!state.canAutoInstall) return Promise.resolve({ ok: false, error: state.manualReason || '当前环境不支持应用内更新。' })
+    installError = undefined
+  }
+  exitKind = kind
+  // 延迟进入异步主体，确保任何询问 / 推送之前就已经设置单飞锁。
+  exitRequest = Promise.resolve().then(async (): Promise<UpdateInstallResult> => {
+    try {
+      const mode = await confirmExit(kind)
+      if (!mode) return { ok: false, canceled: true }
+      // dry-run 仍走完整询问与 helper 流程，但不停止 / 脱离用户服务或退出应用。
+      const dryRun = kind === 'update' && !!process.env.DESKCODE_UPDATE_DRYRUN
+      if (kind === 'update') {
+        const result = await installUpdate()
+        if (!result.ok) throw new Error(result.error || '更新程序启动失败。')
+        installStarted = true
+        if (dryRun) return result
+      }
+      // helper 启动后不能再出现可取消的询问；后续收尾即使个别失败也必须退出。
+      quitReady = true
+      if (mode === 'keep') {
+        try { services.detachAll() } catch (e) { console.error('[quit] 保持服务运行的记录失败', e) }
+      }
+      app.quit()
+      return { ok: true }
+    } catch (e: any) {
+      const error = String(e?.message || e)
+      oplog('system', kind === 'update' ? 'update.install.fail' : 'app.quit.fail', { detail: error })
+      showMainWindow()
+      if (kind === 'update') installError = error
+      else void dialog.showMessageBox(win!, { type: 'error', title: '无法退出 DeskCode', message: error }).catch(() => undefined)
+      return { ok: false, error }
+    } finally {
+      exitRequest = null
+      exitKind = null
+      if (kind === 'update') publishUpdateState()
+    }
+  })
+  if (kind === 'update') publishUpdateState()
+  return exitRequest
 }
 
 const gotLock = app.requestSingleInstanceLock()
@@ -647,7 +743,7 @@ if (!gotLock) {
     // 上次退出 / 崩溃时还在等你确认的事项，现在已经没有对应的请求了：标为已取消，并在任务里提醒
     engine.reconcileStale()
     services.initServices(emit)
-    initUpdater({ emit, getWin: () => win })
+    initUpdater({ emit: (ch, payload) => emit(ch, ch === 'update:state' ? publicUpdateState(payload) : payload), getWin: () => win })
     initSearch(emit)
     // 项目文件夹在访达 / 资源管理器里被改名：通知界面刷新左侧列表
     folders.onFolderMoved((m, how) => {
@@ -681,29 +777,18 @@ if (!gotLock) {
     if (process.platform !== 'darwin') app.quit()
   })
 
-  let quitDone = false
   app.on('before-quit', (e) => {
     if (!quitReady) {
-      // 有事项在等你确认：先问一句（正在安装更新时不拦，更新脚本在等应用退出）
-      const waiting = pendingQuitOk || getUpdateState().status === 'installing' ? [] : engine.pendingPermissions()
-      if (waiting.length) {
-        e.preventDefault()
-        void quitWithPending(waiting)
-        return
-      }
-      const live = services.liveServices()
-      if (live.length) {
-        e.preventDefault()
-        void quitWithServices(live)
-        return
-      }
+      e.preventDefault()
+      // 菜单退出 / 窗口关闭不能抢跑或覆盖正在进行的更新询问。
+      if (!exitRequest) void requestExit('quit')
+      return
     }
     // 关窗口后 window-all-closed 还会再触发一次 app.quit()，收尾只做一次
     if (quitDone) return
     quitDone = true
-    oplog('system', 'app.quit')
-    engine.shutdownAll()
-    services.flushServices()
-    store.flushStore()
+    for (const cleanup of [() => oplog('system', 'app.quit'), () => engine.shutdownAll(), () => services.flushServices(), () => store.flushStore()]) {
+      try { cleanup() } catch (error) { console.error('[quit] 收尾失败', error) }
+    }
   })
 }
