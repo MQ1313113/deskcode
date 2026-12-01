@@ -116,12 +116,12 @@ export function FileChip({ st, taskId, list, cwd }: { st: FileStat; taskId: stri
     <>
       <button
         className="fchip"
-        title={`${shortPath(st.path, cwd)} · ${fmtSize(st.size)}\n点击预览，右键更多操作`}
+        data-tip="预览文件，右键可另存或分享"
         onClick={() => open(st.path, { taskId, list })}
         onContextMenu={(e) => (e.preventDefault(), setMenu({ x: e.clientX, y: e.clientY, items: fileItems(st.path, { taskId, list }) }))}
       >
         <KindBadge st={st} />
-        <span className="fchip-name">{st.name}</span>
+        <span className="fchip-name" title={`${shortPath(st.path, cwd)} · ${fmtSize(st.size)}`}>{st.name}</span>
       </button>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
     </>
@@ -146,11 +146,11 @@ export function AttachChips({ files, taskId, cwd }: { files: FileAttachment[]; t
             key={f.path}
             className={cx('fchip', missing && 'missing')}
             disabled={missing}
-            title={missing ? `${f.path}\n文件已不存在（被移动或删除）` : `${f.path}\n点击${revealLabel()}`}
+            data-tip={missing ? '文件已被移动或删除，无法打开' : revealLabel()}
             onClick={() => revealFile(f.path, taskId)}
           >
             {dir ? <Folder size={15} className="fchip-dir" /> : <KindBadge st={{ kind: kindOf(f.name) }} />}
-            <span className="fchip-name">{f.name}</span>
+            <span className="fchip-name" title={missing ? `${f.path}\n文件已不存在（被移动或删除）` : f.path}>{f.name}</span>
             {missing && <small className="fchip-gone">已不存在</small>}
           </button>
         )
@@ -167,7 +167,7 @@ export function ImageCard({ st, taskId, list }: { st: FileStat; taskId: string; 
   const preview = () => open(st.path, { taskId, list })
   return (
     <div className="fimg" onContextMenu={(e) => (e.preventDefault(), setMenu({ x: e.clientX, y: e.clientY, items: fileItems(st.path, { taskId, list }) }))}>
-      <button className="fimg-thumb" onClick={preview} title="点击预览">
+      <button className="fimg-thumb" onClick={preview} data-tip="打开图片预览" aria-label={`预览图片：${st.name}`}>
         {bad ? (
           <span className="fimg-bad">无法显示这张图片</span>
         ) : (
@@ -178,9 +178,9 @@ export function ImageCard({ st, taskId, list }: { st: FileStat; taskId: string; 
         <b className="fimg-name" title={st.path}>{st.name}</b>
         <small>{[dims, fmtSize(st.size)].filter(Boolean).join(' · ')}</small>
         <span className="sp" />
-        <button className="btn sm" onClick={preview} title="预览"><Eye size={13} /><span className="lbl">预览</span></button>
-        <button className="btn sm" onClick={() => void saveFiles([st.path], taskId)} title="另存为"><Download size={13} /><span className="lbl">另存为</span></button>
-        <button className="icon-btn sm" title="更多" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: fileItems(st.path, { taskId, list, noPreview: true }) }) }}>
+        <button className="btn sm" onClick={preview} data-tip="打开图片预览" aria-label={`预览图片：${st.name}`}><Eye size={13} /><span className="lbl">预览</span></button>
+        <button className="btn sm" onClick={() => void saveFiles([st.path], taskId)} data-tip="将图片副本保存到所选位置" aria-label={`另存图片：${st.name}`}><Download size={13} /><span className="lbl">另存为</span></button>
+        <button className="icon-btn sm" data-tip="打开图片的复制、分享等操作" aria-label={`更多图片操作：${st.name}`} onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: fileItems(st.path, { taskId, list, noPreview: true }) }) }}>
           <MoreHorizontal size={14} />
         </button>
       </div>
@@ -215,7 +215,7 @@ export const OutputsBlock = memo(function OutputsBlock({ paths, taskId, cwd }: {
             <FileChip key={f.path} st={f} taskId={taskId} list={list} cwd={cwd} />
           ))}
           {rest.length > MAX && (
-            <button className="fchip more" title="在右侧「文件」中查看全部" onClick={() => useStore.setState({ preview: null, previewFull: false, rightOpen: true, rightTab: 'files' })}>+{rest.length - MAX}</button>
+            <button className="fchip more" data-tip="在右侧文件列表中查看全部" aria-label={`查看其余 ${rest.length - MAX} 个文件`} onClick={() => useStore.setState({ preview: null, previewFull: false, rightOpen: true, rightTab: 'files' })}>+{rest.length - MAX}</button>
           )}
         </div>
       )}
@@ -247,14 +247,14 @@ export function FilesTab({ taskId, items, cwd }: { taskId: string; items: TItem[
   return (
     <div className="ftab">
       <div className="ftab-bar">
-        <button className="btn sm ghost" onClick={() => setSel(all ? new Set() : new Set(list))}>
+        <button className="btn sm ghost" data-tip={all ? '取消选择所有文件' : '选择所有文件以批量操作'} aria-pressed={all} onClick={() => setSel(all ? new Set() : new Set(list))}>
           {all ? <CheckSquare size={13} /> : <Square size={13} />} {chosen.length ? `已选 ${chosen.length}` : `全部 ${files.length}`}
         </button>
         <span className="sp" />
         {chosen.length > 0 ? (
           <>
             <button className="btn sm" onClick={() => void saveFiles(chosen, taskId)}><Download size={13} /> 另存</button>
-            <button className="btn sm" onClick={(e) => pop(e, batchItems(chosen, taskId))}>更多 <ChevronDown size={12} /></button>
+            <button className="btn sm" data-tip="批量打包、复制或分享所选文件" onClick={(e) => pop(e, batchItems(chosen, taskId))}>更多 <ChevronDown size={12} /></button>
           </>
         ) : (
           <small className="muted">勾选后可一起另存、打包或分享</small>
@@ -268,17 +268,17 @@ export function FilesTab({ taskId, items, cwd }: { taskId: string; items: TItem[
             onClick={() => open(f.path, { taskId, list })}
             onContextMenu={(e) => (e.preventDefault(), setMenu({ x: e.clientX, y: e.clientY, items: fileItems(f.path, { taskId, list }) }))}
           >
-            <button className="frow-check" onClick={(e) => (e.stopPropagation(), toggle(f.path))} title="选择">
+            <button className="frow-check" onClick={(e) => (e.stopPropagation(), toggle(f.path))} data-tip={sel.has(f.path) ? '取消选择此文件' : '选择此文件以批量操作'} aria-label={`${sel.has(f.path) ? '取消选择' : '选择'}文件：${f.name}`} aria-pressed={sel.has(f.path)}>
               {sel.has(f.path) ? <CheckSquare size={14} /> : <Square size={14} />}
             </button>
             {f.kind === 'image' ? <img className="frow-thumb" src={fileUrl(f.path, f.mtime)} alt="" loading="lazy" /> : <KindBadge st={f} />}
-            <div className="frow-main">
+            <button className="frow-main" style={{ textAlign: 'left' }} data-tip="打开文件预览" aria-label={`预览文件：${f.name}`}>
               <span className="frow-name">{f.name}</span>
               <small title={f.path}>{shortPath(f.path, cwd)} · {fmtSize(f.size)} · {relTime(f.mtime)}</small>
-            </div>
+            </button>
             <span className="frow-acts">
-              <button className="icon-btn sm" title={revealLabel()} onClick={(e) => (e.stopPropagation(), revealFile(f.path, taskId))}><FolderOpen size={13} /></button>
-              <button className="icon-btn sm" title="分享" onClick={(e) => (e.stopPropagation(), pop(e, shareItems([f.path], taskId)))}><Share2 size={13} /></button>
+              <button className="icon-btn sm" data-tip={revealLabel()} aria-label={`${revealLabel()}：${f.name}`} onClick={(e) => (e.stopPropagation(), revealFile(f.path, taskId))}><FolderOpen size={13} /></button>
+              <button className="icon-btn sm" data-tip="选择此文件的分享方式" aria-label={`分享文件：${f.name}`} onClick={(e) => (e.stopPropagation(), pop(e, shareItems([f.path], taskId)))}><Share2 size={13} /></button>
             </span>
           </div>
         ))}

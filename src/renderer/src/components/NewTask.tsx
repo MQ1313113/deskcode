@@ -35,6 +35,7 @@ export function NewTask() {
           <span>在</span>
           <Select
             value={draft.cwd}
+            tip={draft.cwd ? `选择 Claude 工作的项目文件夹；当前「${nameOf(draft.cwd)}」` : '选择工作项目，也可新建或添加已有文件夹'}
             items={items}
             width={320}
             onChange={(v) => (v === '__pick' ? void addExisting() : v === '__new' ? openProjectDialog('new') : patch({ cwd: v }))}
@@ -89,7 +90,7 @@ export function NewTask() {
             </div>
             <div className="recent-list">
               {projects.slice(0, 6).map((p) => (
-                <button key={p.path} className={'recent-item' + (p.path === draft.cwd ? ' on' : '')} onClick={() => patch({ cwd: p.path })}>
+                <button key={p.path} className={'recent-item' + (p.path === draft.cwd ? ' on' : '')} aria-pressed={p.path === draft.cwd} data-tip={p.path === draft.cwd ? '当前新任务将在这个项目中工作' : '选择这个项目作为新任务的工作位置'} onClick={() => patch({ cwd: p.path })}>
                   <Folder size={15} />
                   <span className="recent-main">
                     <b>{p.name}</b>

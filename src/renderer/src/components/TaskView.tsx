@@ -132,6 +132,7 @@ export function TaskView() {
                 autoFocus
                 className="title-input"
                 value={title}
+                aria-label="任务名称"
                 onChange={(e) => setTitle(e.target.value)}
                 onBlur={() => setEditing(false)}
                 onKeyDown={(e) => {
@@ -144,7 +145,13 @@ export function TaskView() {
                 }}
               />
             ) : (
-              <h2 className="task-h" title="双击重命名" onDoubleClick={() => (setTitle(task.title), setEditing(true))}>
+              <h2 className="task-h" data-tip="双击或按 Enter 重命名任务" role="button" tabIndex={0} onDoubleClick={() => (setTitle(task.title), setEditing(true))} onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setTitle(task.title)
+                  setEditing(true)
+                }
+              }}>
                 {task.title}
               </h2>
             )}
@@ -154,10 +161,10 @@ export function TaskView() {
             </span>
           </div>
           <div className="top-right">
-            <button className="chip ghost" onClick={() => void api.projects.reveal(task.cwd)} title={`工作文件夹：${task.cwd}${task.dirMode === 'worktree' ? '（独立的 Git 副本）' : task.dirMode === 'folder' ? '（这个任务的专属文件夹）' : ''}`}>
-              {task.dirMode === 'worktree' ? <GitFork size={13} /> : <FolderOpen size={13} />} {baseName(task.cwd)}
+            <button className="chip ghost" onClick={() => void api.projects.reveal(task.cwd)} data-tip="在文件管理器中打开工作文件夹">
+              {task.dirMode === 'worktree' ? <GitFork size={13} /> : <FolderOpen size={13} />} <span title={`工作文件夹：${task.cwd}${task.dirMode === 'worktree' ? '（独立的 Git 副本）' : task.dirMode === 'folder' ? '（这个任务的专属文件夹）' : ''}`}>{baseName(task.cwd)}</span>
             </button>
-            <button className="chip ghost" onClick={() => openMemory(task.id)} title="Claude 自己记的记忆放在哪、和谁共用：点开可以查看、修改、清空">
+            <button className="chip ghost" onClick={() => openMemory(task.id)} data-tip="查看、修改或清空 Claude 记忆">
               <Brain size={13} /> 记忆：{MEM_SHORT[task.memory ?? 'project']}
             </button>
             {git && (
@@ -166,28 +173,28 @@ export function TaskView() {
                 {git.dirty > 0 && <i className="dirty">{git.dirty}</i>}
               </span>
             )}
-            <button className="icon-btn" title="在终端中继续这个会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
+            <button className="icon-btn" data-tip="在终端中继续当前会话" aria-label="在终端中继续当前会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
               <SquareTerminal size={16} />
             </button>
-            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'services' && 'on')} title="服务（开发服务器、API 等长期运行的进程）" onClick={() => toggleRight('services')}>
+            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'services' && 'on')} data-tip={rightOpen && !preview && rightTab === 'services' ? '收起服务面板' : '查看服务输出与启停工具'} aria-label={rightOpen && !preview && rightTab === 'services' ? '收起服务面板' : '打开服务面板'} onClick={() => toggleRight('services')}>
               <Server size={16} />
               {(nSvc > 0 || svcCrashed) && <i className={cx('mini-badge', svcCrashed ? 'bad' : 'live')}>{svcCrashed ? '!' : nSvc}</i>}
             </button>
-            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'changes' && 'on')} title="改动" onClick={() => toggleRight('changes')}>
+            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'changes' && 'on')} data-tip={rightOpen && !preview && rightTab === 'changes' ? '收起文件改动面板' : '查看本任务的文件改动'} aria-label={rightOpen && !preview && rightTab === 'changes' ? '收起文件改动面板' : '打开文件改动面板'} onClick={() => toggleRight('changes')}>
               <FilePen size={16} />
               {nChanges > 0 && <i className="mini-badge">{nChanges}</i>}
             </button>
-            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'files' && 'on')} title="文件（产出、修改和展示过的文件）" onClick={() => toggleRight('files')}>
+            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'files' && 'on')} data-tip={rightOpen && !preview && rightTab === 'files' ? '收起任务文件列表' : '查看产出、修改或展示过的文件'} aria-label={rightOpen && !preview && rightTab === 'files' ? '收起任务文件列表' : '打开任务文件列表'} onClick={() => toggleRight('files')}>
               <Paperclip size={16} />
               {nFiles > 0 && <i className="mini-badge">{nFiles}</i>}
             </button>
-            <button className="icon-btn" title="进度" onClick={() => toggleRight('plan')}>
+            <button className="icon-btn" data-tip={rightOpen && !preview && rightTab === 'plan' ? '收起任务进度' : '查看任务清单与完成进度'} aria-label={rightOpen && !preview && rightTab === 'plan' ? '收起任务进度' : '查看任务进度'} onClick={() => toggleRight('plan')}>
               <ListChecks size={16} />
             </button>
-            <button className="icon-btn" title="操作记录" onClick={() => toggleRight('activity')}>
+            <button className="icon-btn" data-tip={rightOpen && !preview && rightTab === 'activity' ? '收起任务操作记录' : '查看当前任务的操作记录'} aria-label={rightOpen && !preview && rightTab === 'activity' ? '收起任务操作记录' : '查看任务操作记录'} onClick={() => toggleRight('activity')}>
               <ScrollText size={16} />
             </button>
-            <button className={cx('icon-btn', (rightOpen || !!preview) && 'on')} title="侧栏" onClick={() => toggleRight()}>
+            <button className={cx('icon-btn', (rightOpen || !!preview) && 'on')} data-tip={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} aria-label={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} onClick={() => toggleRight()}>
               <PanelRight size={16} />
             </button>
           </div>

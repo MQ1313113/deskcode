@@ -103,6 +103,9 @@ export function ProjectDialog() {
   }
 
   const parentShort = useMemo(() => homeShort(parent, home), [parent, home])
+  const gitTip = !proj.gitAvailable ? '未检测到 Git，请先在环境检测中安装' : git ? '创建项目时初始化 Git 仓库，可记录和回退改动' : '创建项目时不初始化 Git 仓库'
+  const claudeMdTip = claudeMd ? '创建项目说明文件，供 Claude 开始任务时读取' : '不创建项目说明文件，可稍后从项目菜单添加'
+  const trustTip = trust ? `${broad ? '范围很大的目录：' : ''}添加时信任，允许 Claude 读取、修改文件并运行命令` : '暂不信任，首次开始任务时会再次询问'
 
   return (
     <Modal
@@ -139,7 +142,7 @@ export function ProjectDialog() {
               <span>存放位置</span>
               <div className="row">
                 <div className="path-box" title={parent}>{parentShort || '未选择'}</div>
-                <button className="btn" onClick={() => void changeParent()}>更改…</button>
+                <button className="btn" data-tip="选择新项目文件夹的存放位置" onClick={() => void changeParent()}>更改…</button>
               </div>
             </div>
             {name && (
@@ -152,15 +155,15 @@ export function ProjectDialog() {
               </div>
             )}
             <div className="chk-list">
-              <label className={cx('chk-row', !proj.gitAvailable && 'disabled')}>
-                <input type="checkbox" checked={git && proj.gitAvailable} disabled={!proj.gitAvailable} onChange={(e) => setGit(e.target.checked)} />
+              <label className={cx('chk-row', !proj.gitAvailable && 'disabled')} data-tip={gitTip}>
+                <input type="checkbox" data-tip={gitTip} checked={git && proj.gitAvailable} disabled={!proj.gitAvailable} onChange={(e) => setGit(e.target.checked)} />
                 <span>
                   <b>初始化 Git 仓库</b>
                   <small>{proj.gitAvailable ? '运行 git init，之后可以在「改动」里查看 Claude 改了什么、随时回退' : '未检测到 Git，可在左下角「环境检测」中一键安装'}</small>
                 </span>
               </label>
-              <label className="chk-row">
-                <input type="checkbox" checked={claudeMd} onChange={(e) => setClaudeMd(e.target.checked)} />
+              <label className="chk-row" data-tip={claudeMdTip}>
+                <input type="checkbox" data-tip={claudeMdTip} checked={claudeMd} onChange={(e) => setClaudeMd(e.target.checked)} />
                 <span>
                   <b>创建 CLAUDE.md</b>
                   <small>项目说明文件，Claude 每次在这个项目里开始任务都会先读它</small>
@@ -175,7 +178,7 @@ export function ProjectDialog() {
               <span>文件夹</span>
               <div className="row">
                 <div className={cx('path-box', !path && 'empty')} title={path}>{path ? homeShort(path, home) : '还没有选择文件夹'}</div>
-                <button className={cx('btn', !path && 'primary solid')} onClick={() => void pickFolder()}>
+                <button className={cx('btn', !path && 'primary solid')} data-tip="把本机已有文件夹加为项目，不移动或复制原文件" onClick={() => void pickFolder()}>
                   <FolderOpen size={14} /> {path ? '重新选择…' : '选择文件夹…'}
                 </button>
               </div>
@@ -196,8 +199,8 @@ export function ProjectDialog() {
                   <div className="form-note row gap"><ShieldCheck size={14} /> 这个文件夹已信任，可以直接开始任务</div>
                 ) : (
                   <div className="chk-list">
-                    <label className="chk-row">
-                      <input type="checkbox" checked={trust} onChange={(e) => setTrust(e.target.checked)} />
+                    <label className="chk-row" data-tip={trustTip}>
+                      <input type="checkbox" data-tip={trustTip} checked={trust} onChange={(e) => setTrust(e.target.checked)} />
                       <span>
                         <b>信任这个文件夹</b>
                         <small>Claude 可以读取、修改并运行其中的文件和命令；不勾选的话，第一次开始任务时会再问你</small>

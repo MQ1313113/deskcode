@@ -38,7 +38,7 @@ export function Inbox() {
         <h2 className="task-h">站内信</h2>
         <div className="top-right">
           <button className="btn sm" onClick={() => void api.notify.readAll()}><CheckCheck size={14} /> 全部已读</button>
-          <button className="btn sm ghost" onClick={() => void api.notify.clear()}><Trash2 size={14} /> 清空</button>
+          <button className="btn sm ghost" data-tip="清除普通和已处理通知，保留待处理事项" onClick={() => void api.notify.clear()}><Trash2 size={14} /> 清空</button>
         </div>
       </div>
       <div className="page-body">
@@ -79,6 +79,7 @@ export function Inbox() {
                     {crashed && t && (
                       <button
                         className="btn sm ai"
+                        data-tip="将服务最近的输出发到对应任务，让 Claude 排查异常"
                         onClick={() => {
                           void markRead(n.id)
                           void askClaude(svc.id, { taskId: t.id })
@@ -164,7 +165,7 @@ export function OpLogView() {
         <h2 className="task-h">操作记录</h2>
         <div className="top-right">
           <button className="btn sm" onClick={load}><RefreshCw size={14} className={cx(loading && 'spin')} /> 刷新</button>
-          <button className="btn sm" onClick={() => void api.oplog.export().then((p) => p && toast(`已导出：${p}`))}><Download size={14} /> 导出 CSV</button>
+          <button className="btn sm" data-tip="导出全部操作记录，不受当前筛选影响" onClick={() => void api.oplog.export().then((p) => p && toast(`已导出：${p}`))}><Download size={14} /> 导出 CSV</button>
         </div>
       </div>
       <div className="page-body">
@@ -181,7 +182,7 @@ export function OpLogView() {
                 { value: 'system', label: '系统' }
               ]}
             />
-            <input className="input" placeholder="搜索动作 / 内容 / 目录" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input className="input" aria-label="搜索操作记录的动作、内容或目录" placeholder="搜索动作 / 内容 / 目录" value={search} onChange={(e) => setSearch(e.target.value)} />
           </div>
           <div className="oplog-table">
             <div className="oplog-row head">

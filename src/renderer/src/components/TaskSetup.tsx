@@ -78,6 +78,7 @@ export function TaskSetupRow() {
         <span className="setup-lab">工作文件夹</span>
         <Select
           value={dir}
+          tip={`设置本次任务的工作位置。${dirNote}`}
           width={300}
           items={DIR_OPTIONS.map((o) => ({
             value: o.value,
@@ -97,6 +98,7 @@ export function TaskSetupRow() {
         <span className="setup-lab">记忆</span>
         <Select
           value={mem}
+          tip={`选择本次任务的记忆范围；${mem === 'off' ? 'Claude 不读取也不保存自己的记忆，CLAUDE.md 不受影响' : memNote}`}
           width={280}
           items={MEM_OPTIONS.map((o) => ({ value: o.value, label: o.label, hint: o.hint, icon: <Brain size={14} /> }))}
           onChange={(v) => patch({ memory: v as MemoryMode })}
@@ -107,7 +109,7 @@ export function TaskSetupRow() {
             </>
           )}
         />
-        <button className="link-btn" onClick={() => openPrefs(draft.cwd)} title="设置这个项目新建任务时默认怎么选">默认设置…</button>
+        <button className="link-btn" onClick={() => openPrefs(draft.cwd)} data-tip="设置这个项目以后新建任务的工作位置与记忆默认值">默认设置…</button>
       </div>
       <div className="setup-note">
         {dirNote} {memNote}
@@ -144,7 +146,7 @@ export function MemoryFilesBox({ scope, version = 0, extra, onChanged }: { scope
     <div className="mem-box">
       <div className="mem-path">
         <code title={info.dir}>{homeShort(info.dir, app.home)}</code>
-        <button className="link-btn" onClick={() => void api.memory.reveal(scope)}>
+        <button className="link-btn" data-tip={`在${finder}中显示这份记忆的文件夹`} onClick={() => void api.memory.reveal(scope)}>
           <FolderOpen size={13} /> 在{finder}中打开
         </button>
       </div>
@@ -157,7 +159,7 @@ export function MemoryFilesBox({ scope, version = 0, extra, onChanged }: { scope
               <div className="mem-file">
                 <span className="mem-name" title={f.name}>{f.name}</span>
                 <small>{fmtSize(f.size)} · {relTime(f.mtime)}</small>
-                <button className="link-btn" onClick={() => void view(f.name)}>
+                <button className="link-btn" aria-expanded={open === f.name} data-tip={open === f.name ? '收起记忆文件预览' : '只读预览这份记忆文件的内容'} onClick={() => void view(f.name)}>
                   <Eye size={13} /> {open === f.name ? '收起' : '查看'}
                 </button>
               </div>
@@ -174,6 +176,7 @@ export function MemoryFilesBox({ scope, version = 0, extra, onChanged }: { scope
             <button className="btn" onClick={() => setConfirm(false)}>取消</button>
             <button
               className="btn warn"
+              data-tip={`永久删除这份记忆的 ${info.files.length} 个文件，无法恢复`}
               onClick={() =>
                 void api.memory.clear(scope).then((n) => {
                   setConfirm(false)
@@ -187,7 +190,7 @@ export function MemoryFilesBox({ scope, version = 0, extra, onChanged }: { scope
             </button>
           </div>
         ) : (
-          <button className="link-btn danger" onClick={() => setConfirm(true)}>
+          <button className="link-btn danger" data-tip={info.mode === 'project' ? '确认后清空项目共用记忆，会影响共用它的任务；不影响 CLAUDE.md' : '确认后清空这个任务的记忆，不影响项目记忆或 CLAUDE.md'} onClick={() => setConfirm(true)}>
             <Eraser size={13} /> 清空这份记忆…
           </button>
         ))}
@@ -247,6 +250,7 @@ function MemoryPanelInner({ id }: { id: string }) {
               项目共用的记忆里有 {info.projectFiles} 个文件。
               <button
                 className="btn"
+                data-tip="复制项目共用记忆到这个任务，不覆盖同名文件"
                 onClick={() =>
                   void api.memory.copyFromProject(id).then((n) => {
                     toast(n ? `已复制 ${n} 个文件给这个任务` : '没有需要复制的文件（同名的不会覆盖）')
@@ -321,7 +325,7 @@ function PrefsInner({ path }: { path: string }) {
       {inPlan && (
         <div className="mem-copy">
           这个项目里有 {inPlan.tasks.length} 个任务还直接在项目文件夹里工作，文件会混在一起。
-          <button className="btn" onClick={() => (close(), openOrganize(path))}>整理任务文件夹…</button>
+          <button className="btn" data-tip="预览整理方案，让旧任务以后各用专属文件夹，不移动原文件" onClick={() => (close(), openOrganize(path))}>整理任务文件夹…</button>
         </div>
       )}
       <div className="mem-title">项目共用的记忆</div>
@@ -345,8 +349,8 @@ export function OrganizeBanner() {
       </div>
       <small>分布在 {org.projects.length} 个项目里，文件会混在一起。可以一键整理成各自的文件夹，以前的文件不会被移动。</small>
       <div className="org-banner-act">
-        <button className="btn primary solid sm" onClick={() => open()}>一键整理</button>
-        <button className="btn sm" onClick={() => void api.organize.dismiss(org.sig).then(() => useStore.getState().refreshOrganize())}>
+        <button className="btn primary solid sm" data-tip="先预览整理方案；原文件保留在项目文件夹，不会移动或删除" onClick={() => open()}>一键整理</button>
+        <button className="btn sm" data-tip="隐藏这批任务的整理提醒，可从项目菜单再次打开" onClick={() => void api.organize.dismiss(org.sig).then(() => useStore.getState().refreshOrganize())}>
           以后再说
         </button>
       </div>
@@ -374,6 +378,7 @@ function OrganizeInner({ only }: { only?: string }) {
   const nTasks = chosen.reduce((a, p) => a + p.tasks.filter((t) => !t.busy).length, 0)
   const nBusy = chosen.reduce((a, p) => a + p.tasks.filter((t) => t.busy).length, 0)
   const hasMem = chosen.some((p) => p.memoryFiles > 0)
+  const copyMemTip = phase === 'working' ? '正在整理，暂时不能更改记忆复制选项' : copyMem ? '每个任务复制一份项目记忆，之后各记各的，不修改原记忆' : '不复制项目记忆，整理后的任务从空白记忆开始'
   const after = async () => {
     const s = useStore.getState()
     await Promise.all([s.refreshTasks(), s.refreshProjects(), s.refreshOrganize()])
@@ -415,7 +420,7 @@ function OrganizeInner({ only }: { only?: string }) {
         className="org-modal"
         footer={
           <>
-            <button className="btn" disabled={undoing} onClick={() => void undo(b.id)}>
+            <button className="btn" disabled={undoing} data-tip={undoing ? '正在恢复原来的工作位置' : '恢复任务原来的工作位置，已有文件的新文件夹会保留'} onClick={() => void undo(b.id)}>
               <Undo2 size={14} /> {undoing ? '撤销中…' : '撤销整理'}
             </button>
             <button className="btn primary solid" onClick={close}>完成</button>
@@ -453,8 +458,8 @@ function OrganizeInner({ only }: { only?: string }) {
       footer={
         projects.length ? (
           <>
-            <button className="btn" disabled={phase === 'working'} onClick={later}>以后再说</button>
-            <button className="btn primary solid" disabled={phase === 'working' || nTasks === 0} onClick={() => void run()}>
+            <button className="btn" disabled={phase === 'working'} data-tip="关闭并隐藏这批任务的整理提醒，可从项目菜单再次打开" onClick={later}>以后再说</button>
+            <button className="btn primary solid" disabled={phase === 'working' || nTasks === 0} data-tip={phase === 'working' ? '正在为任务创建专属文件夹，请稍候' : nTasks === 0 ? '请选择含有空闲任务的项目，运行中的任务会跳过' : '为所选项目的空闲任务创建专属文件夹，原文件不会移动或删除'} onClick={() => void run()}>
               {phase === 'working' ? (
                 <>
                   <Spinner size={13} /> 正在整理…
@@ -477,7 +482,7 @@ function OrganizeInner({ only }: { only?: string }) {
           {projects.map((p) => (
             <div key={p.path} className={cx('org-proj', !on(p.path) && 'off')}>
               <label className="org-proj-head">
-                <input type="checkbox" checked={on(p.path)} disabled={phase === 'working'} onChange={(e) => setSel((s) => ({ ...s, [p.path]: e.target.checked }))} />
+                <input type="checkbox" checked={on(p.path)} disabled={phase === 'working'} aria-label={`整理项目「${p.name}」的任务`} data-tip={phase === 'working' ? '整理期间不能更改项目选择' : on(p.path) ? '此项目的空闲任务将参与整理' : '此项目不参与本次整理'} onChange={(e) => setSel((s) => ({ ...s, [p.path]: e.target.checked }))} />
                 <b>{p.name}</b>
                 <small title={p.path}>{p.tasks.length} 个任务还在 {homeShort(p.path, useStore.getState().app.home)} 里直接工作</small>
               </label>
@@ -500,8 +505,8 @@ function OrganizeInner({ only }: { only?: string }) {
             <li>整理后可以撤销。</li>
           </ul>
           {hasMem && (
-            <label className="org-check">
-              <input type="checkbox" checked={copyMem} disabled={phase === 'working'} onChange={(e) => setCopyMem(e.target.checked)} />
+            <label className="org-check" data-tip={copyMemTip}>
+              <input type="checkbox" data-tip={copyMemTip} checked={copyMem} disabled={phase === 'working'} onChange={(e) => setCopyMem(e.target.checked)} />
               <span>
                 <b>把项目原有的记忆复制给每个任务一份（推荐）</b>
                 <small>整理后每个任务的记忆是单独一份。复制后它们一开始都带着项目里原有的记忆，之后各记各的；不复制的话，任务从空白记忆开始。</small>
@@ -515,7 +520,7 @@ function OrganizeInner({ only }: { only?: string }) {
           <span>
             上一次整理：{relTime(last.ts)}，{last.tasks.length} 个任务
           </span>
-          <button className="btn" disabled={undoing || phase === 'working'} onClick={() => void undo(last.id)}>
+          <button className="btn" disabled={undoing || phase === 'working'} data-tip={undoing ? '正在撤销上一次整理' : '撤销上一次整理，恢复任务原来的工作位置；已有文件会保留'} onClick={() => void undo(last.id)}>
             <Undo2 size={14} /> {undoing ? '撤销中…' : '撤销那次整理'}
           </button>
         </div>

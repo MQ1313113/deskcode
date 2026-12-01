@@ -311,7 +311,7 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
   const dur = t.endTs ? fmtDuration(t.endTs - t.ts) : ''
   return (
     <div className={cx('tool', status, open && 'open', intercepted && 'intercepted')} data-tid={t.id}>
-      <button className="tool-head" onClick={() => setUserOpen(!open)}>
+      <button className="tool-head" data-tip={open ? '收起工具调用详情' : '查看工具参数与执行结果'} aria-expanded={open} onClick={() => setUserOpen(!open)}>
         <ChevronRight size={13} className="tool-caret" />
         <span className="tool-icon">{meta.icon}</span>
         <span className="tool-verb">{meta.verb}</span>
@@ -351,7 +351,7 @@ const UserMsg = memo(function UserMsg({ it, taskId, cwd }: { it: Extract<TItem, 
       </div>
       <div className="msg-actions">
         <span className="msg-time">{fmtTime(it.ts).slice(11, 16)}</span>
-        <button className="icon-btn sm" title="复制" onClick={() => copyText(it.text)}>
+        <button className="icon-btn sm" data-tip="复制这条消息的文字" aria-label="复制这条消息的文字" onClick={() => copyText(it.text)}>
           <Copy size={13} />
         </button>
       </div>
@@ -365,7 +365,7 @@ const AssistantText = memo(function AssistantText({ it }: { it: Extract<TItem, {
       <Markdown text={it.text} />
       {!it.streaming && (
         <div className="msg-actions">
-          <button className="icon-btn sm" title="复制" onClick={() => copyText(it.text)}>
+          <button className="icon-btn sm" data-tip="复制这条 Claude 回复" aria-label="复制这条 Claude 回复" onClick={() => copyText(it.text)}>
             <Copy size={13} />
           </button>
         </div>
@@ -378,7 +378,7 @@ const Thinking = memo(function Thinking({ it }: { it: Extract<TItem, { kind: 'th
   const [open, setOpen] = useState(false)
   return (
     <div className={cx('think', open && 'open')}>
-      <button className="think-head" onClick={() => setOpen(!open)}>
+      <button className="think-head" data-tip={open ? '收起思考过程' : '展开 Claude 的思考过程'} aria-expanded={open} onClick={() => setOpen(!open)}>
         <ChevronRight size={13} className="tool-caret" />
         <Brain size={13} />
         <span className={cx(it.streaming && 'shimmer')}>{it.streaming ? '正在思考…' : '思考过程'}</span>

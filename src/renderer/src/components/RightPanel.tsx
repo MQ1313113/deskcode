@@ -31,7 +31,7 @@ function Changes({ items, cwd }: { items: TItem[]; cwd: string }) {
       </div>
       {rows.map(({ c, st }) => (
         <div className="change" key={c.path}>
-          <button className="change-head" onClick={() => setOpen((o) => ({ ...o, [c.path]: !o[c.path] }))}>
+          <button className="change-head" data-tip={open[c.path] ? '收起此文件的改动' : '展开此文件的改动'} aria-expanded={!!open[c.path]} onClick={() => setOpen((o) => ({ ...o, [c.path]: !o[c.path] }))}>
             <ChevronRight size={13} className={cx('tool-caret', open[c.path] && 'rot')} />
             <span className="change-path" title={c.path}>{shortPath(c.path, cwd)}</span>
             {c.isNew && <span className="tag new">新</span>}
@@ -126,7 +126,7 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
             </button>
           ))}
         </div>
-        <button className="icon-btn" onClick={() => toggle()} title="收起">
+        <button className="icon-btn" onClick={() => toggle()} data-tip="收起右侧面板" aria-label="收起右侧面板">
           <X size={15} />
         </button>
       </div>

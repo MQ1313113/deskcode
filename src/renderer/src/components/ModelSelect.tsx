@@ -66,11 +66,12 @@ export function ModelSelect({ value, onChange, cwd, up, width = 330, align, clas
         align={align}
         className={className}
         value={value}
+        tip={`切换 Claude 模型；当前 ${cur.label}${cur.hint ? `（${cur.hint}）` : ''}${loading ? '，正在读取模型列表' : ''}`}
         items={items}
         width={width}
         onChange={pick}
         render={() => (
-          <span className="model-chip" title={[cur.label, cur.hint].filter(Boolean).join('\n')}>
+          <span className="model-chip" aria-label={cur.label}>
             {cur.short}
           </span>
         )}
@@ -94,7 +95,7 @@ export function ModelSelect({ value, onChange, cwd, up, width = 330, align, clas
           <p className="muted" style={{ marginTop: 0 }}>
             填写 Claude Code 能识别的模型 ID，效果等同于在终端里执行 <code>/model 模型ID</code>。例如 <code>claude-opus-4-1</code>、<code>opus[1m]</code>，或第三方网关提供的模型名。
           </p>
-          <input className="input" autoFocus value={draft} placeholder="模型 ID" onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && ok()} />
+          <input className="input" autoFocus aria-label="自定义模型 ID" value={draft} placeholder="模型 ID" onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && ok()} />
         </Modal>
       )}
     </>

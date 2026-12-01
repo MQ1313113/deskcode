@@ -2184,3 +2184,18 @@ table.sheet tbody tr:hover td { background: var(--hover); }
 .org-check span { display: flex; flex-direction: column; gap: 2px; }
 .org-check small { color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .org-last { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-2); font-size: 12.5px; }
+
+/* 说明层独立于滚动面板，不参与布局，也不拦截下方按钮。 */
+.control-tip {
+  position: fixed; z-index: 400; top: 0; left: 0; width: max-content;
+  max-width: min(320px, calc(100vw - 16px)); max-height: calc(100vh - 16px);
+  overflow: hidden; overflow-wrap: anywhere; white-space: pre-line;
+  padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 7px;
+  background: var(--text); color: var(--bg); box-shadow: var(--shadow);
+  font: 12px/1.55 var(--font); pointer-events: none;
+}
+[data-tip]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.task-row:focus-within .task-actions { display: flex; }
+.task-row:focus-within :is(.task-time, .task-dir) { visibility: hidden; }
+.group-head:focus-within .group-add, .msg-user:focus-within .msg-actions,
+.msg-ai:focus-within .msg-actions, .frow:focus-within :is(.frow-check, .frow-acts) { opacity: 1; }

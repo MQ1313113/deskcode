@@ -242,7 +242,7 @@ export function SearchPalette() {
       <div className="sp-box">
         <div className="sp-input">
           <Search size={16} />
-          <input autoFocus placeholder="搜索任务、对话内容、命令、文件…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey} />
+          <input autoFocus aria-label="搜索任务、对话、命令和文件" placeholder="搜索任务、对话内容、命令、文件…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey} />
           {busy && <Spinner size={14} />}
           <button className="kbd-btn" onClick={close}>Esc 关闭</button>
         </div>
@@ -257,8 +257,8 @@ export function SearchPalette() {
             )
           })}
           <span className="sp" />
-          <Select value={cwd} items={projItems} onChange={setCwd} align="right" width={200} />
-          <Select value={since} items={TIMES} onChange={setSince} align="right" />
+          <Select value={cwd} items={projItems} onChange={setCwd} align="right" width={200} tip="按项目筛选搜索范围" />
+          <Select value={since} items={TIMES} onChange={setSince} align="right" tip="按时间筛选搜索结果" />
         </div>
         <div className="sp-list" ref={listRef}>
           {!q.trim() && (
@@ -353,6 +353,7 @@ export function FindBar({ scroller, deps }: { scroller: React.RefObject<HTMLDivE
       <input
         ref={input}
         placeholder="在当前对话中查找"
+        aria-label="在当前对话中查找文字"
         value={q}
         onChange={(e) => (setQ(e.target.value), setCur(0))}
         onKeyDown={(e) => {
@@ -362,9 +363,9 @@ export function FindBar({ scroller, deps }: { scroller: React.RefObject<HTMLDivE
         }}
       />
       <small className="find-n">{q ? (n ? `${cur + 1}/${n}` : '无结果') : ''}</small>
-      <button className="icon-btn sm" title="上一个（Shift+Enter）" onClick={() => step(-1)}><ChevronUp size={14} /></button>
-      <button className="icon-btn sm" title="下一个（Enter）" onClick={() => step(1)}><ChevronDown size={14} /></button>
-      <button className="icon-btn sm" title="关闭（Esc）" onClick={close}><X size={14} /></button>
+      <button className="icon-btn sm" data-tip={n ? '上一个匹配（Shift+Enter）' : '没有可跳转的匹配'} aria-label="上一个查找匹配" disabled={!n} onClick={() => step(-1)}><ChevronUp size={14} /></button>
+      <button className="icon-btn sm" data-tip={n ? '下一个匹配（Enter）' : '没有可跳转的匹配'} aria-label="下一个查找匹配" disabled={!n} onClick={() => step(1)}><ChevronDown size={14} /></button>
+      <button className="icon-btn sm" data-tip="关闭对话查找（Esc）" aria-label="关闭对话查找" onClick={close}><X size={14} /></button>
     </div>
   )
 }

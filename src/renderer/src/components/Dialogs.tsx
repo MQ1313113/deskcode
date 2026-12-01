@@ -48,7 +48,7 @@ export function SettingsDialog() {
           </div>
           <div className="field">
             <label>新任务默认权限</label>
-            <Select value={settings.defaultPermissionMode} items={MODE_OPTIONS.filter((m) => !m.danger).map((m) => ({ value: m.value, label: m.label, hint: m.hint }))} onChange={(v) => void save({ defaultPermissionMode: v as PermissionMode })} width={260} />
+            <Select value={settings.defaultPermissionMode} tip="设置以后新建任务默认使用的权限，不改变已有任务" items={MODE_OPTIONS.filter((m) => !m.danger).map((m) => ({ value: m.value, label: m.label, hint: m.hint }))} onChange={(v) => void save({ defaultPermissionMode: v as PermissionMode })} width={260} />
           </div>
           <div className="field">
             <label>新任务默认模型</label>
@@ -63,14 +63,14 @@ export function SettingsDialog() {
               <label>系统通知</label>
               <small>需要你确认、完成或出错时弹出系统通知，并让 Dock / 任务栏图标提醒</small>
             </div>
-            <Toggle on={settings.notifyOS} onChange={(v) => void save({ notifyOS: v })} />
+            <Toggle on={settings.notifyOS} label="系统通知" tip={settings.notifyOS ? '已开启：任务待确认、完成或出错时发送系统通知' : '已关闭：不发送系统通知，站内提醒仍保留'} onChange={(v) => void save({ notifyOS: v })} />
           </div>
           <div className="field row">
             <div>
               <label>提示音</label>
               <small>强提醒事项出现时播放短促的提示音</small>
             </div>
-            <Toggle on={settings.notifySound} onChange={(v) => void save({ notifySound: v })} />
+            <Toggle on={settings.notifySound} label="提示音" tip={settings.notifySound ? '已开启：强提醒出现时播放提示音' : '已关闭：强提醒出现时保持静音'} onChange={(v) => void save({ notifySound: v })} />
           </div>
         </section>
 
@@ -108,10 +108,10 @@ export function SettingsDialog() {
           <div className="field">
             <label>API Key / Token</label>
             <div className="row gap">
-              <Select value={settings.apiKeyKind} items={[{ value: 'apiKey', label: 'API Key' }, { value: 'authToken', label: 'Auth Token' }]} onChange={(v) => void save({ apiKeyKind: v as 'apiKey' | 'authToken' })} />
+              <Select value={settings.apiKeyKind} tip={`选择凭据类型；当前通过 ${settings.apiKeyKind === 'authToken' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'} 传给 Claude Code`} items={[{ value: 'apiKey', label: 'API Key' }, { value: 'authToken', label: 'Auth Token' }]} onChange={(v) => void save({ apiKeyKind: v as 'apiKey' | 'authToken' })} />
               <input className="input grow" type="password" placeholder={settings.apiKeyEnc ? '已加密保存，留空则不修改' : '可选；已用 claude 登录时无需填写'} value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)} />
               {settings.apiKeyEnc && (
-                <button className="btn sm ghost" onClick={() => void save({ apiKeyPlain: '' }).then(() => toast('已清除'))}>清除</button>
+                <button className="btn sm ghost" data-tip="立即清除 DeskCode 保存的 API 凭据，不退出 Claude Code 账号" onClick={() => void save({ apiKeyPlain: '' }).then(() => toast('已清除'))}>清除</button>
               )}
             </div>
           </div>
@@ -120,7 +120,7 @@ export function SettingsDialog() {
             <textarea className="input mono" rows={3} placeholder={'每行一项，例如：\nANTHROPIC_MODEL=claude-sonnet-4-5'} value={extra} onChange={(e) => setExtra(e.target.value)} />
           </div>
           <div className="row gap">
-            <button className="btn primary" onClick={() => void saveNet()}>保存</button>
+            <button className="btn primary" data-tip="保存 Claude Code 与网络配置，新开始的会话使用新配置" onClick={() => void saveNet()}>保存</button>
             <button className="btn" onClick={() => (close(), useStore.setState({ envOpen: true }), void useStore.getState().checkEnv())}>打开环境检测</button>
           </div>
         </section>
@@ -170,13 +170,13 @@ export function EnvWizard() {
 
   const action = (it: EnvCheckItem) => {
     if (it.status === 'ok' || busy) return null
-    if (it.id === 'claude') return <button className="btn sm primary" onClick={() => void one('claude', () => api.env.installClaude())}>{it.fixLabel ?? '安装'}</button>
-    if (it.id === 'git' && it.fixable) return <button className="btn sm" onClick={() => void one('git', () => api.env.installGit())}>{it.fixLabel ?? '安装'}</button>
+    if (it.id === 'claude') return <button className="btn sm primary" data-tip="安装或修复本机 Claude Code，完成后重新检测环境" onClick={() => void one('claude', () => api.env.installClaude())}>{it.fixLabel ?? '安装'}</button>
+    if (it.id === 'git' && it.fixable) return <button className="btn sm" data-tip={app.platform === 'darwin' ? '安装 Git，必要时弹出 macOS 命令行工具安装窗口' : '安装 Git；自动安装失败时打开官方下载页'} onClick={() => void one('git', () => api.env.installGit())}>{it.fixLabel ?? '安装'}</button>
     if (it.id === 'auth' && env?.claudePath)
       return (
         <div className="row gap">
-          <button className="btn sm primary" onClick={() => void api.env.login()}><LogIn size={13} /> 登录账号</button>
-          <button className="btn sm" onClick={() => (useStore.setState({ settingsOpen: true }))}>改用 API Key</button>
+          <button className="btn sm primary" data-tip="启动 Claude Code 登录，在浏览器中完成账号授权" onClick={() => void api.env.login()}><LogIn size={13} /> 登录账号</button>
+          <button className="btn sm" data-tip="打开设置，填写 API Key 或网关凭据，无需账号登录" onClick={() => (useStore.setState({ settingsOpen: true }))}>改用 API Key</button>
         </div>
       )
     return null
@@ -190,13 +190,13 @@ export function EnvWizard() {
       onClose={close}
       footer={
         <>
-          <button className="btn ghost" onClick={() => void api.env.openTerminal(installCmd)}><SquareTerminal size={14} /> 在终端中安装</button>
+          <button className="btn ghost" data-tip="打开系统终端并运行 Claude Code 官方安装命令" onClick={() => void api.env.openTerminal(installCmd)}><SquareTerminal size={14} /> 在终端中安装</button>
           <span className="grow" />
           <button className="btn" disabled={busy} onClick={() => void check()}><RefreshCw size={14} className={cx(envBusy && 'spin')} /> 重新检测</button>
           {ready ? (
             <button className="btn primary" onClick={close}>开始使用</button>
           ) : (
-            <button className="btn primary" disabled={busy} onClick={() => void autoFix()}>
+            <button className="btn primary" disabled={busy} data-tip={busy ? '正在检测或安装组件，请稍候' : '检测环境并安装缺少的 Claude Code 与可自动安装的 Git'} onClick={() => void autoFix()}>
               {busy ? <Spinner size={14} /> : <Wand2 size={14} />} 一键检测并安装
             </button>
           )}
@@ -260,6 +260,7 @@ export function TrustDialog() {
           <button className="btn" onClick={close}>取消</button>
           <button
             className={cx('btn solid', broad ? 'danger' : 'primary')}
+            data-tip={broad ? '信任整个大范围目录，允许 Claude 读取、修改文件并运行命令' : '记住对此文件夹的信任，允许 Claude 读取、修改文件并运行命令'}
             onClick={() => {
               const go = p.onOk
               close()
@@ -303,7 +304,7 @@ export function AlertBanner() {
       <span>
         {n > 1 ? `有 ${n} 个任务` : `任务「${t?.title ?? '未命名'}」`}正在等你确认（共 {outside.length} 项）
       </span>
-      <button className="btn sm" onClick={() => void openTask(first.taskId)}>立即处理</button>
+      <button className="btn sm" data-tip="打开首个待确认任务，查看请求后再决定是否允许" onClick={() => void openTask(first.taskId)}>立即处理</button>
     </div>
   )
 }

@@ -76,7 +76,7 @@ export function UpdateDialog() {
     footer = (
       <>
         <button className="btn" onClick={() => void api.update.cancel()}>取消下载</button>
-        <button className="btn ghost" onClick={closeDialog}>后台继续</button>
+        <button className="btn ghost" data-tip="关闭更新窗口，安装包继续在后台下载" onClick={closeDialog}>后台继续</button>
       </>
     )
   } else if (u.status === 'ready' && info) {
@@ -99,7 +99,7 @@ export function UpdateDialog() {
     footer = (
       <>
         <button className="btn ghost" disabled={installing} onClick={closeDialog}>稍后</button>
-        <button className={cx('btn', running > 0 ? 'warn' : 'primary')} disabled={installing} onClick={() => void doInstall()}>
+        <button className={cx('btn', running > 0 ? 'warn' : 'primary')} disabled={installing} data-tip={installing ? '正在确认退出并准备更新，请稍候' : running > 0 ? `先确认退出任务与服务，再重启更新；会中断 ${running} 个运行或待确认任务` : '先确认退出任务与服务，再重启安装更新；保留历史与设置'} onClick={() => void doInstall()}>
           {installing ? '正在准备更新…' : running > 0 ? '仍然重启并更新' : '重启并更新'}
         </button>
       </>
@@ -132,13 +132,13 @@ export function UpdateDialog() {
     )
     footer = (
       <>
-        <button className="btn ghost" onClick={() => (void api.update.skip(), closeDialog())}>跳过此版本</button>
+        <button className="btn ghost" data-tip="自动检查不再提醒此版本，仍可手动检查；以后新版本不受影响" onClick={() => (void api.update.skip(), closeDialog())}>跳过此版本</button>
         <button className="btn ghost" onClick={closeDialog}>稍后</button>
-        <button className="btn" onClick={() => void api.update.openPage()}>
+        <button className="btn" data-tip="在浏览器中打开 GitHub 发布页，查看说明或手动下载安装包" onClick={() => void api.update.openPage()}>
           <ExternalLink size={13} /> 发布页
         </button>
         {u.canAutoInstall && asset && (
-          <button className="btn primary" onClick={() => void api.update.download()}>
+          <button className="btn primary" data-tip={u.status === 'error' ? '重试下载安装包并校验，完成后由你确认重启' : '下载安装包并校验，完成后由你确认重启，不会立即安装'} onClick={() => void api.update.download()}>
             {u.status === 'error' ? '重试下载' : '下载并更新'}
           </button>
         )}
@@ -153,7 +153,7 @@ export function UpdateDialog() {
     footer = (
       <>
         <button className="btn ghost" onClick={closeDialog}>关闭</button>
-        <button className="btn" onClick={() => void api.update.openPage()}>
+        <button className="btn" data-tip="在浏览器中打开 GitHub 发布页，查看说明或手动下载安装包" onClick={() => void api.update.openPage()}>
           <ExternalLink size={13} /> 发布页
         </button>
         <button className="btn primary" onClick={() => void api.update.check()}>重新检查</button>
@@ -235,12 +235,12 @@ export function UpdateSettings() {
         </div>
         <div className="row gap">
           {hasNew && (
-            <button className="btn primary" onClick={() => useStore.setState({ updateOpen: true, settingsOpen: false })}>
+            <button className="btn primary" data-tip={u?.status === 'ready' ? '查看更新内容与重启确认，不会立即重启' : u?.status === 'downloading' ? '查看安装包的下载进度' : '查看新版本内容和下载选项'} onClick={() => useStore.setState({ updateOpen: true, settingsOpen: false })}>
               <ArrowUpCircle size={14} /> 查看新版本
             </button>
           )}
           {u?.status === 'error' && !hasNew && (
-            <button className="btn" onClick={() => void api.update.openPage()}>
+            <button className="btn" data-tip="在浏览器中打开 GitHub 发布页，查看说明或手动下载安装包" onClick={() => void api.update.openPage()}>
               <ExternalLink size={13} /> 发布页
             </button>
           )}
@@ -254,7 +254,7 @@ export function UpdateSettings() {
           <label>自动检查更新</label>
           <small>启动时和之后每隔几小时检查一次 GitHub 上的新版本</small>
         </div>
-        <Toggle on={settings.autoCheckUpdate} onChange={(v) => void save({ autoCheckUpdate: v })} />
+        <Toggle on={settings.autoCheckUpdate} label="自动检查更新" tip={settings.autoCheckUpdate ? '已开启：启动时及之后定期检查新版本' : '已关闭：只在你点击检查更新时检查'} onChange={(v) => void save({ autoCheckUpdate: v })} />
       </div>
       <div className="field row">
         <div>
@@ -265,7 +265,7 @@ export function UpdateSettings() {
       </div>
       {u && !u.canAutoInstall && u.manualReason && <div className="upd-warn"><CircleAlert size={14} /> {u.manualReason}</div>}
       <details className="upd-adv">
-        <summary>高级：更新源 / 私有仓库 / 下载加速</summary>
+        <summary data-tip="设置 GitHub 更新仓库、只读 Token 与下载加速线路">高级：更新源 / 私有仓库 / 下载加速</summary>
         <div className="field">
           <label>更新源（GitHub 仓库）</label>
           <input className="input" placeholder={u?.repo ? `默认 ${u.repo}` : '用户名/仓库名，例如 yourname/deskcode'} value={repo} onChange={(e) => setRepo(e.target.value)} />
@@ -279,7 +279,7 @@ export function UpdateSettings() {
             <label>自动选择下载线路</label>
             <small>直连 GitHub 很慢或连不上时，自动测试并改用更快的公共加速线路（ghfast.top、gh-proxy.com 等）。无论走哪条线路，安装包都会用 GitHub 官方的 SHA-256 校验，被篡改会自动丢弃并改为直连重下。</small>
           </div>
-          <Toggle on={settings.updateAutoMirror !== false} onChange={(v) => void save({ updateAutoMirror: v })} />
+          <Toggle on={settings.updateAutoMirror !== false} label="自动选择下载线路" tip={settings.updateAutoMirror !== false ? '已开启：直连缓慢时可自动使用公共加速线路，仍校验安装包' : '已关闭：不自动切换公共线路；固定加速前缀仍可使用'} onChange={(v) => void save({ updateAutoMirror: v })} />
         </div>
         <div className="field">
           <label>固定加速前缀</label>
@@ -288,6 +288,7 @@ export function UpdateSettings() {
         <div className="row gap">
           <button
             className="btn primary"
+            data-tip="保存更新仓库、固定加速前缀及新填写的 Token"
             onClick={() => {
               void save({ updateRepo: repo.trim(), updateMirror: mirror.trim(), ...(tok ? { updateTokenPlain: tok } : {}) }).then(() => {
                 setTok('')
@@ -298,7 +299,7 @@ export function UpdateSettings() {
             保存
           </button>
           {settings.updateTokenEnc && (
-            <button className="btn ghost" onClick={() => void save({ updateTokenPlain: '' }).then(() => toast('已清除 Token'))}>清除 Token</button>
+            <button className="btn ghost" data-tip="立即清除已保存的 GitHub 更新 Token，私有仓库可能无法再检查或下载" onClick={() => void save({ updateTokenPlain: '' }).then(() => toast('已清除 Token'))}>清除 Token</button>
           )}
         </div>
       </details>
@@ -325,7 +326,7 @@ export function VersionChip() {
   else if (u?.status === 'error') badge = <span className="vc-badge bad">检查失败</span>
   return (
     <div className="vc-wrap" ref={ref}>
-      <button className={cx('vchip', hasNew && 'new', u?.status === 'downloading' && 'dl')} onClick={() => setOpen((o) => !o)} title={hasNew ? '有新版本，点击查看' : '版本与更新'}>
+      <button className={cx('vchip', hasNew && 'new', u?.status === 'downloading' && 'dl')} onClick={() => setOpen((o) => !o)} aria-label="版本与更新菜单" aria-expanded={open} data-tip={open ? '收起版本与更新菜单' : checking ? '正在检查更新，打开菜单查看版本信息' : u?.status === 'ready' ? '新版本已下载，打开菜单查看重启更新选项' : u?.status === 'downloading' ? '后台下载中，打开菜单查看下载进度' : hasNew ? '发现新版本，打开菜单查看更新选项' : u?.status === 'error' ? '检查更新失败，打开菜单查看错误并重试' : '查看版本、更新记录与更新设置'}>
         {u?.status === 'downloading' ? <Spinner size={10} /> : <i className="vc-dot" />}
         {label}
       </button>
@@ -338,7 +339,7 @@ export function VersionChip() {
             {[u?.lastCheck ? `上次检查 ${hm(u.lastCheck)}` : '尚未检查', u?.repo ? `更新源 ${u.repo}` : '未配置更新源'].join(' · ')}
           </div>
           {hasNew && u?.info && (
-            <button className="vc-new" onClick={() => (setOpen(false), useStore.setState({ updateOpen: true }))}>
+            <button className="vc-new" data-tip={u.status === 'ready' ? '打开更新确认窗口，不会立即重启' : u.status === 'downloading' ? '查看下载进度，不中断后台下载' : u.status === 'error' ? '查看更新错误与重试选项' : '查看新版本内容与下载选项'} onClick={() => (setOpen(false), useStore.setState({ updateOpen: true }))}>
               <ArrowUpCircle size={14} />
               <span>{u.status === 'ready' ? `v${u.info.version} 已下载好，点此重启更新` : u.status === 'downloading' ? `正在下载 v${u.info.version}（${pct(u.progress)}%）` : u.status === 'error' ? `v${u.info.version} 更新出错，点此查看` : `发现新版本 v${u.info.version}，点此查看`}</span>
             </button>
@@ -390,8 +391,8 @@ export function UpdateBanner() {
     <div className="alert-banner upd-banner" role="alert">
       <ArrowUpCircle size={16} />
       <span>{u.status === 'ready' ? `新版本 v${u.info.version} 已下载好，重启即可更新` : `发现新版本 v${u.info.version}（当前 v${u.current}）`}</span>
-      <button className="btn sm" onClick={() => useStore.setState({ updateOpen: true })}>查看</button>
-      <button className="btn sm ghost" onClick={() => useStore.setState({ updateBannerHidden: u.info!.version })}>稍后</button>
+      <button className="btn sm" data-tip={u.status === 'ready' ? '查看更新内容与重启确认，不会立即重启' : '查看新版本内容与下载选项'} onClick={() => useStore.setState({ updateOpen: true })}>查看</button>
+      <button className="btn sm ghost" data-tip="仅隐藏此版本的更新横幅，仍可从版本菜单查看" onClick={() => useStore.setState({ updateBannerHidden: u.info!.version })}>稍后</button>
     </div>
   )
 }

@@ -29,14 +29,14 @@ export interface MenuItem {
 }
 
 /** 下拉选择：用于模式 / 模型 / 项目等 */
-export function Select({ value, items, onChange, up, align = 'left', className, render, width }: { value: string; items: MenuItem[]; onChange: (v: string) => void; up?: boolean; align?: 'left' | 'right'; className?: string; render?: (cur: MenuItem | undefined) => ReactNode; width?: number }) {
+export function Select({ value, items, onChange, up, align = 'left', className, render, width, tip }: { value: string; items: MenuItem[]; onChange: (v: string) => void; up?: boolean; align?: 'left' | 'right'; className?: string; render?: (cur: MenuItem | undefined) => ReactNode; width?: number; tip?: string }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   useOutside(ref, () => setOpen(false), open)
   const cur = items.find((i) => i.value === value)
   return (
     <div className={cx('pop-wrap', className)} ref={ref}>
-      <button type="button" className={cx('chip', open && 'on', cur?.danger && 'danger')} onClick={() => setOpen((o) => !o)}>
+      <button type="button" data-tip={open ? undefined : tip} aria-expanded={open} className={cx('chip', open && 'on', cur?.danger && 'danger')} onClick={() => setOpen((o) => !o)}>
         {render ? render(cur) : cur?.label}
         <ChevronDown size={13} className="chip-caret" />
       </button>
@@ -162,7 +162,7 @@ export function Modal({ title, onClose, children, footer, width = 560, closable 
           <div className="modal-head">
             <div className="modal-title">{title}</div>
             {closable && onClose && (
-              <button className="icon-btn" onClick={onClose} title="关闭">
+              <button className="icon-btn" onClick={onClose} aria-label="关闭" data-tip="关闭当前窗口（Esc）">
                 <X size={16} />
               </button>
             )}
@@ -175,9 +175,9 @@ export function Modal({ title, onClose, children, footer, width = 560, closable 
   )
 }
 
-export function Toggle({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+export function Toggle({ on, onChange, disabled, label, tip }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean; label?: string; tip?: string }) {
   return (
-    <button type="button" role="switch" aria-checked={on} disabled={disabled} className={cx('toggle', on && 'on')} onClick={() => onChange(!on)}>
+    <button type="button" role="switch" aria-checked={on} aria-label={label} data-tip={tip} disabled={disabled} className={cx('toggle', on && 'on')} onClick={() => onChange(!on)}>
       <span />
     </button>
   )

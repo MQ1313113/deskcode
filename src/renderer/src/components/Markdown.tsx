@@ -41,7 +41,8 @@ function Pre({ children }: { children?: ReactNode }) {
         <span>{lang ?? 'text'}</span>
         <button
           className="icon-btn sm"
-          title="复制"
+          data-tip={ok ? '代码已复制' : '复制此代码块'}
+          aria-label={ok ? '代码已复制' : '复制此代码块'}
           onClick={() => {
             copyText(code)
             setOk(true)
@@ -69,7 +70,8 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
           a: ({ href, children }) => (
             <a
               href={href}
-              title={href && !isRemote(href) && ctx.openFile ? '在 DeskCode 中预览' : href}
+              title={href && !isRemote(href) && ctx.openFile ? undefined : href}
+              data-tip={href && localOf(href, ctx.base, ctx.home) && ctx.openFile ? '在 DeskCode 中预览此文件' : undefined}
               onClick={(e) => {
                 e.preventDefault()
                 if (href && /^https?:\/\//.test(href)) void api.app.openExternal(href)
@@ -86,7 +88,12 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
             const s = typeof src === 'string' ? src : ''
             const p = localOf(s, ctx.base, ctx.home)
             const click = p && ctx.openFile ? () => ctx.openFile!(p) : undefined
-            return <img src={p ? fileUrl(p) : s} alt={alt ?? ''} className={click ? 'md-img local' : 'md-img'} onClick={click} />
+            return <img src={p ? fileUrl(p) : s} alt={alt ?? ''} className={click ? 'md-img local' : 'md-img'} data-tip={click ? '打开本地图片预览' : undefined} role={click ? 'button' : undefined} tabIndex={click ? 0 : undefined} aria-label={click ? `预览图片${alt ? '：' + alt : ''}` : undefined} onClick={click} onKeyDown={click ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                click()
+              }
+            } : undefined} />
           },
           table: ({ children }) => (
             <div className="md-table">

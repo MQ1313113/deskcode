@@ -81,7 +81,7 @@ function ServiceCard({ v, sel, now, onSel }: { v: ServiceView; sel: boolean; now
   const meta: ReactNode[] = []
   if (live && url)
     meta.push(
-      <a key="url" className="svc-link" title={`在浏览器中打开 ${url}`} onClick={(e) => (e.stopPropagation(), void api.services.openUrl(url))}>
+      <a key="url" className="svc-link" href={url} data-tip="在浏览器中打开服务地址" onClick={(e) => (e.preventDefault(), e.stopPropagation(), void api.services.openUrl(url))}>
         {shortUrl(url)} <ExternalLink size={11} />
       </a>
     )
@@ -109,7 +109,8 @@ function ServiceCard({ v, sel, now, onSel }: { v: ServiceView; sel: boolean; now
     { value: 'div', label: '', divider: true },
     {
       value: 'del',
-      label: '删除服务',
+      label: <span data-tip={live ? '先停止服务，再删除配置和日志' : '删除服务配置和所有运行日志'}>删除服务</span>,
+      hint: live ? '会先停止服务，并删除日志' : '配置和日志都会删除',
       danger: true,
       icon: <Trash2 size={14} />,
       onClick: () => {
@@ -120,15 +121,15 @@ function ServiceCard({ v, sel, now, onSel }: { v: ServiceView; sel: boolean; now
   return (
     <div className={cx('svc-card', r.status, sel && 'sel')} onClick={onSel}>
       <div className="svc-top">
-        <b className="svc-name" title={v.name}>{v.name}</b>
+        <button className="svc-name" style={{ fontWeight: 600, textAlign: 'left' }} data-tip={`${sel ? '当前服务的输出已在下方显示' : '查看此服务的运行输出'}\n${v.name} · ${v.command}`} aria-label={`查看服务输出：${v.name}`}>{v.name}</button>
         <StatusBadge v={v} />
         <span className="svc-acts" onClick={(e) => e.stopPropagation()}>
           {live ? (
             <>
-              <button className="icon-btn sm" title="重启" disabled={r.status === 'stopping'} onClick={() => void act(v.id, 'restart')}>
+              <button className="icon-btn sm" data-tip={r.status === 'stopping' ? '服务正在停止，暂不能重启' : '停止后重新启动此服务'} aria-label={`重启服务：${v.name}`} disabled={r.status === 'stopping'} onClick={() => void act(v.id, 'restart')}>
                 <RotateCw size={14} />
               </button>
-              <button className="btn sm" disabled={r.status === 'stopping'} onClick={() => void act(v.id, 'stop')}>
+              <button className="btn sm" data-tip={r.status === 'stopping' ? '服务正在停止' : '停止此服务及其子进程'} disabled={r.status === 'stopping'} onClick={() => void act(v.id, 'stop')}>
                 <Square size={10} fill="currentColor" /> 停止
               </button>
             </>
@@ -137,7 +138,7 @@ function ServiceCard({ v, sel, now, onSel }: { v: ServiceView; sel: boolean; now
               <Play size={11} fill="currentColor" /> 启动
             </button>
           )}
-          <button className="icon-btn sm" title="更多" onClick={(e) => setMenu({ x: e.clientX, y: e.clientY })}>
+          <button className="icon-btn sm" data-tip="编辑、复制命令或删除此服务" aria-label={`更多服务操作：${v.name}`} onClick={(e) => setMenu({ x: e.clientX, y: e.clientY })}>
             <Ellipsis size={15} />
           </button>
         </span>
@@ -148,7 +149,7 @@ function ServiceCard({ v, sel, now, onSel }: { v: ServiceView; sel: boolean; now
       {r.status === 'crashed' && (
         <div className="svc-crash" onClick={(e) => e.stopPropagation()}>
           {r.lastError && <span className="svc-err" title={r.lastError}>{r.lastError}</span>}
-          <button className="btn sm ai" onClick={() => void ask(v.id)}>
+          <button className="btn sm ai" data-tip="将最近的输出发到会话，让 Claude 排查异常" onClick={() => void ask(v.id)}>
             <Sparkles size={12} /> 让 Claude 看看
           </button>
         </div>
@@ -163,11 +164,11 @@ function BgCard({ b, sel, onSel }: { b: BgTaskView; sel: boolean; onSel: () => v
   return (
     <div className={cx('svc-card bg', bgClass(b.status), sel && 'sel')} onClick={onSel}>
       <div className="svc-top">
-        <b className="svc-name" title={b.description || b.command}>{b.description || '后台命令'}</b>
+        <button className="svc-name" style={{ fontWeight: 600, textAlign: 'left' }} data-tip={`${sel ? '当前后台命令的输出已在下方显示' : '查看此后台命令的输出'}\n${b.description || b.command || '后台命令'}`} aria-label={`查看后台命令输出：${b.description || b.command || b.id}`}>{b.description || '后台命令'}</button>
         <span className={cx('svc-badge', bgClass(b.status))}>{BG_LABEL[b.status]}</span>
         <span className="svc-acts" onClick={(e) => e.stopPropagation()}>
           {b.status === 'running' && b.canStop && (
-            <button className="btn sm" onClick={() => void api.services.bgStop(b.id).then((ok) => !ok && toast('会话已结束，后台命令也已随之结束'))}>
+            <button className="btn sm" data-tip="停止 Claude 的此条后台命令" onClick={() => void api.services.bgStop(b.id).then((ok) => !ok && toast('会话已结束，后台命令也已随之结束'))}>
               <Square size={10} fill="currentColor" /> 停止
             </button>
           )}
@@ -204,7 +205,7 @@ export function ServicesTab({ cwd }: { taskId: string; cwd: string }) {
         <div className="svc-head">
           <b>本项目的服务</b>
           <span className="grow" />
-          <button className="btn sm" onClick={() => useStore.setState({ svcDetect: cwd })}>
+          <button className="btn sm" data-tip="从项目配置中查找可添加的服务命令" onClick={() => useStore.setState({ svcDetect: cwd })}>
             <ScanSearch size={13} /> 从项目识别
           </button>
           <button className="btn sm" onClick={() => useStore.setState({ svcEdit: { project: cwd } })}>
@@ -263,7 +264,7 @@ function Line({ l, q }: { l: ServiceLogLine; q: string }) {
       {l.s === 'in' && <span className="ln-in">› </span>}
       {parts.map((p, i) =>
         i % 2 === 1 ? (
-          <a key={i} onClick={() => void api.services.openUrl(p.replace(/[.,;:]+$/, ''))}>
+          <a key={i} href={p.replace(/[.,;:]+$/, '')} title="" data-tip="在浏览器中打开此输出地址" onClick={(e) => (e.preventDefault(), void api.services.openUrl(p.replace(/[.,;:]+$/, '')))}>
             {p}
           </a>
         ) : (
@@ -377,7 +378,7 @@ function ServiceConsole({ id }: { id: string }) {
           {name} · 输出
         </span>
         <span className="grow" />
-        <button className={cx('con-btn icon', searching && 'on')} title="搜索输出" onClick={() => (setSearching((x) => !x), setQ(''))}>
+        <button className={cx('con-btn icon', searching && 'on')} data-tip={searching ? '关闭输出搜索并清除关键词' : '搜索并筛选输出行'} aria-label={searching ? '关闭输出搜索' : '搜索服务输出'} onClick={() => (setSearching((x) => !x), setQ(''))}>
           <Search size={13} />
         </button>
         {runs.length > 1 && (
@@ -390,10 +391,10 @@ function ServiceConsole({ id }: { id: string }) {
             }}
           />
         )}
-        <button className="con-btn icon" title="保存为文件" onClick={() => void api.services.saveLog(id, latest ? undefined : (runSel ?? undefined), filter === 'err').then((p) => p && toast(`已保存：${p}`))}>
+        <button className="con-btn icon" data-tip={filter === 'err' ? '保存所选运行的错误与警告日志' : '保存所选运行的完整日志'} aria-label="保存运行日志为文件" onClick={() => void api.services.saveLog(id, latest ? undefined : (runSel ?? undefined), filter === 'err').then((p) => p && toast(`已保存：${p}`))}>
           <Download size={13} />
         </button>
-        <button className="con-btn icon" title="复制当前显示的输出" onClick={() => (copyText(textOf()), toast(`已复制 ${shown.length} 行`))}>
+        <button className="con-btn icon" data-tip="复制当前筛选后显示的输出行" aria-label="复制当前显示的输出" onClick={() => (copyText(textOf()), toast(`已复制 ${shown.length} 行`))}>
           <Copy size={13} />
         </button>
       </div>
@@ -402,21 +403,21 @@ function ServiceConsole({ id }: { id: string }) {
           <button className={cx(filter === 'all' && 'on')} onClick={() => setFilter('all')}>
             全部
           </button>
-          <button className={cx(filter === 'err' && 'on')} onClick={() => setFilter('err')}>
+          <button className={cx(filter === 'err' && 'on')} data-tip="仅显示错误与警告行" onClick={() => setFilter('err')}>
             仅错误{nErr > 0 && <i>{nErr > 999 ? '999+' : nErr}</i>}
           </button>
         </div>
         <span className="grow" />
-        <button className="con-btn ai" title="把最近的输出发到当前会话，让 Claude 分析" onClick={() => void ask(id, { errorsOnly: filter === 'err' })}>
+        <button className="con-btn ai" data-tip={filter === 'err' ? '发送最近一次运行的错误与警告给 Claude' : '发送最近一次运行的输出给 Claude 分析'} onClick={() => void ask(id, { errorsOnly: filter === 'err' })}>
           <Sparkles size={13} /> 发给 Claude 分析{filter === 'err' ? '（仅错误）' : ''}
         </button>
       </div>
       {searching && (
         <div className="con-search">
           <Search size={12} />
-          <input autoFocus placeholder="在输出中搜索…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && (setSearching(false), setQ(''))} />
+          <input autoFocus aria-label="搜索服务输出" placeholder="在输出中搜索…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && (setSearching(false), setQ(''))} />
           {ql && <small>{shown.length} 行</small>}
-          <button className="con-btn" onClick={() => (setSearching(false), setQ(''))}>
+          <button className="con-btn" data-tip="关闭输出搜索并清除关键词" aria-label="关闭输出搜索" onClick={() => (setSearching(false), setQ(''))}>
             <X size={12} />
           </button>
         </div>
@@ -451,6 +452,8 @@ function ServiceConsole({ id }: { id: string }) {
             <span className="con-prompt">›</span>
             <input
               value={input}
+              aria-label="向服务进程输入文字"
+              data-tip={canInput ? '按 Enter 发送一行，↑↓ 查看输入历史' : live ? '当前进程不支持输入' : '启动服务后才能输入'}
               disabled={!canInput}
               placeholder={canInput ? '向进程输入，Enter 发送…' : live ? '这个进程不能接收输入' : '服务未运行'}
               onChange={(e) => setInput(e.target.value)}
@@ -479,11 +482,11 @@ function ServiceConsole({ id }: { id: string }) {
           </>
         )}
         {!isBg && (
-          <button className="con-key" disabled={!live} title={platform === 'win32' ? 'Windows 上等同于停止' : '发送中断信号（SIGINT）'} onClick={ctrlC}>
+          <button className="con-key" disabled={!live} data-tip={!live ? '服务未运行，无法中断' : platform === 'win32' ? 'Windows 上会停止服务及其子进程' : '向服务发送中断信号（SIGINT）'} onClick={ctrlC}>
             Ctrl+C
           </button>
         )}
-        <button className="con-key" title="清空当前显示（不影响日志文件）" onClick={() => setFloor(lines[lines.length - 1]?.n ?? 0)}>
+        <button className="con-key" data-tip="清除当前显示，不删除运行日志" onClick={() => setFloor(lines[lines.length - 1]?.n ?? 0)}>
           清屏
         </button>
       </div>
@@ -495,7 +498,7 @@ function RunPicker({ runs, value, onChange }: { runs: ServiceView['runs']; value
   const [open, setOpen] = useState<{ x: number; y: number } | null>(null)
   return (
     <>
-      <button className="con-btn" title="查看之前几次运行的输出" onClick={(e) => setOpen({ x: e.clientX - 160, y: e.clientY + 10 })}>
+      <button className="con-btn" data-tip="选择最近几次运行的日志" onClick={(e) => setOpen({ x: e.clientX - 160, y: e.clientY + 10 })}>
         <History size={13} /> 运行记录
       </button>
       {open && (
@@ -534,7 +537,7 @@ export function ServicePills({ cwd }: { cwd: string }) {
         const port = r.ports[0] ?? (v.ready.kind === 'port' && live ? v.ready.port : undefined)
         return (
           <span key={v.id} className={cx('svc-pill', r.status)}>
-            <button className="pill-main" title={`${v.name} · ${STATUS_LABEL[r.status]}\n${v.command}\n点击查看输出`} onClick={() => open(v.id)}>
+            <button className="pill-main" data-tip={`在服务面板查看此服务的输出\n${v.name} · ${STATUS_LABEL[r.status]} · ${v.command}`} onClick={() => open(v.id)}>
               <i className="dot" />
               <span className="pill-name">{v.name}</span>
               {r.status === 'running' && port && <span className="pill-port">:{port}</span>}
@@ -543,23 +546,23 @@ export function ServicePills({ cwd }: { cwd: string }) {
               {r.status === 'crashed' && <span className="pill-st">异常退出</span>}
             </button>
             {r.status === 'crashed' && (
-              <button className="pill-ask" title="把最近的输出发给 Claude 分析" onClick={() => void ask(v.id)}>
+              <button className="pill-ask" data-tip="将最近的输出发给 Claude 排查异常" onClick={() => void ask(v.id)}>
                 <Sparkles size={11} /> 让 Claude 看看
               </button>
             )}
-            <button className="pill-act" title={live ? '停止' : '启动'} disabled={r.status === 'stopping'} onClick={() => void act(v.id, live ? 'stop' : 'start')}>
+            <button className="pill-act" data-tip={r.status === 'stopping' ? '服务正在停止' : live ? '停止此服务及其子进程' : '启动此服务'} aria-label={`${live ? '停止' : '启动'}服务：${v.name}`} disabled={r.status === 'stopping'} onClick={() => void act(v.id, live ? 'stop' : 'start')}>
               {live ? <Square size={9} fill="currentColor" /> : <Play size={10} fill="currentColor" />}
             </button>
           </span>
         )
       })}
       {list.length > MAX && (
-        <button className="svc-pill more" onClick={() => open(null)}>
+        <button className="svc-pill more" data-tip="打开服务面板查看全部服务" aria-label={`查看其余 ${list.length - MAX} 个服务`} onClick={() => open(null)}>
           +{list.length - MAX}
         </button>
       )}
       {nBg > 0 && (
-        <button className="svc-pill bg" title="Claude 在后台运行的命令" onClick={() => open(null)}>
+        <button className="svc-pill bg" data-tip="在服务面板查看或停止 Claude 的后台命令" onClick={() => open(null)}>
           <i className="dot" /> 后台命令 {nBg}
         </button>
       )}
@@ -681,7 +684,7 @@ export function ServiceEditDialog() {
           <button className="btn ghost" onClick={close}>
             取消
           </button>
-          <button className="btn" disabled={busy} onClick={() => void save(false)}>
+          <button className="btn" data-tip={st.id ? '只保存配置，不重启当前进程' : '保存服务配置，不立即启动'} disabled={busy} onClick={() => void save(false)}>
             {st.id ? '保存' : '只添加'}
           </button>
           <button className="btn primary" disabled={busy} onClick={() => void save(true)}>
@@ -703,8 +706,8 @@ export function ServiceEditDialog() {
         <div className="fld">
           <span>运行目录</span>
           <div className="row">
-            <input className="input mono" value={cwd} placeholder={`项目目录（${homeShort(st.project, home)}）`} onChange={(e) => setCwd(e.target.value)} />
-            <button className="btn" onClick={() => void api.projects.pick().then((p) => p && setCwd(p))}>
+            <input className="input mono" aria-label="服务运行目录" value={cwd} placeholder={`项目目录（${homeShort(st.project, home)}）`} onChange={(e) => setCwd(e.target.value)} />
+            <button className="btn" data-tip="选择服务命令的运行文件夹" onClick={() => void api.projects.pick().then((p) => p && setCwd(p))}>
               选择…
             </button>
           </div>
@@ -723,12 +726,12 @@ export function ServiceEditDialog() {
             ]}
           />
           {kind === 'port' && (
-            <input className="input mono narrow" inputMode="numeric" value={port} placeholder="端口，例如 5173" onChange={(e) => (setPort(e.target.value.replace(/[^\d]/g, '')), setTouchedPort(true))} />
+            <input className="input mono narrow" aria-label="服务就绪端口" inputMode="numeric" value={port} placeholder="端口，例如 5173" onChange={(e) => (setPort(e.target.value.replace(/[^\d]/g, '')), setTouchedPort(true))} />
           )}
-          {kind === 'log' && <input className="input mono" value={pattern} placeholder="例如：ready in  或  /listening on .*:\d+/" onChange={(e) => setPattern(e.target.value)} />}
+          {kind === 'log' && <input className="input mono" aria-label="服务就绪输出匹配规则" data-tip="匹配就绪文字，也支持 /正则表达式/" value={pattern} placeholder="例如：ready in  或  /listening on .*:\d+/" onChange={(e) => setPattern(e.target.value)} />}
           {kind === 'delay' && (
             <div className="row">
-              <input className="input mono narrow" inputMode="decimal" value={delay} onChange={(e) => setDelay(e.target.value)} />
+              <input className="input mono narrow" aria-label="服务就绪等待秒数" inputMode="decimal" value={delay} onChange={(e) => setDelay(e.target.value)} />
               <small>秒后仍在运行即算启动成功</small>
             </div>
           )}
@@ -796,7 +799,7 @@ export function DetectDialog() {
           <button className="btn ghost" onClick={close}>
             取消
           </button>
-          <button className="btn primary" disabled={!sel.length || busy} onClick={() => void add()}>
+          <button className="btn primary" data-tip="添加所选服务配置，不立即启动" disabled={!sel.length || busy} onClick={() => void add()}>
             添加所选{sel.length ? `（${sel.length}）` : ''}
           </button>
         </>
@@ -829,7 +832,8 @@ export function DetectDialog() {
               ) : (
                 <button
                   className="icon-btn sm"
-                  title="修改后再添加"
+                  data-tip="修改识别出的服务配置后再添加"
+                  aria-label={`修改后再添加服务：${d.name}`}
                   onClick={(e) => {
                     e.preventDefault()
                     useStore.setState({ svcDetect: null, svcEdit: detectedToEdit(d, cwd) })

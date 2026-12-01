@@ -193,7 +193,7 @@ export function PermissionCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
             <Check size={14} /> 允许一次
           </button>
           {req.canAlwaysAllow && (
-            <button className="btn" onClick={() => void respond(req.requestId, { behavior: 'allow', always: true })}>
+            <button className="btn" data-tip="本会话内同类操作不再询问" onClick={() => void respond(req.requestId, { behavior: 'allow', always: true })}>
               本会话内始终允许
             </button>
           )}
@@ -275,10 +275,10 @@ export function ServiceAddCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
         </div>
       ) : (
         <div className="ask-foot">
-          <button className="btn primary" onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: true } })}>
+          <button className="btn primary" data-tip={replaces ? '替换服务配置并启动，运行中的会重启' : '保存服务配置并立即启动'} onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: true } })}>
             <Play size={13} /> {replaces ? '更新并启动' : '添加并启动'}
           </button>
-          <button className="btn" onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: false } })}>
+          <button className="btn" data-tip={replaces ? '只替换配置，不主动启动服务' : '保存服务配置，稍后可手动启动'} onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: false } })}>
             {replaces ? '只更新，不启动' : '只添加，不启动'}
           </button>
           <button className="btn ghost" onClick={() => setDenying(true)}>
@@ -342,7 +342,7 @@ export function QuestionCard({ req }: { req: PermissionRequestInfo }) {
               {q.options.map((o) => {
                 const on = (picked[qi] ?? []).includes(o.label) && !(useOther[qi] && !q.multiSelect)
                 return (
-                  <button key={o.label} className={cx('q-opt', on && 'on')} onClick={() => toggle(qi, o.label, q.multiSelect)}>
+                  <button key={o.label} className={cx('q-opt', on && 'on')} aria-pressed={on} onClick={() => toggle(qi, o.label, q.multiSelect)}>
                     <span className={cx('q-mark', q.multiSelect && 'sq')}>{on && <Check size={11} />}</span>
                     <span className="q-text">
                       <b>{o.label}</b>
@@ -352,18 +352,23 @@ export function QuestionCard({ req }: { req: PermissionRequestInfo }) {
                 )
               })}
               <div className={cx('q-opt other', useOther[qi] && 'on')}>
-                <span
+                <button
+                  type="button"
                   className={cx('q-mark', q.multiSelect && 'sq')}
+                  data-tip={useOther[qi] ? '取消自填答案' : '选择自填答案'}
+                  aria-label={`${useOther[qi] ? '取消' : '选择'}第 ${qi + 1} 题的自填答案`}
+                  aria-pressed={!!useOther[qi]}
                   onClick={() => {
                     setUseOther((u) => ({ ...u, [qi]: !u[qi] }))
                     if (!q.multiSelect) setPicked((p) => ({ ...p, [qi]: [] }))
                   }}
                 >
                   {useOther[qi] && <Check size={11} />}
-                </span>
+                </button>
                 <input
                   className="q-input"
                   placeholder="其他（自己填写）"
+                  aria-label={`第 ${qi + 1} 题的自填答案`}
                   value={other[qi] ?? ''}
                   onFocus={() => {
                     setUseOther((u) => ({ ...u, [qi]: true }))
@@ -380,7 +385,7 @@ export function QuestionCard({ req }: { req: PermissionRequestInfo }) {
         <button className="btn primary" disabled={!complete} onClick={submit}>
           提交回答
         </button>
-        <button className="btn ghost" onClick={() => void respond(req.requestId, { behavior: 'deny', message: '用户跳过了这些问题，请按你的最佳判断继续，或稍后再问。' })}>
+        <button className="btn ghost" data-tip="不回答这些问题，让 Claude 自行判断或稍后再问" onClick={() => void respond(req.requestId, { behavior: 'deny', message: '用户跳过了这些问题，请按你的最佳判断继续，或稍后再问。' })}>
           跳过
         </button>
       </div>
@@ -431,10 +436,10 @@ export function PlanCard({ req }: { req: PermissionRequestInfo }) {
         </div>
       ) : (
         <div className="ask-foot">
-          <button className="btn primary" onClick={() => void respond(req.requestId, { behavior: 'allow', switchMode: 'acceptEdits' })}>
+          <button className="btn primary" data-tip="开始执行计划，文件编辑不再逐项询问" onClick={() => void respond(req.requestId, { behavior: 'allow', switchMode: 'acceptEdits' })}>
             批准并开始（自动接受编辑）
           </button>
-          <button className="btn" onClick={() => void respond(req.requestId, { behavior: 'allow', switchMode: 'default' })}>
+          <button className="btn" data-tip="开始执行计划，需要审批的操作仍逐项询问" onClick={() => void respond(req.requestId, { behavior: 'allow', switchMode: 'default' })}>
             批准（逐项确认）
           </button>
           <button className="btn ghost" onClick={() => setRevising(true)}>
@@ -520,17 +525,17 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
             第 {idx + 1} / {n} 项
           </b>
           <span className="pending-nav">
-            <button className="icon-btn sm" aria-label="上一项" title="上一项（←）" onClick={() => go(idx - 1)}>
+            <button className="icon-btn sm" aria-label="上一项待确认事项" data-tip="上一项待确认事项（←）" onClick={() => go(idx - 1)}>
               <ChevronLeft size={16} />
             </button>
             {n <= 8 && (
               <span className="pending-dots">
                 {perms.map((p, i) => (
-                  <button key={p.requestId} aria-label={`第 ${i + 1} 项：${labelOf(p)}`} title={`第 ${i + 1} 项：${labelOf(p)}`} className={cx('pdot', i === idx && 'on')} onClick={() => go(i)} />
+                  <button key={p.requestId} aria-label={`查看第 ${i + 1} 项：${labelOf(p)}`} data-tip={`${i === idx ? '当前' : '查看'}第 ${i + 1} 项：${labelOf(p)}`} aria-current={i === idx ? 'step' : undefined} className={cx('pdot', i === idx && 'on')} onClick={() => go(i)} />
                 ))}
               </span>
             )}
-            <button className="icon-btn sm" aria-label="下一项" title="下一项（→）" onClick={() => go(idx + 1)}>
+            <button className="icon-btn sm" aria-label="下一项待确认事项" data-tip="下一项待确认事项（→）" onClick={() => go(idx + 1)}>
               <ChevronRight size={16} />
             </button>
           </span>
@@ -539,7 +544,7 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
             <span className="pending-actions">
               <button
                 className={cx('btn sm', armed ? 'warn' : 'primary')}
-                title="对所有命令 / 文件操作点“允许一次”，不会记住为“始终允许”"
+                data-tip={armed ? `再次点击允许 ${batchable.length} 项操作，仅限这一次` : '批量允许工具操作，不含提问、计划与添加服务'}
                 onClick={() => {
                   if (!armed) return setArmed(true)
                   setArmed(false)
@@ -550,6 +555,7 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
               </button>
               <button
                 className="btn sm ghost"
+                data-tip={`立即拒绝 ${batchable.length} 项工具操作，不含提问、计划与添加服务`}
                 onClick={() => {
                   setArmed(false)
                   batchable.forEach((p) => void respond(p.requestId, { behavior: 'deny' }))
@@ -612,10 +618,10 @@ export function LostBanner({ taskId, lost }: { taskId: string; lost: LostPerm })
         </ul>
       </div>
       <div className="lost-act">
-        <button className="btn sm primary" onClick={() => void redo()} title="把这些操作告诉 Claude，请它重新执行，需要确认的地方会再问你">
+        <button className="btn sm primary" onClick={() => void redo()} data-tip="请求重新执行被取消的操作，需要审批时会再询问">
           <RotateCcw size={13} /> 让 Claude 重新执行
         </button>
-        <button className="btn sm ghost" onClick={() => void done()}>
+        <button className="btn sm ghost" onClick={() => void done()} data-tip="关闭提醒，不重新执行这些操作">
           知道了
         </button>
       </div>

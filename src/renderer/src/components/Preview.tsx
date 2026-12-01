@@ -90,25 +90,25 @@ export function PreviewPane({ taskId, cwd, items }: { taskId: string; cwd: strin
     <aside className={cx('preview', full && 'full')} style={full ? undefined : { width: w }}>
       {!full && <div className="pv-resizer" onMouseDown={startDrag} />}
       <div className="pv-head drag">
-        <button className="btn sm ghost" onClick={back} title="返回文件列表"><ChevronLeft size={14} /> 文件</button>
+        <button className="btn sm ghost" onClick={back} data-tip="关闭预览并返回任务文件列表"><ChevronLeft size={14} /> 文件</button>
         {st && <KindBadge st={st} />}
         <div className="pv-title">
           <b title={p.path}>{p.title || name}</b>
           <small title={p.path}>{[st?.exists ? fmtSize(st.size) : '', homeShort(dir, home)].filter(Boolean).join(' · ')}</small>
         </div>
         <span className="sp" />
-        <button className="icon-btn" title="重新载入" onClick={() => setRev((r) => r + 1)}><RotateCw size={15} /></button>
-        <button className="icon-btn" title={full ? '退出全屏（Esc）' : '全屏'} onClick={() => useStore.setState({ previewFull: !full })}>
+        <button className="icon-btn" data-tip="重新读取文件并刷新预览" aria-label="刷新文件预览" onClick={() => setRev((r) => r + 1)}><RotateCw size={15} /></button>
+        <button className="icon-btn" data-tip={full ? '退出全屏预览（Esc）' : '全屏预览文件'} aria-label={full ? '退出全屏预览' : '全屏预览文件'} onClick={() => useStore.setState({ previewFull: !full })}>
           {full ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
         </button>
-        <button className="icon-btn" title="关闭预览" onClick={close}><X size={16} /></button>
+        <button className="icon-btn" data-tip="关闭文件预览" aria-label="关闭文件预览" onClick={close}><X size={16} /></button>
       </div>
       <div className="pv-tools">
         <button className="btn sm" onClick={() => void openDefault(p.path, taskId)}><SquareArrowOutUpRight size={13} /> 用默认应用打开</button>
         <button className="btn sm" onClick={() => revealFile(p.path, taskId)}><FolderOpen size={13} /> {revealLabel()}</button>
         <button className="btn sm" onClick={() => void saveFiles([p.path], taskId)}><Download size={13} /> 另存为…</button>
-        <button className="btn sm" onClick={() => void copyFiles([p.path], taskId)}><Copy size={13} /> 复制文件</button>
-        <button className="btn sm primary" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4 }) }}>
+        <button className="btn sm" data-tip="复制文件本身，系统不支持时复制路径" onClick={() => void copyFiles([p.path], taskId)}><Copy size={13} /> 复制文件</button>
+        <button className="btn sm primary" data-tip="选择当前文件的分享方式" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4 }) }}>
           <Share2 size={13} /> 分享 <ChevronDown size={12} />
         </button>
       </div>
@@ -167,7 +167,12 @@ function ImageView({ url, name }: { url: string; name: string }) {
   const [bad, setBad] = useState(false)
   if (bad) return <Empty>无法显示这张图片</Empty>
   return (
-    <div className={cx('pv-img', fit ? 'fit' : 'actual')} onClick={() => setFit((f) => !f)} title={fit ? '点击查看原始大小' : '点击适应窗口'}>
+    <div className={cx('pv-img', fit ? 'fit' : 'actual')} role="button" tabIndex={0} aria-label={fit ? '查看图片原始大小' : '让图片适应窗口'} data-tip={fit ? '查看图片原始大小' : '让图片适应窗口'} onClick={() => setFit((f) => !f)} onKeyDown={(e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        setFit((f) => !f)
+      }
+    }}>
       <img src={url} alt={name} onLoad={(e) => setDims(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} onError={() => setBad(true)} />
       {dims && <span className="pv-dims">{dims} · {fit ? '适应窗口' : '原始大小'}</span>}
     </div>

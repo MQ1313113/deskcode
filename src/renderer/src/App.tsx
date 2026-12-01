@@ -7,6 +7,7 @@ import { TaskView } from './components/TaskView'
 import { Inbox, OpLogView } from './components/Pages'
 import { AlertBanner, EnvWizard, SettingsDialog, TrustDialog } from './components/Dialogs'
 import { Toast } from './components/ui'
+import { TooltipLayer } from './components/TooltipLayer'
 import { ChangelogDialog, UpdateBanner, UpdateDialog } from './components/Update'
 import { SearchPalette } from './components/SearchPalette'
 import { DetectDialog, ServiceEditDialog } from './components/Services'
@@ -99,6 +100,7 @@ export default function App() {
       <OrganizeDialog />
       <TrustDialog />
       <Toast msg={toast} />
+      <TooltipLayer />
     </div>
   )
 }

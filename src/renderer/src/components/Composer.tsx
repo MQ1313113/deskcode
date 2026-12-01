@@ -278,20 +278,20 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
       {(images.length > 0 || files.length > 0) && (
         <div className="thumbs">
           {images.map((im, i) => (
-            <div className="thumb" key={i} title={im.path || im.name || '图片'}>
-              <img src={im.preview} alt="" />
-              <button title="移除" onClick={() => setImages((p) => p.filter((_, k) => k !== i))}>
+            <div className="thumb" key={i}>
+              <img src={im.preview} alt={im.name || '图片附件'} title={im.path || im.name || '图片'} />
+              <button data-tip="从这条消息中移除图片，不删除原文件" aria-label={`移除图片附件：${im.name || `第 ${i + 1} 张图片`}`} onClick={() => setImages((p) => p.filter((_, k) => k !== i))}>
                 <X size={11} />
               </button>
             </div>
           ))}
           {files.map((f, i) => (
-            <div className="achip" key={f.path} title={f.path}>
+            <div className="achip" key={f.path}>
               {f.isDir ? <Folder size={15} className="fchip-dir" /> : <KindBadge st={{ kind: f.kind }} small />}
-              <span className="achip-name">{f.name}</span>
+              <span className="achip-name" title={f.path}>{f.name}</span>
               {!f.isDir && f.size != null && <small>{fmtSize(f.size)}</small>}
               {f.isDir && <small>文件夹</small>}
-              <button title="移除" onClick={() => setFiles((p) => p.filter((_, k) => k !== i))}>
+              <button data-tip={`从这条消息中移除${f.isDir ? '文件夹' : '文件'}，不删除原文件`} aria-label={`移除${f.isDir ? '文件夹' : '文件'}附件：${f.name}`} onClick={() => setFiles((p) => p.filter((_, k) => k !== i))}>
                 <X size={11} />
               </button>
             </div>
@@ -301,6 +301,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
       <textarea
         ref={ta}
         rows={big ? 3 : 1}
+        aria-label="任务消息"
         value={text}
         placeholder={placeholder ?? '给 Claude 发消息…  @ 引用文件，/ 使用命令'}
         onChange={(e) => {
@@ -325,12 +326,13 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
       />
       <div className="composer-bar">
         <div className="composer-left">
-          <button type="button" className="icon-btn" title={`添加文件：图片、表格（CSV / Excel）、文档、PDF、压缩包${isMac ? '、文件夹' : ''}等\n也可以直接拖进来或粘贴`} onClick={() => void pickFiles()}>
+          <button type="button" className="icon-btn" data-tip={`添加图片、文档${isMac ? '或文件夹' : '等附件'}；也可拖入或粘贴`} aria-label={isMac ? '添加文件或文件夹附件' : '添加文件附件'} onClick={() => void pickFiles()}>
             <Paperclip size={17} />
           </button>
           <Select
             up
             value={mode}
+            tip={`选择 Claude 的操作权限；当前${MODE_OPTIONS.find((m) => m.value === mode)?.label ?? mode}${mode === 'bypassPermissions' ? '，修改文件和运行命令不再询问' : ''}`}
             items={modeItems}
             width={250}
             onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
@@ -341,11 +343,11 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
         <div className="composer-right">
           <span className="kbd-hint">{isMac ? '⏎ 发送 · ⇧⏎ 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
           {running && !canSend ? (
-            <button className="send stop" onClick={onStop} title="停止">
+            <button className="send stop" onClick={onStop} data-tip="停止当前任务的运行，保留对话记录" aria-label="停止当前任务">
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button className="send" disabled={!canSend} onClick={send} title={running ? '发送（将排在当前任务之后）' : '发送'}>
+            <button className="send" disabled={!canSend} onClick={send} data-tip={!canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
               <ArrowUp size={17} />
             </button>
           )}
@@ -363,6 +365,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
               </button>
               <button
                 className="btn danger solid"
+                data-tip="允许 Claude 不经询问修改、删除文件并运行任意命令"
                 onClick={() => {
                   setBypassAsk(false)
                   onMode('bypassPermissions')

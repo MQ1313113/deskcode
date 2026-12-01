@@ -16,10 +16,10 @@ const DND_TASK = 'application/x-deskcode-task'
 const DND_PROJ = 'application/x-deskcode-project'
 
 function StatusMark({ t }: { t: TaskListItem }) {
-  if (t.state === 'running') return <span className="st running" title="运行中"><Spinner size={12} /></span>
-  if (t.state === 'waiting') return <span className="st waiting" title="等待你确认" />
-  if (t.state === 'error') return <span className="st error" title="出错" />
-  if (t.unread) return <span className="st unread" title="有新结果" />
+  if (t.state === 'running') return <span className="st running" title="运行中" aria-label="任务运行中"><Spinner size={12} /></span>
+  if (t.state === 'waiting') return <span className="st waiting" title="等待你确认" aria-label="任务等待你确认" />
+  if (t.state === 'error') return <span className="st error" title="出错" aria-label="任务出错" />
+  if (t.unread) return <span className="st unread" title="有新结果" aria-label="任务有未读结果" />
   return <span className="st none" />
 }
 
@@ -30,6 +30,7 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (v: string 
       autoFocus
       className="rename-input"
       value={v}
+      aria-label="修改显示名称"
       onChange={(e) => setV(e.target.value)}
       onClick={(e) => e.stopPropagation()}
       onBlur={() => onDone(null)}
@@ -93,6 +94,7 @@ function ProjectNote({ cwd, name, onClose }: { cwd: string; name: string; onClos
       <textarea
         className="note-edit"
         autoFocus
+        aria-label="项目说明内容"
         spellCheck={false}
         disabled={st.loading}
         value={text}
@@ -272,7 +274,7 @@ export function Sidebar() {
   for (const g of groups) if (!collapsed[g.cwd]) for (const t of g.list.slice(0, more[g.cwd] ? 999 : 8)) shown.push(t.id)
   if (showArchived) for (const t of archived) shown.push(t.id)
 
-  const clickRow = (e: React.MouseEvent, t: TaskListItem) => {
+  const clickRow = (e: React.MouseEvent | React.KeyboardEvent, t: TaskListItem) => {
     if (e.metaKey || e.ctrlKey) {
       // 第一次 ⌘ 点选时，把正在看的任务也算进来，和访达 / 资源管理器的习惯一致
       const auto = !noAuto.current && activeId && activeId !== t.id && view === 'task' && shown.includes(activeId)
@@ -307,6 +309,10 @@ export function Sidebar() {
       <div
         key={t.id}
         className={cx('task-row', on && 'on', isSel && 'sel', t.state === 'waiting' && 'waiting')}
+        role="button"
+        tabIndex={isRen ? -1 : 0}
+        aria-label={`任务：${t.title}`}
+        aria-current={on ? 'page' : undefined}
         draggable={!isRen}
         onMouseDown={(e) => e.shiftKey && e.preventDefault()}
         onDragStart={(e) => {
@@ -330,6 +336,13 @@ export function Sidebar() {
           setDropOn(null)
         }}
         onClick={(e) => !isRen && clickRow(e, t)}
+        onKeyDown={(e) => {
+          if (isRen || e.target !== e.currentTarget || e.nativeEvent.isComposing) return
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            clickRow(e, t)
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault()
           if (isSel && selTasks.length > 1) return setMenu({ x: e.clientX, y: e.clientY, ts: selTasks })
@@ -350,17 +363,17 @@ export function Sidebar() {
           <span className="task-title">{t.title}</span>
         )}
         {!isRen && gone && t.project && (
-          <span className="task-dir warn" title={`原文件夹「${baseName(t.cwd)}」已不在。下次发消息时，会在「${projName(t.group)}」的项目文件夹里继续对话\n${homeShort(t.cwd, app.home)}`}>
+          <span className="task-dir warn" aria-label="原工作文件夹已不在，下次在所属项目文件夹继续" title={`原文件夹「${baseName(t.cwd)}」已不在。下次发消息时，会在「${projName(t.group)}」的项目文件夹里继续对话\n${homeShort(t.cwd, app.home)}`}>
             <AlertTriangle size={11} />
           </span>
         )}
         {!isRen && !gone && t.project && (
-          <span className="task-dir" title={`从「${projName(t.home)}」移过来的任务，仍在「${baseName(t.cwd)}」文件夹里运行；从下一条消息起可以用这个项目的说明和文件\n${homeShort(t.cwd, app.home)}`}>
+          <span className="task-dir" aria-label="从其他项目移入，仍在原文件夹运行" title={`从「${projName(t.home)}」移过来的任务，仍在「${baseName(t.cwd)}」文件夹里运行；从下一条消息起可以用这个项目的说明和文件\n${homeShort(t.cwd, app.home)}`}>
             <Folder size={11} />
           </span>
         )}
         {!isRen && !!sub && (
-          <span className="task-dir" title={`在子文件夹「${sub}」里运行\n${homeShort(t.cwd, app.home)}`}>
+          <span className="task-dir" aria-label={`在子文件夹「${sub}」中运行`} title={`在子文件夹「${sub}」里运行\n${homeShort(t.cwd, app.home)}`}>
             <Folder size={11} />
           </span>
         )}
@@ -368,10 +381,10 @@ export function Sidebar() {
           <>
             <span className="task-time">{t.state === 'waiting' ? <b className="need">待确认</b> : relTime(t.updatedAt)}</span>
             <span className="task-actions">
-              <button className="icon-btn sm" title={t.pinned ? '取消置顶' : '置顶'} onClick={(e) => (e.stopPropagation(), void api.tasks.patch(t.id, { pinned: !t.pinned }).then(refresh))}>
+              <button className="icon-btn sm" data-tip={t.archived ? t.pinned ? '取消置顶，任务仍保留在「已归档」' : '标记为置顶，取消归档后显示在侧栏顶部' : t.pinned ? '取消置顶，让任务回到所属项目列表' : '把任务固定在侧栏顶部'} aria-label={t.pinned ? '取消置顶任务' : '置顶任务'} onClick={(e) => (e.stopPropagation(), void api.tasks.patch(t.id, { pinned: !t.pinned }).then(refresh))}>
                 {t.pinned ? <PinOff size={13} /> : <Pin size={13} />}
               </button>
-              <button className="icon-btn sm" title={t.archived ? '取消归档' : '归档'} onClick={(e) => (e.stopPropagation(), void api.tasks.patch(t.id, { archived: !t.archived }).then(refresh))}>
+              <button className="icon-btn sm" data-tip={t.archived ? '取消归档，恢复到任务列表' : `收进「已归档」，保留对话记录${t.state === 'running' || t.state === 'waiting' ? '，不会停止任务' : ''}`} aria-label={t.archived ? '取消归档任务' : '归档任务'} onClick={(e) => (e.stopPropagation(), void api.tasks.patch(t.id, { archived: !t.archived }).then(refresh))}>
                 {t.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
               </button>
             </span>
@@ -518,13 +531,14 @@ export function Sidebar() {
     <aside className="sidebar" style={{ width: w ?? width }}>
       <div className="sidebar-top drag" />
       <div className="side-section">
-        <button className={cx('new-btn', view === 'new' && 'on')} onClick={() => openNew()}>
+        <button className={cx('new-btn', view === 'new' && 'on')} data-tip={`创建新任务（${modKey()}N）`} onClick={() => openNew()}>
           <Plus size={16} /> 新任务
         </button>
         <div className="search">
           <Search size={14} />
           <input
             placeholder="搜索任务、对话内容…"
+            aria-label="筛选任务，按 Enter 搜索全部对话历史"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
@@ -533,14 +547,15 @@ export function Sidebar() {
               else if (e.key === 'Escape') setQ('')
             }}
           />
-          <button className="kbd" title="在全部历史记录中搜索" onClick={() => useStore.getState().openSearch(q.trim())}>{modKey()}K</button>
+          <button className="kbd" data-tip={`搜索全部任务与对话历史（${modKey()}K）`} aria-label="打开全局历史搜索" onClick={() => useStore.getState().openSearch(q.trim())}>{modKey()}K</button>
         </div>
         {sel.length > 0 ? (
           <div className="sel-bar">
             <span className="sel-count">已选 {sel.length} 个</span>
             <button
               className="sel-btn"
-              title="移到项目"
+              data-tip="更改所选任务的项目分组；原文件夹存在时仍在原位置运行"
+              aria-haspopup="menu"
               onClick={(e) => {
                 const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
                 setMenu({ x: r.left, y: r.bottom + 4, ts: selTasks, move: true })
@@ -548,21 +563,21 @@ export function Sidebar() {
             >
               <FolderInput size={13} /> 移到
             </button>
-            <button className="sel-btn" title={selAllArch ? '取消归档' : '归档'} onClick={() => patchMany(selTasks, { archived: !selAllArch })}>
+            <button className="sel-btn" data-tip={selAllArch ? `恢复所选 ${sel.length} 个任务到列表` : '归档所选任务，保留对话记录，不会停止运行'} onClick={() => patchMany(selTasks, { archived: !selAllArch })}>
               {selAllArch ? <ArchiveRestore size={13} /> : <Archive size={13} />} {selAllArch ? '取消归档' : '归档'}
             </button>
-            <button className="sel-btn danger" title="删除" onClick={() => setDelTasks(selTasks)}>
+            <button className="sel-btn danger" data-tip={`确认后永久删除所选 ${sel.length} 个任务的会话记录`} aria-label={`删除所选 ${sel.length} 个任务`} onClick={() => setDelTasks(selTasks)}>
               <Trash2 size={13} />
             </button>
-            <button className="icon-btn sm" title="取消选择（Esc）" onClick={clearSel}>
+            <button className="icon-btn sm" data-tip="取消任务多选（Esc）" aria-label="取消任务多选" onClick={clearSel}>
               <X size={13} />
             </button>
           </div>
         ) : (
           <div className="filters">
-            <button className={cx(filter === 'all' && 'on')} onClick={() => setFilter('all')}>全部</button>
-            <button className={cx(filter === 'active' && 'on')} onClick={() => setFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
-            <button className={cx(filter === 'todo' && 'on')} onClick={() => setFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
+            <button className={cx(filter === 'all' && 'on')} aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部</button>
+            <button className={cx(filter === 'active' && 'on')} aria-pressed={filter === 'active'} data-tip="只看正在运行或等待确认的未归档任务" onClick={() => setFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
+            <button className={cx(filter === 'todo' && 'on')} aria-pressed={filter === 'todo'} data-tip="只看待确认、出错或有未读结果的未归档任务" onClick={() => setFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
           </div>
         )}
       </div>
@@ -583,7 +598,7 @@ export function Sidebar() {
         {(groups.length > 0 || !empty) && (
           <div className="section-head">
             <span>项目</span>
-            <button className="icon-btn sm" title="新建项目（新建文件夹或选择已有文件夹）" onClick={() => openProjectDialog()}>
+            <button className="icon-btn sm" data-tip={`新建项目文件夹或添加已有文件夹（${modKey()}Shift+N）`} aria-label="新建或添加项目" onClick={() => openProjectDialog()}>
               <FolderPlus size={14} />
             </button>
           </div>
@@ -643,6 +658,10 @@ export function Sidebar() {
             >
               <div
                 className={cx('group-head', pmenu?.cwd === g.cwd && 'menu-on')}
+                role="button"
+                tabIndex={isRen ? -1 : 0}
+                aria-label={`项目：${projName(g.cwd)}`}
+                aria-expanded={!isCol}
                 draggable={!isRen}
                 onDragStart={(e) => {
                   pdrag.current = g.cwd
@@ -654,8 +673,15 @@ export function Sidebar() {
                   setPdrop(null)
                 }}
                 onClick={() => !isRen && setCollapsed((c) => ({ ...c, [g.cwd]: !c[g.cwd] }))}
+                onKeyDown={(e) => {
+                  if (isRen || e.target !== e.currentTarget || e.nativeEvent.isComposing) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setCollapsed((c) => ({ ...c, [g.cwd]: !c[g.cwd] }))
+                  }
+                }}
                 onContextMenu={(e) => (e.preventDefault(), setPmenu({ x: e.clientX, y: e.clientY, cwd: g.cwd }))}
-                title={`${homeShort(g.cwd, app.home)}\n拖动可调整项目顺序`}
+                data-tip={isRen ? undefined : `${isCol ? '展开' : '收起'}项目任务；拖动可调整项目顺序`}
               >
                 {isCol ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 {isRen ? (
@@ -667,15 +693,15 @@ export function Sidebar() {
                     }}
                   />
                 ) : (
-                  <span className="group-name">{projName(g.cwd)}</span>
+                  <span className="group-name" title={homeShort(g.cwd, app.home)}>{projName(g.cwd)}</span>
                 )}
                 {!isRen && isPin && (
-                  <span className="group-pin" title="置顶的项目">
+                  <span className="group-pin" title="置顶的项目" aria-label="已置顶项目">
                     <Pin size={11} />
                   </span>
                 )}
                 {g.missing && (
-                  <span className="group-warn" title="文件夹不见了（可能在访达 / 资源管理器里被改名、移动或删除）。可在项目菜单里「找到改名后的文件夹…」">
+                  <span className="group-warn" data-tip={`文件夹可能在${app.platform === 'darwin' ? '访达' : '资源管理器'}中被改名、移动或删除；可从项目菜单定位新位置`} aria-label="项目文件夹不见了">
                     <AlertTriangle size={12} />
                   </span>
                 )}
@@ -684,7 +710,10 @@ export function Sidebar() {
                   <>
                     <button
                       className="icon-btn sm group-add"
-                      title="项目操作"
+                      data-tip={g.missing ? '打开项目菜单，定位文件夹或管理项目' : '打开项目菜单，编辑说明、设置记忆或管理任务'}
+                      aria-label={`项目「${projName(g.cwd)}」的操作菜单`}
+                      aria-haspopup="menu"
+                      aria-expanded={pmenu?.cwd === g.cwd}
                       onClick={(e) => {
                         e.stopPropagation()
                         const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -694,7 +723,7 @@ export function Sidebar() {
                       <MoreHorizontal size={13} />
                     </button>
                     {!g.missing && (
-                      <button className="icon-btn sm group-add" title="在此项目新建任务" onClick={(e) => (e.stopPropagation(), openNew(g.cwd))}>
+                      <button className="icon-btn sm group-add" data-tip={`在「${projName(g.cwd)}」中创建新任务`} aria-label={`在项目「${projName(g.cwd)}」中新建任务`} onClick={(e) => (e.stopPropagation(), openNew(g.cwd))}>
                         <Plus size={13} />
                       </button>
                     )}
@@ -705,7 +734,7 @@ export function Sidebar() {
               {!isCol && g.list.length === 0 &&
                 (g.missing ? (
                   <div className="proj-empty warn">
-                    文件夹不见了 · <b role="button" onClick={() => void relocate(g.cwd)}>找到改名后的文件夹</b> · <b role="button" onClick={() => setRmProj(g.cwd)}>移除</b>
+                    文件夹不见了 · <b role="button" tabIndex={0} data-tip="选择项目文件夹的新位置，恢复项目关联" onClick={() => void relocate(g.cwd)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void relocate(g.cwd) } }}>找到改名后的文件夹</b> · <b role="button" tabIndex={0} data-tip="从侧栏隐藏项目，不删除磁盘文件或会话记录" onClick={() => setRmProj(g.cwd)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setRmProj(g.cwd) } }}>移除</b>
                   </div>
                 ) : (
                   <button className={cx('proj-empty', view === 'new' && useStore.getState().draft.cwd === g.cwd && 'on')} onClick={() => openNew(g.cwd)}>
@@ -730,7 +759,7 @@ export function Sidebar() {
         {!empty && !pinned.length && !groups.length && !archived.length && <div className="side-empty">没有符合条件的任务</div>}
         {archived.length > 0 && (
           <div className="group">
-            <div className="group-head" onClick={() => setShowArchived((v) => !v)}>
+            <div className="group-head" role="button" tabIndex={0} aria-expanded={showArchived} data-tip={showArchived ? '收起已归档任务' : '展开已归档任务，可继续对话或取消归档'} onClick={() => setShowArchived((v) => !v)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setShowArchived((v) => !v) } }}>
               {showArchived ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               <Archive size={12} /> <span className="group-name">已归档</span>
               <span className="group-count">{archived.length}</span>
@@ -741,24 +770,24 @@ export function Sidebar() {
       </div>
 
       <div className="side-foot">
-        <button className={cx('foot-btn', view === 'inbox' && 'on')} onClick={() => setView('inbox')} title="站内信">
+        <button className={cx('foot-btn', view === 'inbox' && 'on')} onClick={() => setView('inbox')} data-tip={badge > 0 ? `查看站内信与任务提醒，有 ${badge} 项未读或待处理` : '查看站内信与任务提醒'} aria-label="站内信" aria-pressed={view === 'inbox'}>
           <Bell size={16} />
           {badge > 0 && <i className={cx('badge', strongPending > 0 && 'hot')}>{badge > 99 ? '99+' : badge}</i>}
         </button>
-        <button className={cx('foot-btn', view === 'oplog' && 'on')} onClick={() => setView('oplog')} title="操作记录">
+        <button className={cx('foot-btn', view === 'oplog' && 'on')} onClick={() => setView('oplog')} data-tip="查看你的操作、Claude 工具调用与系统事件记录" aria-label="操作记录" aria-pressed={view === 'oplog'}>
           <ScrollText size={16} />
         </button>
-        <button className="foot-btn" onClick={() => (useStore.setState({ envOpen: true }), void checkEnv())} title="环境检测">
+        <button className="foot-btn" onClick={() => (useStore.setState({ envOpen: true }), void checkEnv())} data-tip="检测 Claude Code、Git 与登录状态，安装缺少的组件" aria-label="环境检测">
           <Cpu size={16} />
         </button>
-        <button className="foot-btn" onClick={() => useStore.getState().openSettings()} title="设置">
+        <button className="foot-btn" onClick={() => useStore.getState().openSettings()} data-tip={`设置主题、通知、Claude Code 与更新（${modKey()},）`} aria-label="设置">
           <Settings size={16} />
         </button>
         <span className="foot-spacer" />
         {perms.length > 0 && <span className="foot-hint hot">{perms.length} 项待确认</span>}
         <VersionChip />
       </div>
-      <div className="resizer" onMouseDown={startDrag} />
+      <div className="resizer" role="separator" aria-orientation="vertical" aria-label="侧栏宽度" data-tip="左右拖动调整侧栏宽度" onMouseDown={startDrag} />
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.move ? moveOnlyItems(menu.ts) : menuItems(menu.ts)} onClose={() => setMenu(null)} />}
       {pmenu && <ContextMenu x={pmenu.x} y={pmenu.y} items={projMenuItems(pmenu.cwd)} onClose={() => setPmenu(null)} />}
@@ -804,6 +833,7 @@ export function Sidebar() {
                 <button className="btn" onClick={() => setRmProj(null)}>取消</button>
                 <button
                   className="btn danger solid"
+                  data-tip="只隐藏项目及其任务，不删除磁盘文件或会话记录"
                   onClick={() => {
                     const p = rmProj
                     setRmProj(null)
@@ -841,6 +871,7 @@ export function Sidebar() {
               <button className="btn" onClick={() => setDelTasks(null)}>取消</button>
               <button
                 className="btn danger solid"
+                data-tip={delTasks.some((t) => t.state === 'running' || t.state === 'waiting') ? '先停止正在运行的任务，再永久删除会话记录，无法撤销' : '永久删除会话记录，终端也无法再恢复；无法撤销'}
                 onClick={() => {
                   const ids = delTasks.map((t) => t.id)
                   setDelTasks(null)
