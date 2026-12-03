@@ -238,16 +238,11 @@ exit 0
 `
 
 const html = (title, body) => `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:-apple-system,"PingFang SC",sans-serif;font-size:13px;line-height:1.7;color:#222}h2{font-size:17px;margin:0 0 10px}p{margin:0 0 8px}code{font-family:Menlo,monospace;font-size:12px}@media(prefers-color-scheme:dark){body{color:#ddd}}</style></head><body><h2>${title}</h2>${body}</body></html>\n`
-const TEXT = {
-  zh_CN: {
-    welcome: html('欢迎安装 DeskCode', '<p>DeskCode 是本机 Claude Code 的桌面客户端，直接复用你电脑上的 <code>claude</code> 命令、登录状态和配置。</p><p>DeskCode 会安装到“应用程序”文件夹，安装完成后会自动打开。如果之前装过旧版本，会被直接替换，任务记录和设置都会保留。</p><p>本安装包仅适用于 Apple 芯片（M 系列）的 Mac，需要 macOS 12 或更高版本。</p>'),
-    conclusion: html('安装完成', '<p>DeskCode 已经安装到“应用程序”，并已自动打开。</p><p>以后从启动台或“应用程序”里打开即可。有新版本时，DeskCode 会在左下角提示，点一下就能在应用内更新，不需要再下载安装包。</p>')
-  },
-  en: {
-    welcome: html('Welcome to DeskCode', '<p>DeskCode is a desktop client for the Claude Code CLI on this Mac. It reuses your local <code>claude</code>, its login and its settings.</p><p>DeskCode will be installed into the Applications folder and opened automatically when the installation finishes. An older version will be replaced; your tasks and settings are kept.</p><p>This package is for Apple silicon Macs running macOS 12 or later.</p>'),
-    conclusion: html('Installation complete', '<p>DeskCode has been installed into Applications and opened.</p><p>New versions are offered inside the app, so you will not need to download an installer again.</p>')
-  }
+const installerText = {
+  welcome: html('欢迎安装 DeskCode', '<p>DeskCode 是一个本机终端工作台。选择项目文件夹，在独立任务中运行你自己输入的命令。无需账号、模型或 API 密钥。</p><p>安装程序会替换“应用程序”里的旧版，但不删除你的工作文件或旧版应用数据。0.4 起不再展示旧的模型对话。</p><p>仅适用于 M 系列 Mac。</p>'),
+  conclusion: html('安装完成', '<p>DeskCode 已安装到“应用程序”。打开后添加项目文件夹，并为项目新建一个终端任务。</p>')
 }
+const TEXT = { zh_CN: installerText, en: installerText }
 
 function plistValue(plist, key) {
   const m = new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`).exec(plist)
@@ -325,7 +320,7 @@ export async function buildMacPkg(o) {
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <volume-check>
         <allowed-os-versions>
-            <os-version min="${o.minOS || '12.0'}"/>
+            <os-version min="${o.minOS || plistValue(plist, 'LSMinimumSystemVersion') || '13.0'}"/>
         </allowed-os-versions>
     </volume-check>
     <choices-outline>

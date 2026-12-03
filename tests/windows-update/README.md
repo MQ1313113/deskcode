@@ -1,5 +1,7 @@
 # Windows 更新链路原生黑盒回归
 
+> 版本说明：原生更新助手及其独立测试仍通用。本页涉及 `window.api`、模型界面和 0.3.x 审批的可选 Electron/NSIS 测试封套仅用于历史版本，不是 0.4.x 终端界面的验收。终端版界面见 `tests/workbench/`；正式包内的终端组件见 `scripts/verify-terminal-release.mjs`。
+
 本目录只包含测试、夹具和测试包安全封套，不改产品代码、日常 `build/dist` 脚本或发布流程。本地测试可直接运行。`tests/windows-update/windows-update-test.yml.example` 是供仓库维护者自行启用的工作流示例，目前未启用；若启用，**仅 `workflow_dispatch`，`permissions: contents: read`**，使用公开仓库 MQ1313113/deskcode 的公共 `windows-latest` runner。没有 push、PR、定时或日常构建触发，也不会自动提交、推送、发布或 dispatch。
 
 ## 默认：真正 Windows native helper smoke

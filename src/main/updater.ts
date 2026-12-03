@@ -6,11 +6,12 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { isNewer } from '@shared/version'
 import { DEFAULT_UPDATE_REPO } from '@shared/update-config'
-import type { UpdateInfo, UpdateState } from '@shared/types'
+import type { UpdateInfo, UpdateState } from '@shared/extras'
 import { BUILTIN_MIRRORS, download, isTransient, mirrorLabel, sha256File, type DlSource } from './download'
-import { notify, refreshBadge } from './notify'
+import { notify, refreshBadge } from './updatePreferences'
 import { oplog } from './oplog'
-import * as store from './store'
+import * as store from './updatePreferences'
+import { validateZip } from './safeZip'
 import { WINDOWS_HELPER_BASE64, WINDOWS_HELPER_SHA256 } from './windows-updater/helper-resource'
 
 const execFileP = promisify(execFile)
@@ -24,6 +25,7 @@ let readyDir = '' // 解压好的新版本所在目录
 type WindowsKind = 'portable' | 'installed' | 'blocked'
 let windowsKind: WindowsKind = 'portable'
 let windowsPayload: { kind: WindowsKind; version: string; source: string; installerHash?: string; exeHash?: string; asarHash?: string } | null = null
+let macPayload: { version: string; zip: string; zipHash: string; exeHash: string; asarHash: string } | null = null
 let activeWinJob: { id: string; cancel: string; cancelled: boolean } | null = null
 let notifiedFound = ''
 let notifiedReady = ''
@@ -38,15 +40,15 @@ const clearAutoRetry = () => {
   autoRetry.timer = null
 }
 
-const API_BASE = () => (process.env.DESKCODE_UPDATE_API || 'https://api.github.com').replace(/\/+$/, '')
+const API_BASE = () => ((!app.isPackaged && process.env.DESKCODE_UPDATE_API) || 'https://api.github.com').replace(/\/+$/, '')
 /**
  * 备用通道：github.com 的网页地址（发布页跳转、发布附件、源码原文件）不占 GitHub 接口的匿名额度。
  * 接口匿名额度按“网络出口 IP”计算，每小时 60 次；共用代理 / VPN 节点或公司网络里很容易被别人用完。
  */
-const WEB_BASE = () => (process.env.DESKCODE_UPDATE_WEB || 'https://github.com').replace(/\/+$/, '')
-const RAW_BASE = () => (process.env.DESKCODE_UPDATE_RAW || 'https://raw.githubusercontent.com').replace(/\/+$/, '')
+const WEB_BASE = () => ((!app.isPackaged && process.env.DESKCODE_UPDATE_WEB) || 'https://github.com').replace(/\/+$/, '')
+const RAW_BASE = () => ((!app.isPackaged && process.env.DESKCODE_UPDATE_RAW) || 'https://raw.githubusercontent.com').replace(/\/+$/, '')
 /** 仅用于自动化测试：走完整流程，但不真正替换文件、不退出 */
-const DRY_RUN = () => !!process.env.DESKCODE_UPDATE_DRYRUN
+const DRY_RUN = () => !app.isPackaged && !!process.env.DESKCODE_UPDATE_DRYRUN
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000
 const MIN_AUTO_GAP_MS = 60 * 60 * 1000
 
@@ -171,10 +173,7 @@ async function prepareNet() {
     console.warn('[update] 设置代理失败', e)
   }
 }
-const token = () => {
-  const enc = store.getSettings().updateTokenEnc
-  return enc ? store.decryptSecret(enc) : ''
-}
+const token = () => '' // v0.4 只用公开源，不读取或继承旧 Token。
 function headers(extra: Record<string, string> = {}): Record<string, string> {
   const h: Record<string, string> = { 'User-Agent': `DeskCode/${app.getVersion()}`, 'X-GitHub-Api-Version': '2022-11-28', ...extra }
   const t = token()
@@ -438,6 +437,7 @@ async function fetchLatest(repo: string, signal?: AbortSignal): Promise<GhReleas
 
 // ---------- 检查 ----------
 export async function checkForUpdate(opts: { manual: boolean }): Promise<UpdateState> {
+  if (!opts.manual) return getUpdateState()
   if (['checking', 'downloading', 'installing'].includes(state.status)) return getUpdateState()
   // 已经下载好了新版本，后台定时检查不要把状态冲掉
   if (state.status === 'ready' && !opts.manual) return getUpdateState()
@@ -554,6 +554,7 @@ const mirrorList = () =>
     .concat(process.env.DESKCODE_UPDATE_MIRRORS ? [] : BUILTIN_MIRRORS)
 
 async function extract(zip: string, out: string) {
+  await validateZip(readFileSync(zip), { entries: 20000, total: 2 * 1024 * 1024 * 1024, entry: 512 * 1024 * 1024, symlinks: process.platform === 'darwin' })
   rmSync(out, { recursive: true, force: true })
   mkdirSync(out, { recursive: true })
   if (process.platform === 'darwin') {
@@ -572,6 +573,7 @@ async function extract(zip: string, out: string) {
 }
 
 export async function downloadUpdate(opts: { manual: boolean; retry?: boolean }): Promise<UpdateState> {
+  if (!opts.manual && !opts.retry) return getUpdateState()
   const info = state.info
   if (!info || state.status === 'downloading') return getUpdateState()
   if (state.status !== 'available' && state.status !== 'error') return getUpdateState()
@@ -590,6 +592,7 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
   try {
     await detectWindowsKind()
     windowsPayload = null
+    macPayload = null
     const fresh = lastRel && lastRel.repo === repo && Date.now() - lastRel.at < 30 * 60 * 1000 && String(lastRel.rel.tag_name).replace(/^v/i, '') === info.version
     const rel = fresh && lastRel ? lastRel.rel : await fetchLatest(repo, signal)
     if (String(rel.tag_name).replace(/^v/i, '') !== info.version) throw new Error('发布页刚刚又有了更新的版本，请重新检查更新。')
@@ -605,7 +608,7 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
     const ua = `DeskCode/${app.getVersion()}`
     // 先拿校验值再下载：只有拿到了 GitHub 官方的校验值，才允许经过加速线路
     const want = await expectedSha256(rel, asset, signal)
-    if (process.platform === 'win32' && !DRY_RUN() && !want) throw new Error('发布里没有可从 GitHub 官方获取的 SHA-256 校验值，无法安全自动安装。请到发布页手动下载安装。')
+    if (!want) throw new Error('发布里没有可从 GitHub 官方获取的 SHA-256 校验值，无法安全自动安装。请到发布页手动下载安装。')
     if (basename(asset.name) !== asset.name || /[\\/\x00]/.test(asset.name)) throw new Error('发布附件文件名无效，已放弃更新。')
     const direct: DlSource = priv
       ? { id: 'direct', label: 'GitHub 直连', url: asset.url, headers: headers({ Accept: 'application/octet-stream' }), resolve: true, mirror: false }
@@ -663,8 +666,13 @@ export async function downloadUpdate(opts: { manual: boolean; retry?: boolean })
         if (!existsSync(asar)) throw new Error('解压后的应用资源不完整，已放弃更新。')
         windowsPayload = { kind: 'portable', version: info.version, source: unpacked, exeHash: await sha256File(exe), asarHash: await sha256File(asar) }
       }
+      if (process.platform === 'darwin') {
+        const asar = join(unpacked, 'DeskCode.app', 'Contents', 'Resources', 'app.asar')
+        if (!existsSync(asar)) throw new Error('解压后的应用资源不完整，已放弃更新。')
+        macPayload = { version: info.version, zip, zipHash: got, exeHash: await sha256File(exe), asarHash: await sha256File(asar) }
+      }
       readyDir = unpacked
-      rmSync(zip, { force: true })
+      if (process.platform !== 'darwin') rmSync(zip, { force: true })
     }
     autoRetry = { version: '', n: 0, timer: null }
     setState({ status: 'ready', progress: undefined })
@@ -715,6 +723,12 @@ export function macScript(): string {
 exec >>"$DC_LOG" 2>&1
 echo "[$(date '+%F %T')] 开始更新 pid=$DC_PID"
 for i in $(seq 1 360); do kill -0 "$DC_PID" 2>/dev/null || break; sleep 0.5; done
+if kill -0 "$DC_PID" 2>/dev/null; then echo "原应用未退出，更新安全停止，未替换任何文件"; exit 1; fi
+if [ -n "$DC_EXE_SHA256" ]; then
+  GOT_EXE=$(/usr/bin/shasum -a 256 "$DC_NEW/Contents/MacOS/DeskCode" | awk '{print $1}')
+  GOT_ASAR=$(/usr/bin/shasum -a 256 "$DC_NEW/Contents/Resources/app.asar" | awk '{print $1}')
+  if [ "$GOT_EXE" != "$DC_EXE_SHA256" ] || [ "$GOT_ASAR" != "$DC_ASAR_SHA256" ]; then echo "待安装文件发生变化，更新安全停止"; exit 1; fi
+fi
 BACKUP="$DC_TARGET.old"
 rm -rf "$BACKUP"
 if [ -d "$DC_TARGET" ]; then
@@ -753,6 +767,9 @@ export async function installUpdate(): Promise<{ ok: boolean; error?: string }> 
   setState({ status: 'installing' }) // 在异步预检前锁住重复点击。
   let failedJobResult = ''
   try {
+    if (process.platform === 'darwin' && !DRY_RUN()) {
+      if (!macPayload || macPayload.version !== state.info.version || await sha256File(macPayload.zip) !== macPayload.zipHash || await sha256File(join(newPath, 'Contents', 'MacOS', 'DeskCode')) !== macPayload.exeHash || await sha256File(join(newPath, 'Contents', 'Resources', 'app.asar')) !== macPayload.asarHash) throw new Error('待安装文件已变化，更新安全停止，请重新下载。')
+    }
     writeFileSync(logFile(), `\n=== ${new Date().toISOString()} v${app.getVersion()} -> v${state.info.version}\n`, { flag: 'a' })
     if (process.platform === 'win32' && !DRY_RUN()) {
       const payload = windowsPayload
@@ -821,7 +838,7 @@ export async function installUpdate(): Promise<{ ok: boolean; error?: string }> 
       return { ok: true } // 由调用方协调退出；helper 已握住准确原进程句柄。
     }
     writeFileSync(pendingFile(), JSON.stringify({ from: app.getVersion(), to: state.info.version, ts: Date.now(), target, backup: process.platform === 'darwin' || DRY_RUN() ? `${target}.old` : '', dir: join(updatesDir(), state.info.version) }), 'utf8')
-    const env = { ...process.env, DC_PID: String(process.pid), DC_NEW: newPath, DC_TARGET: target, DC_LOG: logFile(), DC_VER: state.info.version, ...(DRY_RUN() ? { DC_NO_OPEN: '1' } : {}) }
+    const env = { ...process.env, DC_PID: String(process.pid), DC_NEW: newPath, DC_TARGET: target, DC_LOG: logFile(), DC_VER: state.info.version, DC_EXE_SHA256: macPayload?.exeHash || '', DC_ASAR_SHA256: macPayload?.asarHash || '', ...(DRY_RUN() ? { DC_NO_OPEN: '1' } : {}) }
     resolveUpdateNotifs()
     if (DRY_RUN()) {
       // 测试模式：真实执行 macOS 脚本里的替换逻辑（在 Linux 上用 cp 代替 ditto），但不退出
@@ -867,7 +884,7 @@ export function skipVersion() {
   setState({ status: 'uptodate', info: undefined })
 }
 export function openReleasePage() {
-  const url = state.info?.pageUrl || (validRepo(repoOf()) ? `https://github.com/${repoOf()}/releases` : '')
+  const url = validRepo(repoOf()) ? `https://github.com/${repoOf()}/releases` : ''
   if (url) void shell.openExternal(url)
   oplog('user', 'update.openPage', { detail: url })
 }
@@ -892,7 +909,11 @@ async function afterRestartCheck() {
   try {
     if (!existsSync(pendingFile())) return
     const p = JSON.parse(readFileSync(pendingFile(), 'utf8')) as { from: string; to: string; backup?: string; dir?: string; result?: string; target?: string; installKind?: WindowsKind }
-    let result = p.result ? readHelperResult(p.result) : null
+    // 待处理事务是本地输入，不允许通过任意 result/backup 路径读取凭证或删除旧数据。
+    if (typeof p.to !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(p.to)) return
+    const expectedDir = join(updatesDir(), p.to)
+    const resultSafe = typeof p.result === 'string' && dirname(dirname(resolve(p.result))) === resolve(expectedDir) && /^job-[0-9a-f-]{36}$/.test(basename(dirname(p.result))) && basename(p.result) === 'result.json'
+    let result = resultSafe ? readHelperResult(p.result!) : null
     // 原应用仍存活时被手工再次打开，不得把等待中的事务当成安装失败并删除。
     if (p.installKind && !result) {
       try {
@@ -909,7 +930,9 @@ async function afterRestartCheck() {
       resolveUpdateNotifs() // 之前关于这次更新的强提醒都算处理完了
       notify({ kind: 'system', level: 'normal', title: `已更新到 v${p.to}`, body: `从 v${p.from} 更新成功。` })
       // Windows 仅删 helper 本次创建的备份，绝不递归删任意 pending 路径。
-      if (p.backup && (!p.installKind || (p.target && dirname(resolve(p.backup)) === resolve(p.target) && /^\.deskcode-update-[0-9a-f-]+\.backup$/.test(basename(p.backup))))) {
+      const safeWindowsBackup = p.installKind === 'portable' && atTarget && p.target && p.backup && dirname(resolve(p.backup)) === resolve(p.target) && /^\.deskcode-update-[0-9a-f-]+\.backup$/.test(basename(p.backup))
+      const safeMacBackup = process.platform === 'darwin' && p.target && p.backup && resolve(p.target) === resolve(macAppPath()) && resolve(p.backup) === resolve(macAppPath() + '.old')
+      if (p.backup && (safeWindowsBackup || safeMacBackup)) {
         try { rmSync(p.backup, { recursive: true, force: true }) } catch (e) { console.warn('[update] 保留未能清理的备份', e) }
       }
       if (p.dir && dirname(resolve(p.dir)) === resolve(updatesDir()) && basename(p.dir) === p.to) {
@@ -927,15 +950,16 @@ async function afterRestartCheck() {
 
 export function initUpdater(opts: { emit: Emit; getWin: () => BrowserWindow | null }) {
   emit = opts.emit
+  if (updaterInitialized) return
+  updaterInitialized = true
   const inst = computeInstallability()
   state = { status: 'idle', current: app.getVersion(), repo: repoOf(), canAutoInstall: inst.ok, manualReason: inst.reason }
   void afterRestartCheck()
-  const schedule = () => {
-    if (!store.getSettings().autoCheckUpdate) return
-    if (state.lastCheck && Date.now() - state.lastCheck < MIN_AUTO_GAP_MS) return
-    void checkForUpdate({ manual: false })
-  }
-  setTimeout(schedule, Number(process.env.DESKCODE_UPDATE_DELAY_MS || 8000))
-  timer = setInterval(schedule, CHECK_EVERY_MS)
-  timer.unref?.()
+  // 不设自动检查 / 下载定时器；只执行用户主动请求。
+}
+let updaterInitialized = false
+export function shutdownUpdater() {
+  cancelDownload()
+  if (timer) clearInterval(timer)
+  timer = null
 }

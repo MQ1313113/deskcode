@@ -1,5 +1,5 @@
 // 主进程与渲染进程共用：按扩展名判断文件类型、MIME、路径处理（不依赖 Node / DOM）
-import type { FileKind } from './types'
+export type FileKind = 'image' | 'pdf' | 'html' | 'markdown' | 'csv' | 'excel' | 'word' | 'ppt' | 'audio' | 'video' | 'code' | 'text' | 'archive' | 'other'
 
 const KIND: Record<string, FileKind> = {}
 const add = (kind: FileKind, exts: string) => exts.split(' ').forEach((e) => (KIND[e] = kind))
@@ -149,6 +149,3 @@ export const KIND_BADGE: Record<FileKind, { label: string; color: string }> = {
 
 /** 能在应用内直接预览的类型 */
 export const PREVIEWABLE = new Set<FileKind>(['image', 'pdf', 'html', 'markdown', 'csv', 'excel', 'word', 'ppt', 'audio', 'video', 'code', 'text'])
-
-/** 拦截「open 文件」命令后返回给 Claude 的说明前缀；界面据此把这类结果显示为提示而非错误 */
-export const PREVIEW_MARK = '已在 DeskCode 内预览'
