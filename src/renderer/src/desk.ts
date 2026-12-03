@@ -4,9 +4,22 @@ export interface DeskList { projects: Project[]; tasks: Task[]; version: string 
 export interface TerminalSnapshot { buffer: string; running: boolean; seq: number }
 export interface TerminalOutput { id: string; data: string; seq: number }
 export interface TerminalExit { id: string; code: number | null }
+export interface ChatEntry { id: string; kind: 'user' | 'output' | 'notice'; text: string; at: number }
+export interface ChatState { running: boolean; entries: ChatEntry[] }
+export interface ChatSettings { executable: string; args: string[] }
+export interface ChatApi {
+  settings(): Promise<ChatSettings>
+  configure(executable: string, args: string[]): Promise<void>
+  select(id: string): Promise<ChatState>
+  state(id: string): Promise<ChatState>
+  start(id: string): Promise<ChatState>
+  send(id: string, text: string): Promise<void>
+  search(q: string): Promise<Array<{ id: string; text: string }>>
+}
 
-/** A fixed preload capability surface. No Node, shell or generic IPC access here. */
+/** Fixed preload capabilities. A native drawer attaches the chat program; it never falls back to a shell. */
 export interface DeskBridge {
+  chat: ChatApi
   list(): Promise<DeskList>
   addProject(): Promise<void>
   newTask(projectId: string, title: string, isolated: boolean): Promise<{ id: string }>

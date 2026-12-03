@@ -256,6 +256,17 @@ function plistValue(plist, key) {
 export async function buildMacPkg(o) {
   const plist = readFileSync(join(o.app, 'Contents', 'Info.plist'), 'utf8')
   const bundleId = plistValue(plist, 'CFBundleIdentifier') || 'com.deskcode.app'
+  const preview = bundleId === 'com.deskcode.preview'
+  if (!preview && bundleId !== 'com.deskcode.app') throw new Error('未知安装器标识，已停止。')
+  const appName = preview ? 'DeskCodePreview.app' : 'DeskCode.app'
+  const previewIntro = {
+    welcome: html('安装 DeskCode 对话预览版', '<p>本预览版和正式版可同时保留。它使用独立的项目列表与对话记录，不读取正式版设置或历史。</p><p>只启动你指定的本机程序，不内置模型 SDK。建议在临时项目中试用。</p>'),
+    conclusion: html('安装完成', '<p>打开“应用程序”里的 DeskCodePreview，添加测试项目。首次使用，请在对话设置中指定已经装好的本机程序。</p>')
+  }
+  const scriptsForApp = preview ? {
+    pre: `#!/bin/bash\nif /usr/bin/pgrep -x DeskCodePreview >/dev/null 2>&1; then echo '请先退出正在运行的预览版，再试一次。' >&2; exit 1; fi\nexit 0\n`,
+    post: POSTINSTALL.replaceAll('DeskCode.app', 'DeskCodePreview.app').replace('  /usr/sbin/chown -R "$U":staff "$APP" >/dev/null 2>&1', '  : # 预览版不支持应用内替换，不更改安装目录所有者')
+  } : { pre: PREINSTALL, post: POSTINSTALL }
   const shortVer = plistValue(plist, 'CFBundleShortVersionString')
   const bundleVer = plistValue(plist, 'CFBundleVersion') || shortVer
   if (!shortVer) throw new Error('读不到 Info.plist 里的版本号')
@@ -265,7 +276,7 @@ export async function buildMacPkg(o) {
     // 负载根目录 = /Applications；只放 DeskCode.app（硬链接/复制都会改变元数据，这里直接用“只含一个条目”的列表）
     const root = join(work, 'root')
     mkdirSync(root)
-    const r = spawnSync('cp', ['-a', o.app, join(root, 'DeskCode.app')], { stdio: 'inherit' })
+    const r = spawnSync('cp', ['-a', o.app, join(root, appName)], { stdio: 'inherit' })
     if (r.status !== 0) throw new Error('复制 DeskCode.app 失败')
 
     const comp = join(work, 'flat', 'DeskCode.pkg')
@@ -277,8 +288,8 @@ export async function buildMacPkg(o) {
 
     const scripts = join(work, 'scripts')
     mkdirSync(scripts)
-    writeFileSync(join(scripts, 'preinstall'), PREINSTALL, { mode: 0o755 })
-    writeFileSync(join(scripts, 'postinstall'), POSTINSTALL, { mode: 0o755 })
+    writeFileSync(join(scripts, 'preinstall'), scriptsForApp.pre, { mode: 0o755 })
+    writeFileSync(join(scripts, 'postinstall'), scriptsForApp.post, { mode: 0o755 })
     await writeCpioGz(walk(scripts), join(comp, 'Scripts'), { uid: 0, gid: 0, modeFor: (e, st) => (st.isDirectory() ? 0o755 : 0o755) })
 
     const kb = Math.ceil(bytes / 1024) + files * 4
@@ -287,7 +298,7 @@ export async function buildMacPkg(o) {
       `<?xml version="1.0" encoding="utf-8"?>
 <pkg-info overwrite-permissions="true" relocatable="false" identifier="${pkgId}" postinstall-action="none" version="${esc(shortVer)}" format-version="2" generator-version="DeskCode-macpkg" install-location="/Applications" auth="root">
     <payload numberOfFiles="${files}" installKBytes="${kb}"/>
-    <bundle path="./DeskCode.app" id="${bundleId}" CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}"/>
+    <bundle path="./${appName}" id="${bundleId}" CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}"/>
     <bundle-version>
         <bundle id="${bundleId}"/>
     </bundle-version>
@@ -313,7 +324,7 @@ export async function buildMacPkg(o) {
       join(flat, 'Distribution'),
       `<?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>DeskCode</title>
+    <title>${preview ? 'DeskCode 对话预览版' : 'DeskCode'}</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
@@ -335,7 +346,7 @@ export async function buildMacPkg(o) {
     <pkg-ref id="${pkgId}" version="${esc(shortVer)}" onConclusion="none" installKBytes="${kb}">#DeskCode.pkg</pkg-ref>
     <pkg-ref id="${pkgId}">
         <bundle-version>
-            <bundle CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}" id="${bundleId}" path="DeskCode.app"/>
+            <bundle CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}" id="${bundleId}" path="${appName}"/>
         </bundle-version>
     </pkg-ref>
 </installer-gui-script>
@@ -343,7 +354,7 @@ export async function buildMacPkg(o) {
     )
     const res = join(flat, 'Resources')
     const langs = []
-    for (const [lang, t] of Object.entries(TEXT)) {
+    for (const [lang, t] of Object.entries(preview ? { zh_CN: previewIntro, en: previewIntro } : TEXT)) {
       const d = join(res, `${lang}.lproj`)
       mkdirSync(d, { recursive: true })
       writeFileSync(join(d, 'welcome.html'), t.welcome)

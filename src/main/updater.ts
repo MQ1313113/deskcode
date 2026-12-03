@@ -132,7 +132,10 @@ function installTarget(): string {
   if (DRY_RUN() && process.env.DESKCODE_UPDATE_TARGET) return process.env.DESKCODE_UPDATE_TARGET
   return process.platform === 'darwin' ? macAppPath() : dirname(process.execPath)
 }
+const IS_PREVIEW = () => app.getName() === 'DeskCodePreview' || /-preview(?:\.|$)/.test(app.getVersion())
+const PREVIEW_REASON = '这是独立预览版：只能查看正式版更新，不会下载或覆盖安装。'
 function computeInstallability(): { ok: boolean; reason?: string } {
+  if (IS_PREVIEW()) return { ok: false, reason: PREVIEW_REASON }
   if (DRY_RUN()) return { ok: true }
   if (!app.isPackaged) return { ok: false, reason: '当前是从源码运行（开发模式）。请执行 git pull 后重新启动即可更新。' }
   if (process.platform === 'darwin') {
@@ -442,7 +445,7 @@ export async function checkForUpdate(opts: { manual: boolean }): Promise<UpdateS
   // 已经下载好了新版本，后台定时检查不要把状态冲掉
   if (state.status === 'ready' && !opts.manual) return getUpdateState()
   const repo = repoOf()
-  try { await detectWindowsKind() } catch (e: any) {
+  try { if (!IS_PREVIEW()) await detectWindowsKind() } catch (e: any) {
     setState({ status: opts.manual ? 'error' : 'idle', canAutoInstall: false, manualReason: String(e?.message || e), error: opts.manual ? String(e?.message || e) : undefined })
     return getUpdateState()
   }
@@ -573,6 +576,7 @@ async function extract(zip: string, out: string) {
 }
 
 export async function downloadUpdate(opts: { manual: boolean; retry?: boolean }): Promise<UpdateState> {
+  if (IS_PREVIEW()) { setState({ status: 'error', error: PREVIEW_REASON, canAutoInstall: false }); return getUpdateState() }
   if (!opts.manual && !opts.retry) return getUpdateState()
   const info = state.info
   if (!info || state.status === 'downloading') return getUpdateState()
@@ -758,6 +762,7 @@ export function cancelInstallUpdate(): void {
 }
 
 export async function installUpdate(): Promise<{ ok: boolean; error?: string }> {
+  if (IS_PREVIEW()) return { ok: false, error: PREVIEW_REASON }
   if (state.status !== 'ready' || !state.info || !readyDir) return { ok: false, error: '新版本还没有准备好。' }
   const inst = computeInstallability()
   if (!inst.ok) return { ok: false, error: inst.reason }
@@ -954,7 +959,7 @@ export function initUpdater(opts: { emit: Emit; getWin: () => BrowserWindow | nu
   updaterInitialized = true
   const inst = computeInstallability()
   state = { status: 'idle', current: app.getVersion(), repo: repoOf(), canAutoInstall: inst.ok, manualReason: inst.reason }
-  void afterRestartCheck()
+  if (!IS_PREVIEW()) void afterRestartCheck()
   // 不设自动检查 / 下载定时器；只执行用户主动请求。
 }
 let updaterInitialized = false

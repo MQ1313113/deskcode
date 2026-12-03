@@ -1,8 +1,8 @@
 {
-  "name": "deskcode",
-  "productName": "DeskCode",
-  "version": "0.4.0",
-  "description": "DeskCode - 通用本机终端桌面工作台",
+  "name": "deskcode-preview",
+  "productName": "DeskCodePreview",
+  "version": "0.4.1-preview.1",
+  "description": "DeskCode 对话工作台 · 独立预览版",
   "main": "out/main/index.js",
   "author": "DeskCode",
   "license": "MIT",
@@ -18,7 +18,7 @@
     "dist:win": "npm run build && electron-builder --win nsis zip --x64 --publish never",
     "dist:mac-zip": "npm run build && electron-builder --mac zip --arm64 --publish never",
     "dist:win-zip": "npm run build && electron-builder --win zip --x64 --publish never",
-    "release": "node scripts/release.mjs build",
+    "release": "node scripts/preview.mjs",
     "release:publish": "node scripts/release.mjs publish",
     "prepare:pty": "node scripts/prepare-pty.cjs",
     "test:pty": "node --test tests/pty/*.test.cjs",
@@ -27,6 +27,7 @@
   "dependencies": {
     "@lydell/node-pty": "1.2.0-beta.18",
     "@xterm/addon-fit": "0.11.0",
+    "@xterm/headless": "6.0.0",
     "@xterm/xterm": "6.0.0",
     "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
@@ -54,9 +55,9 @@
     "zustand": "^5.1.0"
   },
   "build": {
-    "appId": "com.deskcode.app",
-    "productName": "DeskCode",
-    "executableName": "DeskCode",
+    "appId": "com.deskcode.preview",
+    "productName": "DeskCodePreview",
+    "executableName": "DeskCodePreview",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -73,9 +74,21 @@
       "node_modules/**/*"
     ],
     "mac": {
+      "bundleShortVersion": "0.4.1",
+      "bundleVersion": "401.1",
       "target": [
-        { "target": "zip", "arch": ["arm64"] },
-        { "target": "dmg", "arch": ["arm64"] }
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
       ],
       "category": "public.app-category.developer-tools",
       "identity": null,
@@ -85,8 +98,18 @@
     },
     "win": {
       "target": [
-        { "target": "nsis", "arch": ["x64"] },
-        { "target": "zip", "arch": ["x64"] }
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
       "signAndEditExecutable": false,
       "icon": "build/icon.png"
@@ -98,12 +121,14 @@
       "runAfterFinish": true,
       "createDesktopShortcut": "always",
       "createStartMenuShortcut": true,
-      "shortcutName": "DeskCode",
-      "uninstallDisplayName": "DeskCode",
-      "installerLanguages": ["zh_CN"],
+      "shortcutName": "DeskCode 预览版",
+      "uninstallDisplayName": "DeskCode 预览版",
+      "installerLanguages": [
+        "zh_CN"
+      ],
       "language": "2052",
       "deleteAppDataOnUninstall": false,
-      "guid": "449b313d-1c20-4c5e-8cdd-2c697cb3c01e",
+      "guid": "ad7f3dad-3ce5-4621-91ab-0be12fbce2e6",
       "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}",
       "differentialPackage": false
     },

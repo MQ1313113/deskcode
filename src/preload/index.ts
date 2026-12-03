@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { WORKBENCH_CHANNELS as CH, type TerminalExit, type TerminalOutput, type WorkbenchApi } from '../shared/terminal'
 import { extraApi } from './extras'
+import { chatApi } from './chat'
 
 function subscribe<T>(channel: string, cb: (event: T) => void): () => void {
   if (typeof cb !== 'function') throw new TypeError('事件订阅需要回调函数。')
@@ -29,6 +30,6 @@ const core: WorkbenchApi = {
 }
 
 // Extras may add capabilities, but cannot replace the audited core terminal methods.
-const desk = { ...extraApi, ...core }
+const desk = { ...extraApi, ...core, chat: chatApi }
 contextBridge.exposeInMainWorld('desk', desk)
 export type DeskApi = typeof desk

@@ -130,6 +130,7 @@ export class TerminalSession {
 
   private async connect(restart: boolean) {
     if (this.disposed || this.state.phase === 'opening') return
+    this.began = true
     const operation = ++this.operation
     this.gate.begin()
     this.exitDuringOperation = undefined
@@ -138,15 +139,23 @@ export class TerminalSession {
       await this.clearPendingWrites()
       if (this.disposed || operation !== this.operation) return
       let snapshot: TerminalSnapshot | void
+      const chat = this.bridge.chat
+      if (!chat) throw new Error('聊天接口未连接；原生交互不会退回普通 shell。')
       if (restart) {
         // stop's reply is an IPC barrier after the old PTY exit event. A restart may otherwise
         // emit that old exit while a new snapshot is being loaded (exit has no generation field).
         await this.bridge.stop(this.id)
         this.exitDuringOperation = undefined
-        snapshot = await this.bridge.restart(this.id, this.terminal.cols, this.terminal.rows)
-      } else snapshot = await this.bridge.open(this.id, this.terminal.cols, this.terminal.rows)
-      // Older preload implementations can return void for restart; open reattaches its snapshot.
-      if (!snapshot) snapshot = await this.bridge.open(this.id, this.terminal.cols, this.terminal.rows)
+        const settings = await chat.settings()
+        if (!settings.executable.trim()) throw new Error('请先设置本机工具的可执行程序，不能启动普通 shell。')
+        const started = await chat.start(this.id)
+        if (!started.running) throw new Error('本机工具未能启动，请检查设置。')
+      } else if (!(await chat.state(this.id)).running) {
+        throw new Error('本机工具尚未运行。请回到对话点击开始；原生交互只连接已有程序。')
+      }
+      // open attaches the already-running program. No fallback shell, generated input or replay.
+      await chat.select(this.id)
+      snapshot = await this.bridge.open(this.id, this.terminal.cols, this.terminal.rows)
       if (this.disposed || operation !== this.operation) return
       this.gate.snapshot(snapshot)
       const stopped = !snapshot.running || this.exitDuringOperation !== undefined

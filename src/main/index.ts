@@ -5,11 +5,12 @@ import { pathToFileURL } from 'node:url'
 import { Workbench, isWorkbenchQuitApproved, requestWorkbenchQuit, setWorkbenchExtrasExit, shutdownWorkbench } from './workbench'
 import { attachExtras, confirmExtrasExit, resumeExtras, shutdownExtras, type ExtrasOptions } from './workbenchExtras'
 
-// Preserve the existing app identity and data directory. Never rename/migrate/delete old data.
+// The side-by-side preview has its own profile, single-instance lock and platform identity.
 // --user-data-dir is handled natively by Electron; the pre-existing test override is retained.
 if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
-app.setName('DeskCode')
-if (process.platform === 'win32') app.setAppUserModelId('com.deskcode.app')
+else if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData', join(app.getPath('appData'), 'DeskCodePreview'))
+app.setName('DeskCodePreview')
+if (process.platform === 'win32') app.setAppUserModelId('com.deskcode.preview')
 // Local-file-only mode also makes Extras use the same trusted file sender policy in dev.
 delete process.env.ELECTRON_RENDERER_URL
 
@@ -25,7 +26,7 @@ function createWindow(): void {
   }
   const window = new BrowserWindow({
     width: 1360, height: 880, minWidth: 980, minHeight: 620, show: false,
-    title: 'DeskCode', backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff',
+    title: 'DeskCode · 对话预览版', backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff',
     ...(existsSync(icon) && !isMac ? { icon } : {}),
     ...(isMac ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 18, y: 18 } } : { titleBarStyle: 'hidden' as const, titleBarOverlay: { color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#e6e6e6' : '#333333', height: 44 } }),
     webPreferences: {
@@ -89,6 +90,8 @@ function createWindow(): void {
   setWorkbenchExtrasExit({ confirm: confirmExtrasExit, resume: resumeExtras, shutdown: shutdownExtras })
   const extrasOptions: ExtrasOptions = {
     getDirectories: () => workbench.getDirectories(),
+    artifacts: workbench.artifacts,
+    getTaskDirectory: (id) => workbench.store.taskDirectory(id),
     // Update installation preparation must be passed INTO this coordinator.
     requestUpdateQuit: requestWorkbenchQuit
   }

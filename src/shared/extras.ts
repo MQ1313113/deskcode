@@ -18,6 +18,8 @@ export type ExtraPreviewData =
   | { type: 'pdf'; thumb?: string }
   | { type: 'error'; error: string }
 export interface ExtraFile { token: string; name: string; size: number; kind: string; preview: ExtraPreviewData }
+/** Canonical slash-separated task-relative path; never an arbitrary absolute local path. */
+export interface ExtraArtifact { path: string; name: string; change: 'added' | 'modified' }
 export interface UpdateInfo { version: string; name: string; notes: string; publishedAt: string; pageUrl: string; assetName?: string; assetSize?: number }
 export interface UpdateProgress { received: number; total: number; speed?: number; via?: string; conns?: number; note?: string }
 export interface UpdateInstallResult { ok: boolean; canceled?: boolean; error?: string }
@@ -37,8 +39,11 @@ export interface ExtrasApi {
   removeService(id: string): Promise<ExtraResult>
   serviceLogs(id: string): Promise<string>
   saveServiceLog(id: string): Promise<ExtraResult>
+  artifacts(id: string): Promise<ExtraArtifact[]>
+  previewArtifact(id: string, path: string): Promise<ExtraFile>
   pickFile(): Promise<ExtraFile | null>
   refreshFile(token: string): Promise<ExtraFile>
+  saveFileAs(token: string): Promise<ExtraResult>
   releaseFile(token: string): Promise<void>
   openPdf(token: string): Promise<ExtraResult>
   updateState(): Promise<UpdateState>

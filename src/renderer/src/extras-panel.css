@@ -86,3 +86,16 @@
 .ex-full-content .ex-preview-text { max-height: none; min-height: 240px; font-size: 12px; line-height: 1.8; padding: 20px; }
 .ex-full-content .ex-preview-image { max-height: 77vh; }
 .ex-full-content .ex-table-scroll, .ex-full-content .ex-slides { max-height: none; }
+
+.ex-artifact-list { display: flex; flex-direction: column; gap: 4px; }
+.ex-artifact { display: flex; align-items: center; gap: 8px; text-align: left; width: 100%; border: 1px solid var(--border); border-radius: 7px; padding: 9px 8px; }
+.ex-artifact:hover:not(:disabled) { background: var(--bg-soft); border-color: var(--border-strong); }
+.ex-artifact>svg { color: var(--text-3); flex: none; }
+.ex-artifact>span { flex: 1; min-width: 0; }
+.ex-artifact strong { font-size: 11px; font-weight: 500; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ex-artifact small { font: 9px/1.7 var(--mono); color: var(--text-3); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ex-artifact em { font-size: 9px; font-style: normal; white-space: nowrap; flex: none; border-radius: 4px; padding: 1px 4px; }
+.ex-artifact em.added { color: var(--ok); background: color-mix(in srgb, var(--ok) 8%, transparent); }
+.ex-artifact em.modified { color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); }
+.ex-full-head>span { flex: 1; min-width: 0; }
+.ex-full-head>span strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

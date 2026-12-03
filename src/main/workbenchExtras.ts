@@ -7,9 +7,13 @@ import type { ExtraDirectories, ExtraServiceInput, UpdateInstallResult, UpdateSt
 import * as services from './services'
 import * as files from './files'
 import * as updater from './updater'
+import type { ArtifactTracker } from './artifactTracker'
 
 export interface ExtrasOptions {
   getDirectories?: () => ExtraDirectories
+  artifacts?: ArtifactTracker
+  /** Authoritative WorkbenchStore.taskDirectory: checks existence, project ownership and symlinks. */
+  getTaskDirectory?: (id: string) => string
   /** 核心任务的退出许可 / 停止；此回调不可 app.quit，必须在启动更新助手前完成。 */
   requestUpdateQuit?: (prepare: () => Promise<boolean>) => Promise<boolean>
 }
@@ -56,6 +60,10 @@ function authorizedService(id: string) {
 function publishUpdate(state = updater.getUpdateState()) { mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.send(PREFIX + 'updateState', { ...state, installPending: !!installRequest }) }
 function handle(name: string, fn: (...args: any[]) => unknown) {
   ipcMain.handle(PREFIX + name, async (event, ...args) => { validateExtrasSender(event); return fn(...args) })
+}
+function artifactTask(id: unknown) {
+  if (typeof id !== 'string' || !options.artifacts || !options.getTaskDirectory) throw new Error('产物功能未接入安全任务目录校验')
+  return { tracker: options.artifacts, cwd: options.getTaskDirectory(id) }
 }
 
 /** 可在窗口重建时重复调用；只更新当前主窗和 callback，不重复注册 IPC。 */
@@ -112,8 +120,25 @@ export function attachExtras(win: BrowserWindow, opts: ExtrasOptions = {}) {
     try { writeFileSync(fd, services.serviceLogs(id) + '\n', 'utf8') } finally { closeSync(fd) }
     return { ok: true }
   })
+  handle('artifacts', async (id: string) => {
+    const win = currentWindow()
+    const { tracker, cwd } = artifactTask(id)
+    const result = await tracker.list(id, cwd)
+    if (win !== mainWindow || win.isDestroyed() || artifactTask(id).cwd !== cwd) throw new Error('窗口或任务目录已变化')
+    return result
+  })
+  handle('previewArtifact', async (id: string, path: string) => {
+    const win = currentWindow()
+    const { tracker, cwd } = artifactTask(id)
+    const identity = await tracker.authorize(id, cwd, path)
+    if (win !== mainWindow || win.isDestroyed() || artifactTask(id).cwd !== cwd) throw new Error('窗口或任务目录已变化')
+    return files.previewArtifactFile(identity, win, () => {
+      if (win !== mainWindow || win.isDestroyed() || artifactTask(id).cwd !== cwd) throw new Error('产物所属任务或窗口已失效')
+    })
+  })
   handle('pickFile', () => files.pickPreviewFile(currentWindow(), directories().cwd || directories().projectPath || undefined))
   handle('refreshFile', (token: string) => files.previewFile(token, currentWindow()))
+  handle('saveFileAs', (token: string) => files.savePreviewFileAs(token, currentWindow()))
   handle('releaseFile', (token: string) => files.releasePreviewFile(token, currentWindow()))
   handle('openPdf', (token: string) => files.openSelectedPdf(token, currentWindow()))
   handle('updateState', () => ({ ...updater.getUpdateState(), installPending: !!installRequest }))
