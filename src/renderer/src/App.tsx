@@ -3,6 +3,7 @@ import { ArrowUp, ArrowUpRight, Bell, ChevronDown, ChevronRight, CircleHelp, Fol
 import { ExtrasPanel } from './ExtrasPanel'
 import { ChatPane, isAdapterOccupied, phaseLabels } from './ChatPane'
 import { TooltipLayer } from './components/TooltipLayer'
+import { DirectoryImportDialog } from './DirectoryImportDialog'
 import { TerminalPane } from './TerminalPane'
 import { TerminalRegistry } from './terminal'
 import { errorText, recoverableMessage, type ChatAttention, type ChatDetection, type ChatSettings, type ChatState, type DeskList, type Project, type Task } from './desk'
@@ -31,6 +32,9 @@ export default function App() {
   const [searchText, setSearchText] = useState('')
   const [dialog, setDialog] = useState<Dialog>(null)
   const closeDialog = useCallback(() => setDialog(null), [])
+  const [importOpen, setImportOpen] = useState(false)
+  const closeImport = useCallback(() => setImportOpen(false), [])
+  const importOpener = useRef<HTMLElement | null>(null)
   const [menu, setMenu] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(false)
   const [nativeOpen, setNativeOpen] = useState(false)
@@ -188,18 +192,25 @@ export default function App() {
   const quickContext = project?.id ?? '__home__'
   const quickDraft = quickDrafts[quickContext] ?? ''
   const showNew = useCallback((id?: string) => {
+    if (importOpen) return
     const selected = id ?? active?.projectId ?? projectId ?? data.projects[0]?.id
     if (!selected) { setActiveId(null); setProjectId(null); setTimeout(() => quickInput.current?.focus(), 0); return }
     setDialog({ kind: 'new', projectId: selected }); setMenu(null)
-  }, [active?.projectId, projectId, data.projects])
+  }, [active?.projectId, projectId, data.projects, importOpen])
   const addProject = useCallback(async () => {
-    if (!bridge || adding) return
+    if (!bridge || adding || importOpen) return
     setAdding(true)
     try { await bridge.addProject(); await refresh() } catch (error) { notify(errorText(error)) } finally { setAdding(false) }
-  }, [bridge, adding, refresh, notify])
+  }, [bridge, adding, importOpen, refresh, notify])
+  const openImport = useCallback(() => {
+    if (dialog || adding) return
+    importOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setMenu(null); setImportOpen(true)
+  }, [dialog, adding])
+  const refreshImported = useCallback(async () => !!await refresh(), [refresh])
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || (!event.ctrlKey && !event.metaKey) || event.altKey || dialog) return
+      if (event.isComposing || event.keyCode === 229 || (!event.ctrlKey && !event.metaKey) || event.altKey || dialog || importOpen) return
       if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return
       if (event.target instanceof Element && event.target.closest('.xterm') && event.ctrlKey && !event.metaKey && !event.shiftKey) return
       const key = event.key.toLowerCase()
@@ -210,7 +221,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [addProject, showNew, dialog])
+  }, [addProject, showNew, dialog, importOpen])
   function selectTask(task: Task, hit = '') {
     setActiveId(task.id); setProjectId(task.projectId); setMenu(null); setNativeOpen(false); setExpanded(false); setSearchText(hit)
   }
@@ -319,12 +330,13 @@ export default function App() {
   }
   const deciding = new Set(currentState?.adapter?.pending.filter(request => actionKeys.has(`${activeId}:decide:${request.id}`)).map(request => request.id) ?? [])
   return <div className={`app ${expanded && nativeOpen && manual ? 'terminal-focused' : ''}`} data-testid="desk-app">
-    <aside className="sidebar" data-testid="sidebar">
+    <aside className="sidebar" data-testid="sidebar" inert={importOpen}>
       <div className="sidebar-titlebar drag"><span className="brand-mark"><MessageSquare size={16} /></span><strong>DeskCode</strong></div>
       <div className="side-section"><button className="new-btn" data-testid="new-task" data-tip="主动新建任务 · ⌘N / Ctrl+N；也可在首页直接发送" onClick={() => showNew()} disabled={!ready}><Plus size={16} />新建任务<span className="shortcut">⌘ / Ctrl N</span></button>
       <label className="search"><Search size={14} /><input ref={searchRef} aria-label="搜索任务与历史" data-testid="task-search" placeholder="搜索任务与历史…" value={query} onChange={event => setQuery(event.target.value)} /><button aria-label="清空搜索" hidden={!query} onClick={() => setQuery('')}><X size={13} /></button></label><button className={`home-link ${!active && !project ? 'on' : ''}`} data-testid="home" onClick={home}><Home size={15} />首页</button></div>
       {(alerts.length > 0 || attentionError) && <section className="attention-list" aria-label="后台任务待处理" data-testid="attention-list"><div className="attention-heading"><Bell size={12} />待你处理 <span>{alerts.reduce((sum, item) => sum + item.count, 0)}</span></div>{alerts.map(item => <button className="attention-item" data-testid="attention" data-task-id={item.id} data-kind={item.kind} key={`${item.id}:${item.kind}`} onClick={() => void focusAttention(item.id)}><span className="attention-dot" /><span><strong>{data.tasks.find(task => task.id === item.id)?.title ?? '后台任务'}</strong><small>{item.kind === 'permission' ? `等待授权 · ${item.count}` : '需要登录'}</small></span><ChevronRight size={12} /></button>)}{attentionError && <button className="attention-failure" data-testid="attention-retry" title={attentionError} onClick={() => void refreshAttention()}>提醒读取失败，点击重试</button>}</section>}
       <div className="side-list-heading"><span>项目与任务</span><button className="icon-btn sm" data-testid="add-project" aria-label="添加项目" disabled={adding || !ready} onClick={() => void addProject()}><FolderPlus size={15} /></button></div>
+      <button className="sidebar-import-open" data-testid="import-open" data-source="sidebar" disabled={adding || !!dialog} onClick={openImport}><FolderPlus size={14} />从已有目录导入</button>
       <div className="task-scroll">{!ready && <div className="side-empty">正在读取项目…</div>}{ready && !data.projects.length && <div className="side-empty">直接在右侧描述需求，<br />自动创建第一个任务。<br /><button className="project-empty" onClick={() => void addProject()}>或添加已有项目文件夹</button></div>}{ready && normalized && !groups.length && <div className="side-empty">没有匹配的项目或任务</div>}
       {groups.map(group => { const item = group.project, folded = collapsed.has(item.id) && !normalized
         return <div className="project-group" key={item.id} data-project-id={item.id} data-testid="project-group"><div className={`project-row ${project?.id === item.id ? 'selected' : ''}`}><button className="fold-button" aria-label={folded ? '展开项目任务' : '收起项目任务'} aria-expanded={!folded} onClick={() => setCollapsed(previous => { const next = new Set(previous); next.has(item.id) ? next.delete(item.id) : next.add(item.id); return next })}>{folded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}</button><button className="project-select" data-testid="project-select" title={item.path} onClick={() => selectProject(item)}><Folder size={14} /><span>{item.name}</span><small>{group.all.length}</small></button>{actionMenu(`project:${item.id}`, item, false)}</div>{!folded && <div className="project-tasks">{group.tasks.map(task => { const count = alerts.filter(item => item.id === task.id).reduce((sum, item) => sum + item.count, 0); return <div className={`task-row ${task.id === activeId ? 'on' : ''}`} key={task.id} data-task-id={task.id}><button className="task-select" data-testid="task-select" title={task.cwd} aria-current={task.id === activeId ? 'page' : undefined} onClick={() => selectTask(task)}><span className={`task-dot ${chatStates[task.id]?.running ? 'running' : 'waiting'}`} /><span className="task-label">{manualIds.has(task.id) && <SquareTerminal size={11} />}{task.title}</span>{count > 0 && <span className="task-attention" data-testid="task-attention" aria-label={`${count} 项待处理`}>{count}</span>}</button>{actionMenu(`task:${task.id}`, task, true)}</div> })}{!group.tasks.length && !normalized && <button className="project-empty" onClick={() => showNew(item.id)}>＋ 创建第一个任务</button>}</div>}</div>
@@ -332,14 +344,14 @@ export default function App() {
       {normalized && <section className="history-results" data-testid="history-results" aria-label="历史搜索结果"><div className="history-heading">对话历史{searching && <small>搜索中…</small>}</div>{results.map((result, index) => { const task = data.tasks.find(item => item.id === result.id); return <button className="history-result" data-testid="history-result" key={`${result.id}-${index}`} disabled={!task} onClick={() => { if (task) selectTask(task, query.trim()) }}><strong>{task?.title ?? '任务记录'}</strong><span>{result.text}</span></button> })}{!searching && !results.length && !searchError && <div className="side-empty">没有匹配的对话记录</div>}{searchError && <div className="history-error" role="alert">{searchError}</div>}</section>}
       </div><div className="side-foot"><div><strong>DeskCode</strong><span data-testid="app-version">v{data.version}</span></div><div className="side-foot-actions"><button className="icon-btn" aria-label="高级设置" data-testid="settings-open" data-tip="高级设置：独立手动工具，不影响自动对话" onClick={() => setDialog({ kind: 'settings' })}><Settings size={16} /></button><button className="icon-btn" aria-label="使用提示" data-testid="keyboard-help" onClick={() => setDialog({ kind: 'help' })}><CircleHelp size={16} /></button></div></div>
     </aside>
-    <main className="main"><header className="topbar drag"><div className="breadcrumbs">{active ? <><span>{project?.name ?? '项目'}</span><ChevronRight size={13} /><h1>{active.title}</h1></> : <><span>{project ? '项目' : '工作空间'}</span><ChevronRight size={13} /><h1>{project?.name ?? '首页'}</h1></>}</div><div className="topbar-actions">{active && <span className={`chat-status ${currentState?.running ? 'running' : ''}`} data-testid="chat-status">{chatLoading ? '读取中' : manual ? '独立手动工具' : currentState?.adapter ? phaseLabels[currentState.adapter.phase] : '自动模式'}</span>}{manual && <button className="btn sm ghost" data-testid="native-toggle" disabled={!currentState?.running} onClick={() => { if (nativeOpen) { setNativeOpen(false); setExpanded(false) } else openNative() }}><SquareTerminal size={14} />手动终端</button>}<button className="icon-btn sm" data-testid="right-toggle" aria-label={rightOpen ? '收起文件与服务' : '显示文件与服务'} aria-expanded={rightOpen} onClick={() => setRightOpen(value => !value)}><PanelRight size={15} /></button></div></header>
+    <main className="main" inert={importOpen}><header className="topbar drag"><div className="breadcrumbs">{active ? <><span>{project?.name ?? '项目'}</span><ChevronRight size={13} /><h1>{active.title}</h1></> : <><span>{project ? '项目' : '工作空间'}</span><ChevronRight size={13} /><h1>{project?.name ?? '首页'}</h1></>}</div><div className="topbar-actions">{active && <span className={`chat-status ${currentState?.running ? 'running' : ''}`} data-testid="chat-status">{chatLoading ? '读取中' : manual ? '独立手动工具' : currentState?.adapter ? phaseLabels[currentState.adapter.phase] : '自动模式'}</span>}{manual && <button className="btn sm ghost" data-testid="native-toggle" disabled={!currentState?.running} onClick={() => { if (nativeOpen) { setNativeOpen(false); setExpanded(false) } else openNative() }}><SquareTerminal size={14} />手动终端</button>}<button className="icon-btn sm" data-testid="right-toggle" aria-label={rightOpen ? '收起文件与服务' : '显示文件与服务'} aria-expanded={rightOpen} onClick={() => setRightOpen(value => !value)}><PanelRight size={15} /></button></div></header>
       {loadError && <div className="load-error" role="alert" data-testid="load-error"><span>{loadError}</span><button className="btn sm" onClick={() => void refresh()}><RefreshCw size={13} />重试</button></div>}
       {!manual && <div className={`adapter-detection ${detection?.available ? 'available' : 'unavailable'}`} data-testid="adapter-detection" role="status">{detecting ? <LoaderCircle size={13} className="spin" /> : <span className="detection-dot" />}<span>{detecting ? '正在检测本机自动模块…' : detection?.available ? '自动模式已就绪 · 无需配置' : detection?.message || '正在准备自动模式…'}</span><button data-testid="adapter-redetect" disabled={detecting} onClick={() => void detect()}><RefreshCw size={12} />重新检测</button></div>}
       <div className="workspace-content">
       {!active && <div className="welcome" data-testid="home-view"><div className="welcome-main"><div className="welcome-symbol"><MessageSquare size={30} strokeWidth={1.5} /></div><div className="eyebrow">DESKCODE · 自动对话工作台</div><h2>{project ? `在${project.name}中，开始工作。` : '把想法，变成作品。'}</h2><p>{project ? '在此项目下创建独立任务；不会自动复制已有文件。' : '直接描述想完成的事，自动创建任务并开始。'}<br />登录、授权和结果，都会在对话中呈现。</p>{project && <><div className="welcome-path" title={project.path}>{project.path}</div><p className="project-directory-hint">要修改已有文件，请点击“手动创建任务”并选择“项目根目录”。</p></>}
       <div className="home-quick-composer chat-composer"><textarea ref={quickInput} autoFocus data-testid="home-quick-input" aria-label={project ? '项目新任务需求' : '新任务需求'} placeholder="例如：帮我做一个简洁的个人作品集页面…" rows={4} value={quickDraft} onChange={event => setQuickDrafts(values => ({ ...values, [quickContext]: event.target.value }))} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void sendQuick() } }} /><div className="composer-bottom"><span>{quickBusy ? '正在创建并提交…' : 'Enter 发送 · Shift+Enter 换行'}</span><button className="home-send" data-testid="home-quick-send" aria-label="创建任务并发送" disabled={!quickDraft.trim() || quickBusy || !available} onClick={() => void sendQuick()}>{quickBusy ? <LoaderCircle size={15} className="spin" /> : <ArrowUp size={15} />}<span>{quickBusy ? '处理中' : '发送'}</span></button></div></div>
       {quickError && <div className="form-error" data-testid="home-quick-error" role="alert">{quickError}</div>}
-      <div className="welcome-actions"><button className="btn ghost" data-testid="home-new-task" disabled={!ready} onClick={() => showNew()}><Plus size={15} />手动创建任务</button><button className="btn ghost" disabled={adding || !ready} onClick={() => void addProject()}><FolderPlus size={15} />添加已有项目</button></div><div className="welcome-notice"><span className="notice-dot" /><div><strong>发送一次，自动开始；授权始终由你决定</strong><span>无需命名、配置或原生检查。切换任务不停止后台工作，待处理事项会显示在左侧。不会自动重放历史消息。</span></div></div></div>
+      <div className="welcome-actions"><button className="btn ghost" data-testid="home-new-task" disabled={!ready} onClick={() => showNew()}><Plus size={15} />手动创建任务</button><button className="btn ghost" disabled={adding || !ready} onClick={() => void addProject()}><FolderPlus size={15} />添加已有项目</button><button className="btn ghost" data-testid="import-open" data-source="home" disabled={adding || !!dialog} onClick={openImport}><FolderPlus size={15} />从已有目录导入</button></div><div className="welcome-notice"><span className="notice-dot" /><div><strong>发送一次，自动开始；授权始终由你决定</strong><span>无需命名、配置或原生检查。切换任务不停止后台工作，待处理事项会显示在左侧。不会自动重放历史消息。</span></div></div></div>
       {project && <div className="project-overview"><div className="overview-head"><span>项目任务</span><small>{data.tasks.filter(task => task.projectId === project.id).length} 个</small></div>{data.tasks.filter(task => task.projectId === project.id).map(task => <button key={task.id} className="overview-task" onClick={() => selectTask(task)}><MessageSquare size={15} /><span>{task.title}<small>{task.cwd}</small></span><ArrowUpRight size={14} /></button>)}{!data.tasks.some(task => task.projectId === project.id) && <div className="panel-empty">输入第一条需求，即可在此项目开始。</div>}</div>}<div className="welcome-bottom"><span>本机工作目录</span><span>图形登录与授权</span><span>无需网络加载界面</span></div></div>}
       {active && !manual && <ChatPane key={active.id} task={active} state={currentState} loading={chatLoading} error={chatErrors[active.id] ?? ''} available={available} busy={busy} draft={drafts[active.id] ?? ''} onDraft={text => changeDraft(active.id, text)} onRestore={turnId => restoreMessage(active.id, turnId)} onSend={() => { if (available && !isAdapterOccupied(currentState)) void submitTask(active.id, drafts[active.id] ?? '') }} onRetry={() => { void readState(active.id, true); void detect(); void refreshAttention() }} onStop={() => void adapterAction(active.id, 'stop', () => Promise.resolve(bridge.stop(active.id)))} stopping={actionKeys.has(`${active.id}:stop`)} onDecide={(requestId, allow) => void adapterAction(active.id, `decide:${requestId}`, () => chat.decide(active.id, requestId, allow))} deciding={deciding} onLogin={() => void adapterAction(active.id, 'login', () => chat.login(active.id))} onCancelLogin={() => void adapterAction(active.id, 'cancel-login', () => chat.cancelLogin(active.id))} loginBusy={actionKeys.has(`${active.id}:login`)} cancelBusy={actionKeys.has(`${active.id}:cancel-login`)} searchText={searchText} />}
       {active && manual && !(expanded && nativeOpen) && <section className="manual-tool-view" data-testid="manual-tool-view"><SquareTerminal size={30} /><h2>独立手动工具</h2><p>这里仅操作高级设置中的自定义程序，与自动对话隔离。<br />输入、登录和授权都在下方原生终端手动完成。</p><button className="btn" data-testid="manual-tool-start" disabled={busy || chatLoading} onClick={() => currentState?.running ? openNative() : void startManual()}>{busy ? '正在启动…' : currentState?.running ? '打开手动终端' : '启动自定义工具'}</button><button className="btn ghost" onClick={home}>返回自动对话首页</button>{chatErrors[active.id] && <div className="form-error" role="alert">{chatErrors[active.id]}</div>}</section>}
@@ -347,8 +359,9 @@ export default function App() {
       </div>
       {active && <div className="cwd-strip" title={active.cwd} data-testid="task-cwd"><Folder size={12} /><span>{active.cwd}</span><button className="icon-btn sm" aria-label="打开任务目录" data-testid="chat-reveal" onClick={() => void Promise.resolve(bridge.reveal(active.id)).catch(error => notify(errorText(error)))}><FolderPlus size={12} /></button><span className="cwd-note">{project?.path === active.cwd ? '项目目录 · 共用文件' : '独立任务目录 · 非安全沙箱'}</span></div>}
     </main>
-    <aside className="extras-rail" hidden={!rightOpen} data-testid="extras-panel" aria-label="本次文件、预览与服务"><ExtrasPanel taskId={active?.id ?? null} projectPath={project?.path ?? null} cwd={active?.cwd ?? null} /></aside>
+    <aside className="extras-rail" hidden={!rightOpen} inert={importOpen} data-testid="extras-panel" aria-label="本次文件、预览与服务"><ExtrasPanel taskId={active?.id ?? null} projectPath={project?.path ?? null} cwd={active?.cwd ?? null} /></aside>
     {dialog && <AppDialog key={dialog.kind + ('task' in dialog ? dialog.task.id : 'projectId' in dialog ? dialog.projectId : '')} dialog={dialog} projects={data.projects} tasks={data.tasks} registry={registry} chatStates={chatStates} settings={settings} settingsError={settingsError} onConfigured={refreshSettings} onManual={newManualTask} onClose={closeDialog} onNew={async id => { const result = await refresh(); const task = result?.tasks.find(item => item.id === id); if (task) selectTask(task) }} onRemoved={async ids => { ids.forEach(id => registry?.remove(id)); setOpenedIds(previous => previous.filter(id => !ids.includes(id))); if (activeId && ids.includes(activeId)) { setActiveId(null); setNativeOpen(false); setExpanded(false) } await refresh() }} onRefresh={async () => { await refresh() }} />}
+    {importOpen && !dialog && <DirectoryImportDialog projects={data.projects} returnFocus={importOpener.current} onClose={closeImport} onImported={refreshImported} />}
     {toast && <div className="toast" role="status" data-testid="toast">{toast}</div>}<TooltipLayer />
   </div>
 }

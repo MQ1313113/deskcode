@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Workbench, isWorkbenchQuitApproved, requestWorkbenchQuit, setWorkbenchExtrasExit, shutdownWorkbench } from './workbench'
 import { attachExtras, confirmExtrasExit, resumeExtras, shutdownExtras, type ExtrasOptions } from './workbenchExtras'
+import { oplog } from './oplog'
 
 // The side-by-side preview has its own profile, single-instance lock and platform identity.
 // --user-data-dir is handled natively by Electron; the pre-existing test override is retained.
@@ -86,7 +87,7 @@ function createWindow(): void {
   })
   window.on('closed', () => { if (win === window) win = null })
   window.once('ready-to-show', () => window.show())
-  const workbench = new Workbench(window, rendererUrl)
+  const workbench = new Workbench(window, rendererUrl, (action, detail) => oplog('user', action, { detail }))
   setWorkbenchExtrasExit({ confirm: confirmExtrasExit, resume: resumeExtras, shutdown: shutdownExtras })
   const extrasOptions: ExtrasOptions = {
     getDirectories: () => workbench.getDirectories(),

@@ -14,6 +14,9 @@ function subscribe<T>(channel: string, cb: (event: T) => void): () => void {
 const core: WorkbenchApi = {
   list: () => ipcRenderer.invoke(CH.list),
   addProject: () => ipcRenderer.invoke(CH.addProject),
+  pickDirectoryImport: () => ipcRenderer.invoke(CH.pickDirectoryImport),
+  confirmDirectoryImport: (token, picks) => ipcRenderer.invoke(CH.confirmDirectoryImport, token, picks),
+  cancelDirectoryImport: (token) => ipcRenderer.invoke(CH.cancelDirectoryImport, token),
   newTask: (projectId, title, isolated) => ipcRenderer.invoke(CH.newTask, projectId, title, isolated),
   open: (id, cols, rows) => ipcRenderer.invoke(CH.open, id, cols, rows),
   input: (id, data) => ipcRenderer.invoke(CH.input, id, data),

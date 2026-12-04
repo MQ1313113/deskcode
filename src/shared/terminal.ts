@@ -1,3 +1,5 @@
+import type { DirectoryImportPick, DirectoryImportPreview, DirectoryImportResult } from './directoryImport'
+
 /** The renderer has no arbitrary command, path-to-spawn, settings, or generic IPC API. */
 export interface WorkbenchProject {
   id: string
@@ -41,6 +43,9 @@ export interface TerminalExit {
 export interface WorkbenchApi {
   list(): Promise<WorkbenchList>
   addProject(): Promise<void>
+  pickDirectoryImport(): Promise<DirectoryImportPreview | null>
+  confirmDirectoryImport(token: string, picks: DirectoryImportPick[]): Promise<DirectoryImportResult>
+  cancelDirectoryImport(token: string): Promise<void>
   newTask(projectId: string, title: string, isolated: boolean): Promise<{ id: string }>
   open(id: string, cols: number, rows: number): Promise<TerminalSnapshot>
   input(id: string, data: string): Promise<void>
@@ -59,6 +64,9 @@ export interface WorkbenchApi {
 export const WORKBENCH_CHANNELS = {
   list: 'desk:list',
   addProject: 'desk:addProject',
+  pickDirectoryImport: 'desk:pickDirectoryImport',
+  confirmDirectoryImport: 'desk:confirmDirectoryImport',
+  cancelDirectoryImport: 'desk:cancelDirectoryImport',
   newTask: 'desk:newTask',
   open: 'desk:open',
   input: 'desk:input',

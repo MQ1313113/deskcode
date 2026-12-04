@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { WORKBENCH_CHANNELS as CH, type TerminalExit, type TerminalOutput, type TerminalSnapshot } from '../shared/terminal'
+import type { DirectoryImportPick } from '../shared/directoryImport'
 import { openPty, openProgramPty, type TerminalPty } from './terminalPty'
 import { assertId, ordinaryPath, WorkbenchStore } from './workbenchStore'
 import { CHAT_CHANNELS as CHAT, type ChatState, type ClaudeTurn } from '../shared/chat'
@@ -102,8 +103,9 @@ export class Workbench {
   private activeId: string | null = null
   private readonly ready: Promise<void>
   private shutdownRequest?: Promise<void>
+  private importPickerBusy = false
 
-  constructor(readonly window: BrowserWindow, private readonly pageUrl: string) {
+  constructor(readonly window: BrowserWindow, private readonly pageUrl: string, private readonly auditImport: (action: string, detail?: string) => void = () => {}) {
     owner = this
     this.ready = Promise.resolve().then(() => this.store.onboarding(window)).catch(async () => {
       if (!window.isDestroyed()) await dialog.showMessageBox(window, { type: 'error', title: 'DeskCode 数据保护', message: '安全索引初始化未完成', detail: '原有数据均未删除。请确认数据目录可写，必要时先备份后重启。' })
@@ -749,6 +751,32 @@ export class Workbench {
     handle(CH.addProject, async () => {
       const result = await dialog.showOpenDialog(this.window, { title: '选择或新建普通项目文件夹', buttonLabel: '添加项目', properties: ['openDirectory', 'createDirectory'] })
       if (!result.canceled && result.filePaths[0]) this.store.addProject(result.filePaths[0])
+    })
+    handle(CH.pickDirectoryImport, async (...args) => {
+      if (args.length || this.importPickerBusy) throw new Error('请在已打开的系统目录选择窗口中操作。')
+      this.importPickerBusy = true
+      try {
+        const choice = await dialog.showOpenDialog(this.window, { title: '从已有目录导入', buttonLabel: '预览此目录', properties: ['openDirectory', 'noResolveAliases'] })
+        if (choice.canceled || choice.filePaths.length !== 1) { this.auditImport('取消选择导入目录'); return null }
+        if (this.window.isDestroyed() || isWorkbenchQuitting()) throw new Error('窗口正在关闭，已取消预览。')
+        const preview = await this.store.previewDirectoryImport(choice.filePaths[0])
+        this.auditImport('预览已有目录', `列出 ${preview.rows.length} 项。`)
+        return preview
+      } catch (error) { this.auditImport('目录预览未完成'); throw error }
+      finally { this.importPickerBusy = false }
+    })
+    handle(CH.confirmDirectoryImport, async (token, picks) => {
+      if (typeof token !== 'string' || !token || token.length > 128 || !Array.isArray(picks) || !picks.length || picks.length > 1200 || !picks.every(p => p && typeof p === 'object' && typeof p.id === 'string' && p.id.length > 0 && p.id.length <= 128 && (p.kind === 'project' || p.kind === 'task') && Object.keys(p).every(k => k === 'id' || k === 'kind'))) throw new Error('导入选择无效，请重新预览。')
+      try {
+        const result = await this.store.commitDirectoryImport(token, picks as DirectoryImportPick[])
+        this.auditImport('确认导入已有目录', `新增 ${result.projectsAdded} 个项目、${result.tasksAdded} 个任务；跳过 ${result.skipped} 项。`)
+        return result
+      } catch (error) { this.auditImport('目录导入未完成'); throw error }
+    })
+    handle(CH.cancelDirectoryImport, (token) => {
+      if (typeof token !== 'string' || !token || token.length > 128) throw new Error('预览编号无效。')
+      this.store.cancelDirectoryImport(token)
+      this.auditImport('取消目录导入')
     })
     handle(CH.newTask, (projectId, title, isolated) => this.store.newTask(projectId, title, isolated))
     handle(CH.open, (value, cols, rows) => {

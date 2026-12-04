@@ -67,7 +67,13 @@ async function type(text, delay = 35) {
   for (const character of text) { await win.webContents.insertText(character); await sleep(delay) }
 }
 async function replace(text) {
-  await click(title); key('A', ['control']); key('Backspace'); await type(text)
+  await click(title)
+  const start = await evaluate(() => window.focusEvents.length)
+  key('A', ['control']); key('Backspace')
+  // sendInputEvent 排队后立即返回；insertText 走另一通道。等待真实退格送达，
+  // 避免高负载下首字先写入、随后被测试自己的退格键删除。
+  await until(() => evaluate((start, selector) => window.focusEvents.slice(start).some(e => e.kind === 'keydown' && e.key === 'Backspace' && e.trusted) && document.querySelector(selector)?.value === '', start, title), 'native Backspace delivered before insertion')
+  await type(text)
 }
 async function fresh() {
   await win.loadFile(process.env.FOCUS_BUILD)

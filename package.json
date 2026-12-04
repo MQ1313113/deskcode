@@ -1,7 +1,7 @@
 {
   "name": "deskcode-preview",
   "productName": "DeskCodePreview",
-  "version": "0.4.1-preview.4",
+  "version": "0.4.1-preview.5",
   "description": "DeskCode 对话工作台 · 独立预览版",
   "main": "out/main/index.js",
   "author": "DeskCode",
@@ -75,7 +75,7 @@
     ],
     "mac": {
       "bundleShortVersion": "0.4.1",
-      "bundleVersion": "401.4",
+      "bundleVersion": "401.5",
       "target": [
         {
           "target": "zip",

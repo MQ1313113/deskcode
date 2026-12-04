@@ -1,3 +1,5 @@
+import type { DirectoryImportPick, DirectoryImportPreview, DirectoryImportResult } from '@shared/directoryImport'
+
 export interface Project { id: string; name: string; path: string }
 export interface Task { id: string; projectId: string; title: string; cwd: string }
 export interface DeskList { projects: Project[]; tasks: Task[]; version: string }
@@ -34,6 +36,10 @@ export interface DeskBridge {
   chat: ChatApi
   list(): Promise<DeskList>
   addProject(): Promise<void>
+  /** Optional for older preview bridges/fixtures; the UI reports unsupported versions. */
+  pickDirectoryImport?(): Promise<DirectoryImportPreview | null>
+  confirmDirectoryImport?(token: string, picks: DirectoryImportPick[]): Promise<DirectoryImportResult>
+  cancelDirectoryImport?(token: string): Promise<void>
   newTask(projectId: string, title: string, isolated: boolean): Promise<{ id: string }>
   open(id: string, cols: number, rows: number): Promise<TerminalSnapshot>
   renameTask(id: string, title: string): Promise<void>

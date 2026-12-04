@@ -33,6 +33,8 @@ const endpoint = /(?:api\.anthropic\.com|api\.openai\.com|console\.anthropic\.co
 const oldUi = /(?:我已检查|确认检查完成|检查完成后再显式发送|首次发送只启动工具|草稿不会自动发送|先在真实原生界面检查|请先确认.*(?:输入|登录).*状态)/
 const channels = ['detect', 'quick-task', 'submit', 'decide', 'login', 'cancel-login', 'attention', 'settings', 'configure', 'select', 'state', 'start', 'send', 'search'].map(n => `desk:chat:${n}`)
 const uiMarkers = ['chat-pane', 'chat-input', 'chat-send', 'approval-card', 'approval-deny', 'approval-allow', 'login-card', 'login-action', 'login-cancel', 'chat-retry', 'home-quick-input', 'home-quick-send', 'adapter-detection', 'adapter-redetect', 'task-attention', 'attention-list']
+channels.push('desk:pickDirectoryImport', 'desk:confirmDirectoryImport', 'desk:cancelDirectoryImport')
+uiMarkers.push('import-open', 'import-dialog', 'import-picker', 'import-row', 'import-check', 'import-kind', 'import-confirm', 'import-cancel', 'import-result')
 const report = { schema: 1, version: pkg.version, bundleVersion: pkg.build.mac.bundleVersion, directory: out, status: 'PASS', published: false, artifacts: [], checks: [], limitations: ['Static product/IPC/UI contract and final-archive proof; GUI behavior requires separate isolated Electron acceptance.', 'Linux decoded HFS+/CPIO/NSIS checks are not a real macOS mount/launch, Gatekeeper or Windows install/runtime test.', 'Ad-hoc signing is not Developer ID notarization.'] }
 function walk(path, fn, prefix = '') {
   for (const entry of readdirSync(path, { withFileTypes: true })) {
@@ -103,7 +105,7 @@ if (args.includes('--check-source')) {
   try {
     assert.equal(args.length, 1, '--check-source 不可与产物选项混用')
     sourceChatAudit()
-    const renderer = ['App.tsx', 'ChatPane.tsx'].map(n => readFileSync(join(root, 'src/renderer/src', n), 'utf8')).join('\n')
+    const renderer = ['App.tsx', 'ChatPane.tsx', 'DirectoryImportDialog.tsx'].map(n => readFileSync(join(root, 'src/renderer/src', n), 'utf8')).join('\n')
     for (const marker of uiMarkers) assert(renderer.includes(marker), `UI 缺少新交互：${marker}`)
     assert(!oldUi.test(renderer), 'GUI 源码仍有旧式先确认再发送文案')
     console.log('PASS：聊天源码无网络模型/认证实现、SDK 导入或原生凭据读取；新 UI 静态标记齐全且无旧式发送确认文案。尚非成品验证。')
@@ -180,7 +182,7 @@ function auditWin() {
 }
 let provenance, signedTree
 try {
-  assert.equal(pkg.version, '0.4.1-preview.4'); assert.equal(pkg.build.mac.bundleVersion, '401.4')
+  assert.equal(pkg.version, '0.4.1-preview.5'); assert.equal(pkg.build.mac.bundleVersion, '401.5')
   assert.equal(pkg.build.appId, 'com.deskcode.preview'); assert.equal(pkg.build.nsis.guid, 'ad7f3dad-3ce5-4621-91ab-0be12fbce2e6'); assert.equal(pkg.build.nsis.deleteAppDataOnUninstall, false)
   provenance = JSON.parse(readFileSync(join(out, 'build-provenance.json'), 'utf8'))
   assertFrozen(root, contentState(provenance))
