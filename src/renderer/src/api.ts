@@ -36,6 +36,7 @@ import type {
 } from '@shared/types'
 import type { FileAttachment } from '@shared/attachments'
 import type { BgTaskView, DetectedService, ServiceInput, ServiceLogLine, ServiceView } from '@shared/services'
+import type { ClassicDirectoryImportPick, ClassicDirectoryImportPreview, ClassicDirectoryImportResult } from '@shared/classicDirectoryImport'
 
 export interface AppInfo {
   version: string
@@ -78,7 +79,7 @@ export type ShareResult = { ok: boolean; copied: 'files' | 'path' | 'fail'; laun
 export type SearchStats = { sessions: number; indexing: boolean; progress?: { done: number; total: number }; lastScan: number }
 
 export interface Api {
-  app: { info(): Promise<AppInfo>; openExternal(url: string): Promise<void> }
+  app: { quickWorkspace(): Promise<string>; info(): Promise<AppInfo>; openExternal(url: string): Promise<void> }
   update: {
     state(): Promise<UpdateState>
     check(): Promise<UpdateState>
@@ -104,6 +105,7 @@ export interface Api {
     create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
     send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
     /** 下一条消息会在哪个文件夹里运行；原文件夹已不在、也没法在项目文件夹里继续时为 null */
+    copyResume(id: string): Promise<{ cwd: string }>
     runDir(id: string): Promise<string | null>
     interrupt(id: string): Promise<void>
     /** 改这个任务的记忆方式：从下一条消息起生效 */
@@ -140,6 +142,11 @@ export interface Api {
     apply(o: { projects?: string[]; copyMemory?: boolean }): Promise<OrganizeResult>
     undo(batchId: string): Promise<OrganizeResult>
     dismiss(sig: string): Promise<void>
+  }
+  classicDirectoryImport: {
+    pick(): Promise<ClassicDirectoryImportPreview | null>
+    confirm(token: string, picks: ClassicDirectoryImportPick[]): Promise<ClassicDirectoryImportResult>
+    cancel(token: string): Promise<void>
   }
   projects: {
     recent(): Promise<ProjectInfo[]>

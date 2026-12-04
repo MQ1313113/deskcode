@@ -52,7 +52,7 @@ export function NewTask() {
         <TaskSetupRow />
         {!draft.cwd && (
           <div className="new-cta">
-            <p>Claude 需要在一个项目文件夹里工作。先新建一个，或选择电脑上已有的文件夹：</p>
+            <p>直接发送会在「DeskCode 经典工作区」创建独立任务；也可以先新建或选择项目：</p>
             <div className="row gap">
               <button className="btn primary" onClick={() => openProjectDialog('new')}>
                 <FolderPlus size={14} /> 新建项目
@@ -77,8 +77,8 @@ export function NewTask() {
           model={draft.model}
           onMode={(mode) => patch({ mode })}
           onModel={(model) => patch({ model })}
-          placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '请先在上方新建或选择一个项目'}
-          onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model, setup: { dir: draft.dir, memory: draft.memory } })}
+          placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '描述你的任务…  不选项目也能直接发送'}
+          onSend={(text, images, files, signal) => start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model, setup: { dir: draft.dir, memory: draft.memory } }, signal)}
         />
         {projects.length > 0 && (
           <div className="recent">

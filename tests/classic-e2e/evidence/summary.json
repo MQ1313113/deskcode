@@ -1,0 +1,44 @@
+{
+  "passed": true,
+  "phase": "完成",
+  "fixture": false,
+  "officialCli": true,
+  "restart": false,
+  "electron": "45.5.0",
+  "version": "0.4.2-preview.1",
+  "checks": {
+    "隔离网络且隐藏真实主目录": true,
+    "真实经典首页和生产 preload": true,
+    "不选目录首页直接首发且自动工作区与任务目录位于隔离 HOME": true,
+    "可见经典首页创建任务并收到完整首回复": true,
+    "同任务跟进与完整首回复保留": true,
+    "经典两步拒绝不落盘": true,
+    "经典卡允许一次才落盘": true,
+    "官方 CLI 调用原生 DeskCode show_file 并显示预览": true,
+    "官方 CLI 原生服务登记经审批且未运行命令": true,
+    "服务面板不默认启动，真实复制接续命令与 cwd 正确且未打开终端": true,
+    "来源设置与环境检测可见且不默认执行登录安装服务或模型命令": true,
+    "同项目两任务专属目录和消息隔离": true,
+    "两个项目路径和任务历史隔离": true,
+    "所有可见交互均使用 Electron 可信输入": true
+  },
+  "created": [
+    {
+      "id": "a93ebf79-bb06-42a6-8120-f927afd9d300",
+      "cwd": "/tmp/dc-classic/runs/official-JYtWZW/home/DeskCode 经典工作区/FIRST-CLASSIC_QUICK-a93e"
+    },
+    {
+      "id": "8f8b75e9-82c1-4b39-bd6c-9e90ec9096e0",
+      "cwd": "/tmp/dc-classic/runs/official-JYtWZW/work/project-a/FIRST-CLASSIC_A-首次任务-8f8b"
+    },
+    {
+      "id": "c107faca-dac9-458a-b5fd-12090f057def",
+      "cwd": "/tmp/dc-classic/runs/official-JYtWZW/work/project-a/SECOND-CLASSIC_A-独立第-c107"
+    },
+    {
+      "id": "5bc03e1a-f358-4e8b-9973-ed256e3e6e03",
+      "cwd": "/tmp/dc-classic/runs/official-JYtWZW/work/project-b/SECOND-CLASSIC_B-独立项-5bc0"
+    }
+  ],
+  "scope": "真实经典 UI/preload/自写引擎＋官方独立 CLI＋回环固定 SSE；非真实账号登录/非模型质量验证"
+}

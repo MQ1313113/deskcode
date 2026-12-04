@@ -296,7 +296,7 @@ export function SearchPalette() {
           {res?.indexing && res.progress ? (
             <span><Spinner size={11} /> 正在建立索引 {res.progress.done}/{res.progress.total}</span>
           ) : (
-            <span>搜索范围：本机全部 {total || '…'} 个会话（含终端里用过的）{res ? ` · ${res.ms} ms` : ''}</span>
+            <span>搜索范围：经典版已登记的 {total} 个会话（不读取终端旧聊天）{res ? ` · ${res.ms} ms` : ''}</span>
           )}
         </div>
       </div>

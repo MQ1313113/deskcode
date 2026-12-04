@@ -83,8 +83,8 @@ export class TimelineBuilder {
     this.items = [...this.items, { kind: 'user', id: nid('u'), text, images, files: files.length ? files : undefined, ts }]
   }
 
-  addNotice(level: 'info' | 'warn' | 'error', text: string) {
-    this.items = [...this.items, { kind: 'notice', id: nid('n'), level, text, ts: Date.now() }]
+  addNotice(level: 'info' | 'warn' | 'error', text: string, ts = Date.now()) {
+    this.items = [...this.items, { kind: 'notice', id: nid('n'), level, text, ts }]
   }
 
   /** 应用一条 SDK 消息，返回是否有变化 */
@@ -101,6 +101,9 @@ export class TimelineBuilder {
         return this.onResult(m)
       case 'system':
         return this.onSystem(m)
+      case 'deskcode_error':
+        this.addNotice('error', `任务异常中断：${m.error ?? '未知错误'}`, m.timestamp ? Date.parse(m.timestamp) || Date.now() : Date.now())
+        return true
       default:
         return false
     }

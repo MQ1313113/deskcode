@@ -168,8 +168,8 @@ interface State {
   openTask(id: string): Promise<void>
   openNew(cwd?: string): void
   setView(v: View): void
-  startTask(p: StartParams): Promise<void>
-  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[]): Promise<void>
+  startTask(p: StartParams, signal?: AbortSignal): Promise<boolean>
+  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[], taskId?: string, signal?: AbortSignal): Promise<boolean>
   loadModels(cwd?: string, force?: boolean): Promise<void>
   interrupt(): Promise<void>
   respondPerm(requestId: string, d: PermissionDecision): Promise<void>
@@ -204,6 +204,17 @@ let orgTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
 let jumpSeq = 0
+// 在第一次 await 之前上锁；组件重挂载或连续点击也不能重复派发。
+const dispatching = new Set<string>()
+
+function offerTrust(cwd: string, proceed: () => Promise<boolean>, valid: () => boolean) {
+  let used = false
+  useStore.setState({ trustPrompt: { cwd, onOk: () => {
+    if (used) return
+    used = true
+    if (valid()) void proceed()
+  } } })
+}
 
 function builderFor(id: string): TimelineBuilder {
   let b = builders.get(id)
@@ -298,12 +309,7 @@ export const useStore = create<State>((set, get) => ({
     // ---- 事件接线 ----
     api.on('task:event', ({ taskId, msg }) => {
       const b = builderFor(taskId)
-      let changed = false
-      if (msg?.type === 'deskcode_error') {
-        b.addNotice('error', `任务异常中断：${msg.error}`)
-        changed = true
-      } else changed = b.apply(msg)
-      if (changed) scheduleFlush(taskId)
+      if (b.apply(msg)) scheduleFlush(taskId)
     })
     api.on('task:state', ({ taskId, state, pendingCount }) => {
       const exists = get().tasks.some((t) => t.id === taskId)
@@ -411,11 +417,11 @@ export const useStore = create<State>((set, get) => ({
     set({ ready: true })
     void get().loadModels(get().draft.cwd)
 
-    // 首次启动或环境不完整时打开向导
+    // 已装好 CLI 时直接使用经典首页；只有缺失必需环境才打开向导。
     void get()
       .checkEnv()
       .then((r) => {
-        if (!get().settings.setupDone || !r.ready) set({ envOpen: true })
+        if (!r.ready) set({ envOpen: true })
       })
   },
 
@@ -557,74 +563,89 @@ export const useStore = create<State>((set, get) => ({
     set({ view: v })
   },
 
-  async startTask(p) {
-    if (!p.cwd) return get().toast('请先选择工作目录')
-    if (!(await api.projects.isTrusted(p.cwd))) {
-      set({ trustPrompt: { cwd: p.cwd, onOk: () => void get().startTask(p) } })
-      return
-    }
-    const id = crypto.randomUUID()
-    const b = new TimelineBuilder()
-    b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
-    builders.set(id, b)
-    loaded.add(id)
-    scheduleFlush(id)
-    const now = Date.now()
-    const item: TaskListItem = {
-      id,
-      cwd: p.cwd,
-      group: p.cwd,
-      home: p.cwd,
-      title: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || p.files.filter((f) => !f.inline).map((f) => f.name).slice(0, 3).join('、').slice(0, 60) || (p.images.length ? '图片任务' : '新任务'),
-      pinned: false,
-      archived: false,
-      createdAt: now,
-      updatedAt: now,
-      permissionMode: p.mode,
-      model: p.model,
-      source: 'desk',
-      unread: false,
-      state: 'running',
-      pendingCount: 0
-    }
-    set((s) => ({ tasks: [item, ...s.tasks], view: 'task', activeId: id }))
-    void api.ui.setActiveTask(id)
-    void get().refreshGit(p.cwd)
-    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, setup: p.setup })
-    if (r.ok && r.warning) {
-      b.addNotice('warn', r.warning)
+  async startTask(p, signal) {
+    if (dispatching.has('__new') || signal?.aborted) return false
+    dispatching.add('__new')
+    let cwd = p.cwd
+    const valid = () => !signal?.aborted && get().view === 'new' && get().draft.cwd === cwd
+    try {
+      if (!valid()) return false
+      if (!cwd) {
+        const workspace = await api.app.quickWorkspace()
+        if (!valid()) return false
+        cwd = workspace
+        p = { ...p, cwd, setup: { ...p.setup, dir: 'folder', memory: 'task' } }
+        set(s => ({ draft: { ...s.draft, cwd } }))
+      }
+      const trusted = await api.projects.isTrusted(cwd)
+      if (!valid()) return false
+      if (!trusted) {
+        offerTrust(cwd, () => get().startTask(p, signal), valid)
+        return false
+      }
+      const id = crypto.randomUUID()
+      const b = builderFor(id)
+      b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
+      // 创建成功再离开首页；失败时原输入器和取回按钮仍可使用。
+      const r = await api.tasks.create({ id, cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, setup: p.setup })
+      if (!r.ok) {
+        get().toast(`${r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error}；可取回上条草稿，未自动重发`)
+        return false
+      }
+      if (r.warning) {
+        b.addNotice('warn', r.warning)
+        get().toast(r.warning)
+      }
+      loaded.add(id)
       scheduleFlush(id)
-      get().toast(r.warning)
+      set((s) => ({ tasks: [r.task, ...s.tasks.filter(t => t.id !== id)], ...(valid() ? { view: 'task' as const, activeId: id } : {}) }))
+      if (get().activeId === id && get().view === 'task') void api.ui.setActiveTask(id)
+      void get().refreshGit(cwd)
+      void get().refreshTasks()
+      void get().refreshProjects()
+      return true
+    } catch (e) {
+      get().toast(`${errMsg(e)}；可取回上条草稿，未自动重发`)
+      return false
+    } finally {
+      dispatching.delete('__new')
     }
-    if (!r.ok) {
-      b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
-      scheduleFlush(id)
-      patchTask(id, { state: 'error' })
-    }
-    void get().refreshTasks()
-    void get().refreshProjects()
   },
 
-  async sendMessage(text, images, files = []) {
-    const id = get().activeId
-    if (!id) return
+  async sendMessage(text, images, files = [], taskId, signal) {
+    const id = taskId ?? get().activeId
+    if (!id || dispatching.has(id) || signal?.aborted) return false
     const t = get().tasks.find((x) => x.id === id)
-    if (!t) return
-    // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续
-    const dir = await api.tasks.runDir(id).catch(() => t.cwd)
-    if (dir && !(await api.projects.isTrusted(dir))) {
-      set({ trustPrompt: { cwd: dir, onOk: () => void get().sendMessage(text, images, files) } })
-      return
-    }
-    const b = builderFor(id)
-    b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
-    scheduleFlush(id)
-    patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
-    const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
-    if (!r.ok) {
-      b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败'))
+    if (!t) return false
+    const valid = () => !signal?.aborted && get().view === 'task' && get().activeId === id
+    dispatching.add(id)
+    try {
+      if (!valid()) return false
+      // 固定发送目标；等待运行目录/信任期间切换任务不能错发。
+      const dir = await api.tasks.runDir(id)
+      if (!valid()) return false
+      if (!dir) throw new Error('工作文件夹不可用')
+      const trusted = await api.projects.isTrusted(dir)
+      if (!valid()) return false
+      if (!trusted) {
+        offerTrust(dir, () => get().sendMessage(text, images, files, id, signal), valid)
+        return false
+      }
+      const b = builderFor(id)
+      b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
+      scheduleFlush(id)
+      patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
+      const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
+      if (!r.ok) throw new Error(r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败'))
+      return true
+    } catch (e) {
+      builderFor(id).addNotice('error', `${errMsg(e)}；可取回上条草稿，未自动重发`)
       scheduleFlush(id)
       patchTask(id, { state: 'error' })
+      get().toast('发送失败，可取回上条草稿；未自动重发')
+      return false
+    } finally {
+      dispatching.delete(id)
     }
   },
 

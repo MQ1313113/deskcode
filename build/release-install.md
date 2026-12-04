@@ -1,45 +1,27 @@
----
+# DeskCodeClassicPreview 0.4.2-preview.1 本地预览安装说明
 
-## 下载哪个文件
+本版保留经典对话布局，仅复用自行安装的本机 Claude CLI，不附带 Anthropic、MCP 或其他模型 SDK，也不捆绑官方 CLI。请自行在原生终端完成 Claude 登录；安装包不会代为登录或接管账号。
 
-| 你的电脑 | 推荐下载 | 怎么装 |
-| --- | --- | --- |
-| Mac（M 系列芯片） | `DeskCode-{{VERSION}}-mac-arm64.dmg` | 双击打开，把 DeskCode 拖到 Applications |
-| Mac（喜欢安装向导） | `DeskCode-{{VERSION}}-mac-arm64.pkg` | 双击 → 继续 → 安装，装好自动打开 |
-| Windows 10 / 11（64 位） | `DeskCode-{{VERSION}}-win-x64-setup.exe` | 双击即装，不需要管理员权限 |
+## 独立安装身份
 
-`.zip` 是给应用内更新用的，一般不用下载。`SHA256SUMS.txt` 可以用来核对文件是否完整。
+产品名 `DeskCodeClassicPreview`，应用标识 `com.deskcode.classicpreview`。Mac 应用为 `DeskCodeClassicPreview.app`，短版本 `0.4.2`、构建号 `402.1`。Windows 使用全新 NSIS GUID `8fb7ca35-cbe3-4e1b-97ad-13c5eb8ef421`，快捷方式和卸载项均为“DeskCodeClassicPreview（经典预览版）”。不得重命名为 DeskCode 或 DeskCodePreview，不得覆盖这两个产品的安装目录。
 
-## Mac 最省事：一行命令安装（不会出现任何“无法验证”提示）
+## Apple 芯片 Mac
 
-打开「终端」（启动台 → 其他 → 终端），粘贴下面这行，回车：
+下载 `DeskCodeClassicPreview-0.4.2-preview.1-mac-arm64.dmg`，先校验 SHA256，再打开映像，将 `DeskCodeClassicPreview.app` 拖入 Applications。仅支持 M 系列 arm64，不支持 Intel Mac。采用本地 ad-hoc 签名，**不是** Apple Developer ID 签名或公证。首次打开可能被系统安全策略拦截；请先核对来源和摘要，再按 macOS“隐私与安全性”中的明确提示允许打开。不要给其他版本执行全局清理或移除隔离。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/{{REPO}}/main/scripts/install-mac.sh | bash
-```
+只交付 DMG，不生成含旧产品路径风险的 PKG。Linux 上的真实 HFS+ 解包校验不等同于实际 Mac 挂载、Gatekeeper 放行或运行验收。
 
-它会自动下载最新版、用 GitHub 官方的 SHA-256 校验、安装到「应用程序」并打开。网络不好时会自动断点续传，直连太慢会自动换加速线路。已经装过的再执行一次就是升级，任务记录和设置都会保留。
+## Windows x64
 
-## Mac 用 DMG / PKG 安装：第一次打开要放行一次
+下载 `DeskCodeClassicPreview-0.4.2-preview.1-win-x64-setup.exe`，先校验 SHA256，再运行安装器。本预览版按当前用户安装，不要求系统级提权；卸载时不清理已有应用数据。安装器未做商业代码签名，SmartScreen 可能给出未知发布者提示；仅在来源和摘要均确认后继续。Linux 上的 NSIS 解包、PE 架构和身份校验不等同于真实 Windows 安装运行验收。
 
-![Mac 首次安装图解](https://raw.githubusercontent.com/{{REPO}}/main/docs/images/mac-install-guide.png)
+## 校验与本地重打包
 
-DeskCode 是免费开源软件，没有购买 Apple 开发者证书（每年 99 美元）做公证，所以第一次打开时 macOS 会提示 **“Apple 无法验证……是否包含恶意软件”**。这不代表文件损坏或有病毒，按下面做一次就好：
+交付包含 `SHA256SUMS`、`SHA256SUMS.txt`、构建指纹、完整已签名 Mac app 文件树和验证报告。Linux 可执行 `sha256sum -c SHA256SUMS`，macOS 用 `shasum -a 256` 对照，Windows 用 `Get-FileHash -Algorithm SHA256 <文件>` 对照。
 
-1. 在提示框里点 **「完成」**（不要点“移到废纸篓”）。
-2. 打开 **系统设置 → 隐私与安全性**，滚动到页面最下面。
-3. 在“已阻止打开 DeskCode”旁边点 **「仍要打开」**，再点「打开」并输入开机密码。
+开发依赖按当前 worktree 的独立 `package-lock.json` 执行 `npm ci --offline --no-audit --no-fund`。无缓存时可去掉 `--offline`，不得复用其他分支的 lock 或装回 SDK。
 
-之后双击就能直接打开，应用内更新也不会再提示。用 `.pkg` 时被拦下的是安装程序本身，同样按这 3 步放行 `.pkg`，装好后 DeskCode 会自动打开、不会再提示。
+打包者**不会编译源码**。唯一构建者完成构建后，用 `find out -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/dc-classic/build.ready` 写完整指纹，再执行 `npm run release`。脚本核对全部 out 字节，生成 M 系列 DMG 和 Windows x64 NSIS，从最终安装器真实解包复核。`--only=mac` 或 `--only=win` 可单独打包，`--check-only` 只检查冻结输入与身份。
 
-> macOS 14 及更早的系统也可以在访达里 **按住 Control 点按** DeskCode → 打开 → 打开。macOS 15（Sequoia）起苹果取消了这个办法，只能用上面的“系统设置”方式。
-
-## Windows
-
-双击 `-setup.exe`。如果出现“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**（同样是因为没有购买代码签名证书，只会出现一次）。首次打开的「环境检测」会帮你装好 Git 和 Claude Code。
-
-从 0.3.5 或更早版本升级时，如果反复弹出标题带 `find` 的黑窗口：先保存工作并重启 Windows，不要先启动旧版 DeskCode。直接用上表的 Windows 安装程序覆盖安装即可，不用卸载。免安装版用户可以把 Windows 压缩包解压到一个新的空文件夹，再打开其中的 `DeskCode.exe`。在左下角核对版本号；不要删除任务或应用数据目录。
-
-## 已经装了旧版本
-
-点 DeskCode 左下角的版本号 →「检查更新」即可。如果应用内下载一直失败，直接下载上面的 `.dmg` / `-setup.exe` 覆盖安装（或在 Mac 上执行那行命令），任务记录和设置都会保留。
+本地打包不创建 Release、不打标签、不推送、不上传、不生成正式更新清单。旧 `release publish`、在线安装脚本和稳定版 GitHub Actions 发布模板均已停用。正式版和旧预览版更新通道不属于本工具的允许范围。验收只用隔离临时目录，不使用真实用户目录或支付信息。

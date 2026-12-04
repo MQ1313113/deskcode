@@ -1,0 +1,8 @@
+{
+  "emptyInitialHome": true,
+  "emptyInitialUserData": true,
+  "realHomeHidden": true,
+  "external": "ENETUNREACH",
+  "realCredentials": false,
+  "realAuthentication": false
+}

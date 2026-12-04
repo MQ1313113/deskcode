@@ -1,0 +1,20 @@
+'use strict';
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+function createUi(win,run){
+ const wc=win.webContents,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ async function evaluate(fn,...args){const r=await wc.executeJavaScript(`(async()=>{try{return{ok:true,value:await (${fn.toString()})(...${JSON.stringify(args)})}}catch(e){return{ok:false,error:e.stack||String(e)}}})()`,true);if(!r.ok)throw new Error(r.error);return r.value}
+ async function until(fn,label,timeout=18000){const end=Date.now()+timeout;let last;while(Date.now()<end){last=await fn();if(last)return last;await sleep(60)}throw new Error('等待超时：'+label+'；'+JSON.stringify(last))}
+ const exists=sel=>evaluate(sel=>{const e=document.querySelector(sel);if(!e)return false;const r=e.getBoundingClientRect();return r.width>0&&r.height>0},sel);
+ async function click(sel){await until(()=>exists(sel),'控件可见 '+sel);await until(()=>evaluate(sel=>!document.querySelector(sel)?.disabled,sel),'控件可点击 '+sel);const p=await evaluate(sel=>{const e=document.querySelector(sel);e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect(),x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2),hit=document.elementFromPoint(x,y);if(!hit||!e.contains(hit))throw new Error('控件被遮挡 '+sel+' '+hit?.outerHTML.slice(0,150));return{x,y}},sel);wc.sendInputEvent({type:'mouseMove',...p});wc.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,...p});wc.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,...p});await sleep(65)}
+ async function textButton(text,scope='body'){const selector=await evaluate((text,scope)=>{const elements=[...document.querySelector(scope).querySelectorAll('button')].filter(e=>e.textContent.trim()===text&&e.getBoundingClientRect().width>0);if(elements.length!==1)throw new Error('文字按钮不唯一 '+text+'，数量 '+elements.length);const el=elements[0];el.setAttribute('data-classic-driver','target');return '[data-classic-driver="target"]'},text,scope);try{await click(selector)}finally{await evaluate(()=>document.querySelector('[data-classic-driver]')?.removeAttribute('data-classic-driver'))}}
+ const key=(keyCode,modifiers=[])=>{wc.sendInputEvent({type:'keyDown',keyCode,modifiers});wc.sendInputEvent({type:'keyUp',keyCode,modifiers})};
+ async function type(sel,text){await click(sel);await until(()=>evaluate(sel=>document.activeElement===document.querySelector(sel),sel),'焦点');for(const c of text)wc.sendInputEvent({type:'char',keyCode:c});await until(()=>evaluate((sel,text)=>document.querySelector(sel)?.value===text,sel,text),'React 输入同步')}
+ async function send(text){await type('textarea[aria-label="任务消息"]',text);await click('.composer .send')}
+ const api=(group,method,...args)=>evaluate((group,method,args)=>window.api[group][method](...args),group,method,args);
+ async function reply(id,text,label){await until(async()=>{const tasks=await api('tasks','list');return tasks.find(t=>t.id===id)?.state==='idle'&&await evaluate(text=>[...document.querySelectorAll('.msg-ai')].some(e=>e.innerText.replace(/\s+/g,' ').includes(text.replace(/\s+/g,' '))),text)},label+' 完整回复且空闲',30000);await screenshot(label)}
+ async function screenshot(name){await evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));await sleep(100);fs.writeFileSync(path.join(run,'logs',name+'.png'),(await wc.capturePage()).toPNG())}
+ async function observe(){await evaluate(()=>{window.__classicTrusted=[];for(const kind of ['click','input','keypress'])document.addEventListener(kind,e=>window.__classicTrusted.push({kind,trusted:e.isTrusted,target:e.target?.getAttribute?.('aria-label')||e.target?.className}),true)})}
+ async function trusted(){const rows=await evaluate(()=>window.__classicTrusted||[]);assert.ok(rows.length>0);assert.ok(rows.every(r=>r.trusted),'UI 操作必须来自 Electron 原生可信事件');fs.writeFileSync(path.join(run,'logs','trusted-'+process.env.DC_PHASE+'.json'),JSON.stringify(rows,null,2)+'\n');return rows.length}
+ return{evaluate,until,exists,click,textButton,key,type,send,api,reply,screenshot,observe,trusted,sleep};
+}
+module.exports={createUi};

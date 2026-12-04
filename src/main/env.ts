@@ -1,278 +1,93 @@
-import { shell, net } from 'electron'
+import { shell } from 'electron'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { getSettings } from './store'
+import { homedir } from 'node:os'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { oplog } from './oplog'
-import { buildSpawnEnv, findClaude, findGitBash, getAuthStatus, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
+import { buildSpawnEnv, findClaude, findGitBash, getAuthStatus, invalidateClaudeCache, loadShellEnv, run } from './claude'
+import { redactDeskHistoryText } from './classicHistoryStore'
 import type { EnvCheckItem, EnvLogLine, EnvReport } from '@shared/types'
 
 const isWin = process.platform === 'win32'
 const isMac = process.platform === 'darwin'
-
 type LogFn = (l: EnvLogLine) => void
 
-// ---------- 检测 ----------
 export async function detectGit(): Promise<{ ok: boolean; version?: string; detail: string }> {
   const env = await loadShellEnv()
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH'
+  const candidates = (env[pathKey] || '').split(delimiter).filter(isAbsolute).map((directory) => join(directory, isWin ? 'git.exe' : 'git'))
   if (isMac) {
-    // macOS 自带的 /usr/bin/git 只是一个触发安装 Xcode 命令行工具的垫片
-    const xc = await run('xcode-select', ['-p'], { env, timeout: 8000 })
-    const brewGit = ['/opt/homebrew/bin/git', '/usr/local/bin/git'].find((p) => existsSync(p))
-    if (xc.code !== 0 && !brewGit) return { ok: false, detail: '未安装 Git（需要 Xcode 命令行工具）' }
+    // /usr/bin/git can trigger installation. Never invoke that shim without Xcode CLI tools.
+    const xcode = await run('/usr/bin/xcode-select', ['-p'], { env, timeout: 4000, maxOutput: 4096 })
+    if (xcode.code !== 0) { const index = candidates.indexOf('/usr/bin/git'); if (index >= 0) candidates.splice(index, 1) }
   }
-  const r = await run('git', ['--version'], { env, timeout: 10000 })
-  const m = /git version ([\d.]+)/.exec(r.stdout)
-  if (r.code === 0 && m) {
-    let detail = `Git ${m[1]}`
-    if (isWin) detail += findGitBash() ? ' · 已找到 Git Bash' : ' · 未找到 Git Bash'
-    return { ok: true, version: m[1], detail }
+  for (const candidate of [...new Set(candidates)].filter(existsSync).slice(0, 8)) {
+    const result = await run(candidate, ['--version'], { env, timeout: 4000, maxOutput: 4096 })
+    const version = /^git version ([\d.]+)/.exec(result.stdout)
+    if (result.code === 0 && version) return { ok: true, version: version[1], detail: `Git ${version[1]}${isWin ? findGitBash() ? ' · 已找到 Git Bash' : ' · 未找到 Git Bash' : ''}` }
   }
-  return { ok: false, detail: '未检测到 Git' }
+  return { ok: false, detail: '未检测到可直接运行的 Git（不会自动安装）' }
 }
-
-async function detectNetwork(): Promise<{ ok: boolean; detail: string }> {
-  const s = getSettings()
-  const target = s.apiBaseUrl || 'https://api.anthropic.com'
-  try {
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), 8000)
-    const res = await net.fetch(target, { method: 'HEAD', signal: ctrl.signal as any })
-    clearTimeout(t)
-    return { ok: true, detail: `可访问 ${new URL(target).host}（HTTP ${res.status}）` }
-  } catch (e: any) {
-    return { ok: false, detail: `无法连接 ${new URL(target).host}${s.proxy ? '' : '，如需代理请在设置中填写'}` }
-  }
-}
-
+/** Local checks only: no provider requests, account files or auth/status commands. */
 export async function checkEnv(): Promise<EnvReport> {
   invalidateClaudeCache()
   const items: EnvCheckItem[] = []
-  const supportedPlatform = (isMac && process.arch === 'arm64') || isWin
-  const sysDetail = isMac
-    ? process.arch === 'arm64'
-      ? 'macOS · Apple Silicon（M 系列）'
-      : `macOS · ${process.arch}（本客户端仅针对 M 系列优化，Intel 可能无法正常运行）`
-    : isWin
-      ? `Windows · ${process.arch}`
-      : `${process.platform} · ${process.arch}（仅供开发调试）`
-  items.push({ id: 'system', title: '操作系统', status: supportedPlatform ? 'ok' : 'warn', detail: sysDetail, fixable: false, required: false })
-
-  const loc = await findClaude(true)
-  items.push({
-    id: 'claude',
-    title: 'Claude Code 引擎',
-    status: loc ? 'ok' : 'missing',
-    detail: loc ? `v${loc.version} · ${loc.source === 'custom' ? '自定义路径' : loc.source === 'bundled' ? '内置' : '本机已安装'} · ${loc.path}` : '未找到 claude 命令',
-    fixable: !loc,
-    fixLabel: '一键安装',
-    required: true
-  })
-
+  const supported = isMac || isWin || process.platform === 'linux'
+  items.push({ id: 'system', title: '操作系统', status: supported ? 'ok' : 'warn', detail: `${process.platform} · ${process.arch} · 经典预览版`, fixable: false, required: false })
+  const loc = await findClaude()
+  items.push({ id: 'claude', title: 'Claude Code 引擎', status: loc ? 'ok' : 'missing', detail: loc ? `v${loc.version} · ${loc.source === 'custom' ? '明确指定路径' : '本机已安装'} · ${loc.path}` : '未找到已验证的本机 Claude Code。可在设置中指定真实程序绝对路径；不支持终端别名、项目脚本或 SDK 内置回退。', fixable: !loc, fixLabel: '安装指南', required: true })
   if (loc) {
     const auth = await getAuthStatus(loc.path)
-    items.push({
-      id: 'auth',
-      title: '账号 / 密钥',
-      status: auth.loggedIn ? 'ok' : 'missing',
-      detail: auth.detail,
-      fixable: !auth.loggedIn,
-      fixLabel: '去登录',
-      required: true
-    })
-  } else {
-    items.push({ id: 'auth', title: '账号 / 密钥', status: 'missing', detail: '需要先安装 Claude Code 引擎', fixable: false, required: true })
-  }
-
+    items.push({ id: 'auth', title: '账号 / 供应商（未验证）', status: 'warn', detail: auth.detail, fixable: false, required: false })
+  } else items.push({ id: 'auth', title: '账号 / 供应商', status: 'warn', detail: '安装后由本机 CLI 自行处理账号与供应商；不要求在本应用重复登录。', fixable: false, required: false })
   const git = await detectGit()
-  items.push({
-    id: 'git',
-    title: 'Git',
-    status: git.ok ? 'ok' : 'warn',
-    detail: git.ok ? git.detail : `${git.detail}（可选，但强烈建议安装；Windows 上 Claude Code 依赖 Git Bash 来执行命令）`,
-    fixable: !git.ok,
-    fixLabel: '一键安装',
-    required: false
-  })
-
-  const nw = await detectNetwork()
-  items.push({ id: 'network', title: '网络连通', status: nw.ok ? 'ok' : 'warn', detail: nw.detail, fixable: false, required: false })
-
-  const ready = items.filter((i) => i.required).every((i) => i.status === 'ok')
-  return { platform: process.platform, arch: process.arch, supported: supportedPlatform, claudePath: loc?.path ?? null, claudeVersion: loc?.version ?? null, claudeSource: loc?.source ?? null, items, ready, ts: Date.now() }
+  items.push({ id: 'git', title: 'Git', status: git.ok ? 'ok' : 'warn', detail: git.detail, fixable: !git.ok, fixLabel: '安装指南', required: false })
+  items.push({ id: 'network', title: '网络连通', status: 'warn', detail: '未主动访问账号或供应商网络；真实任务发送时由 CLI 按现有配置连接。', fixable: false, required: false })
+  return { platform: process.platform, arch: process.arch, supported, claudePath: loc?.path ?? null, claudeVersion: loc?.version ?? null, claudeSource: loc?.source ?? null, items, ready: !!loc, ts: Date.now() }
 }
-
-// ---------- 安装 / 修复 ----------
-function streamCommand(stepId: string, cmd: string, args: string[], env: Record<string, string>, log: LogFn, timeoutMs = 10 * 60_000): Promise<number | null> {
-  return new Promise((resolve) => {
-    log({ stepId, stream: 'info', text: `$ ${cmd} ${args.join(' ').slice(0, 300)}` })
-    let child
-    try {
-      child = spawn(cmd, args, { env, windowsHide: true })
-    } catch (e: any) {
-      log({ stepId, stream: 'stderr', text: String(e?.message ?? e) })
-      return resolve(null)
-    }
-    const timer = setTimeout(() => {
-      log({ stepId, stream: 'stderr', text: '执行超时，已终止' })
-      try {
-        child.kill()
-      } catch {
-        /* ignore */
-      }
-    }, timeoutMs)
-    const feed = (stream: 'stdout' | 'stderr') => (d: Buffer) => {
-      for (const line of d.toString().split(/\r?\n/)) if (line.trim()) log({ stepId, stream, text: line })
-    }
-    child.stdout?.on('data', feed('stdout'))
-    child.stderr?.on('data', feed('stderr'))
-    child.on('error', (e) => {
-      clearTimeout(timer)
-      log({ stepId, stream: 'stderr', text: e.message })
-      resolve(null)
-    })
-    child.on('close', (code) => {
-      clearTimeout(timer)
-      log({ stepId, stream: 'info', text: `命令结束，退出码 ${code}` })
-      resolve(code)
-    })
-  })
-}
-
-async function commandExists(name: string, env: Record<string, string>): Promise<boolean> {
-  const r = await run(isWin ? 'where' : 'which', [name], { env, timeout: 6000 })
-  return r.code === 0
-}
-
+/** Legacy API, explicit user action only. Does not execute downloaded code or package managers. */
 export async function installClaude(log: LogFn): Promise<boolean> {
-  const stepId = 'claude'
-  invalidateShellEnv()
-  const env = await buildSpawnEnv()
-  oplog('system', 'env.install.claude.start')
-  const attempts: { name: string; run: () => Promise<number | null> }[] = []
-
-  if (isWin) {
-    attempts.push({
-      name: '官方安装脚本（PowerShell）',
-      run: () => streamCommand(stepId, 'powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex'], env, log)
-    })
-    if (await commandExists('winget', env))
-      attempts.push({ name: 'WinGet', run: () => streamCommand(stepId, 'winget', ['install', '-e', '--id', 'Anthropic.ClaudeCode', '--accept-source-agreements', '--accept-package-agreements'], env, log) })
-  } else {
-    attempts.push({ name: '官方安装脚本（curl）', run: () => streamCommand(stepId, '/bin/bash', ['-c', 'curl -fsSL https://claude.ai/install.sh | bash'], env, log) })
-    if (isMac && (await commandExists('brew', env))) attempts.push({ name: 'Homebrew', run: () => streamCommand(stepId, 'brew', ['install', '--cask', 'claude-code'], env, log) })
-  }
-  if (await commandExists('npm', env)) {
-    attempts.push({ name: 'npm', run: () => streamCommand(stepId, isWin ? 'npm.cmd' : 'npm', ['install', '-g', '@anthropic-ai/claude-code'], env, log) })
-    attempts.push({
-      name: 'npm（国内镜像）',
-      run: () => streamCommand(stepId, isWin ? 'npm.cmd' : 'npm', ['install', '-g', '@anthropic-ai/claude-code', '--registry=https://registry.npmmirror.com'], env, log)
-    })
-  }
-
-  for (const a of attempts) {
-    log({ stepId, stream: 'info', text: `—— 尝试：${a.name} ——` })
-    await a.run()
-    invalidateClaudeCache()
-    invalidateShellEnv()
-    const loc = await findClaude(true)
-    if (loc) {
-      log({ stepId, stream: 'info', text: `✓ 安装成功：Claude Code v${loc.version}（${loc.path}）` })
-      oplog('system', 'env.install.claude.ok', { detail: `${a.name} v${loc.version}` })
-      return true
-    }
-    log({ stepId, stream: 'info', text: `未检测到 claude，${a === attempts[attempts.length - 1] ? '已无更多方式' : '换下一种方式'}` })
-  }
-  log({ stepId, stream: 'stderr', text: '自动安装失败。请检查网络 / 代理设置后重试，或参考 https://code.claude.com/docs/en/setup 手动安装。' })
-  oplog('system', 'env.install.claude.fail')
+  log({ stepId: 'claude', stream: 'info', text: '经典预览版不执行远程安装脚本。请按官方指南手动安装本机 Claude Code，然后点击重新检测。' })
+  await shell.openExternal('https://code.claude.com/docs/en/setup')
   return false
 }
-
 export async function installGit(log: LogFn): Promise<boolean> {
-  const stepId = 'git'
-  const env = await buildSpawnEnv()
-  oplog('system', 'env.install.git.start')
-  if (isWin) {
-    if (await commandExists('winget', env)) {
-      const code = await streamCommand(stepId, 'winget', ['install', '-e', '--id', 'Git.Git', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements', '--silent'], env, log)
-      invalidateShellEnv()
-      const g = await detectGit()
-      if (g.ok || code === 0) {
-        log({ stepId, stream: 'info', text: '✓ Git 安装完成（如检测仍未通过，请重启本应用）' })
-        return true
-      }
-    }
-    log({ stepId, stream: 'info', text: '无法自动安装，已为你打开 Git for Windows 下载页，安装完成后点击「重新检测」。' })
-    shell.openExternal('https://git-scm.com/download/win')
-    return false
-  }
-  if (isMac) {
-    if (await commandExists('brew', env)) {
-      const code = await streamCommand(stepId, 'brew', ['install', 'git'], env, log)
-      if (code === 0) return true
-    }
-    log({ stepId, stream: 'info', text: '正在触发 macOS 的「命令行开发者工具」安装窗口，请在弹窗中点击「安装」，完成后点「重新检测」。' })
-    await streamCommand(stepId, 'xcode-select', ['--install'], env, log, 30_000)
-    return false
-  }
-  log({ stepId, stream: 'info', text: '请使用系统包管理器安装 git。' })
+  log({ stepId: 'git', stream: 'info', text: '请按 Git 官方指南自行安装；本应用不执行安装脚本、项目命令或系统安装器。' })
+  await shell.openExternal('https://git-scm.com/downloads')
   return false
 }
-
 let loginProc: ReturnType<typeof spawn> | null = null
-
-/** 启动 `claude auth login`：由 claude 自己拉起浏览器并完成回调 */
+/** Explicit user request only; no background login or credential inspection. */
 export async function startLogin(log: LogFn): Promise<void> {
   const loc = await findClaude()
-  if (!loc) {
-    log({ stepId: 'auth', stream: 'stderr', text: '未找到 claude，请先安装。' })
-    return
-  }
-  if (loginProc) {
-    try {
-      loginProc.kill()
-    } catch {
-      /* ignore */
-    }
-  }
-  const env = await buildSpawnEnv()
+  if (!loc) { log({ stepId: 'auth', stream: 'stderr', text: '未找到已验证的本机 claude，请先安装或指定绝对路径。' }); return }
+  cancelLogin()
+  const env = await buildSpawnEnv(undefined, loc.path)
+  const isJs = /\.(?:js|mjs|cjs)$/i.test(loc.path)
   oplog('user', 'env.login.start')
-  log({ stepId: 'auth', stream: 'info', text: '$ claude auth login' })
-  const isJs = /\.(js|mjs|cjs)$/i.test(loc.path)
-  const child = isJs ? spawn(process.execPath, [loc.path, 'auth', 'login'], { env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true }) : spawn(loc.path, ['auth', 'login'], { env, windowsHide: true })
+  log({ stepId: 'auth', stream: 'info', text: '按你的明确请求运行本机 Claude Code 官方登录；CC Switch / 网关配置通常不需要此步骤。' })
+  const child = spawn(isJs ? process.execPath : loc.path, [...(isJs ? [loc.path] : []), 'auth', 'login'], { env: isJs ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env, cwd: homedir(), shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   loginProc = child
-  const feed = (stream: 'stdout' | 'stderr') => (d: Buffer) => {
-    for (const line of d.toString().split(/\r?\n/)) {
+  let bytes = 0
+  const feed = (stream: 'stdout' | 'stderr') => (chunk: Buffer) => {
+    bytes += chunk.length
+    if (bytes > 512 * 1024) { child.kill(); return }
+    for (const line of chunk.toString().split(/\r?\n/)) {
       if (!line.trim()) continue
-      log({ stepId: 'auth', stream, text: line })
-      const m = /(https?:\/\/\S+)/.exec(line)
-      if (m) log({ stepId: 'auth', stream: 'info', text: `__URL__${m[1]}` })
+      const text = redactDeskHistoryText(line)
+      log({ stepId: 'auth', stream, text })
+      const url = /(https:\/\/\S+)/.exec(text)
+      if (url) log({ stepId: 'auth', stream: 'info', text: `__URL__${url[1]}` })
     }
   }
-  child.stdout?.on('data', feed('stdout'))
-  child.stderr?.on('data', feed('stderr'))
-  child.on('close', (code) => {
-    loginProc = null
-    log({ stepId: 'auth', stream: 'info', text: code === 0 ? '登录流程结束，正在重新检测…' : `登录进程退出（${code}）` })
+  child.stdout?.on('data', feed('stdout')); child.stderr?.on('data', feed('stderr'))
+  child.once('error', () => { if (loginProc === child) loginProc = null; log({ stepId: 'auth', stream: 'stderr', text: '本机 CLI 登录进程无法启动。' }); log({ stepId: 'auth', stream: 'info', text: '__DONE__' }) })
+  child.once('close', (code) => {
+    if (loginProc === child) loginProc = null
+    log({ stepId: 'auth', stream: 'info', text: code === 0 ? '本机 CLI 登录流程结束；账号状态仍由 CLI 自行管理。' : `登录进程已退出（${code}）。可继续使用本机网关配置。` })
     log({ stepId: 'auth', stream: 'info', text: '__DONE__' })
   })
-  child.on('error', (e) => log({ stepId: 'auth', stream: 'stderr', text: e.message }))
 }
-
-export function cancelLogin() {
-  try {
-    loginProc?.kill()
-  } catch {
-    /* ignore */
-  }
-  loginProc = null
-}
-
-/** 在系统终端里运行 claude（用于需要交互的登录 / 初始化） */
-export async function openInTerminal(command: string) {
-  if (isMac) {
-    const script = `tell application "Terminal"\nactivate\ndo script ${JSON.stringify(command)}\nend tell`
-    spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' }).unref()
-  } else if (isWin) {
-    spawn('cmd.exe', ['/c', 'start', 'cmd.exe', '/k', command], { detached: true, stdio: 'ignore', windowsHide: false }).unref()
-  }
-}
+export function cancelLogin(): void { try { loginProc?.kill() } catch { /* already exited */ } loginProc = null }
+/** Never launch arbitrary terminal commands or shells that implicitly read startup profiles. */
+export async function openInTerminal(_command: string): Promise<void> { await shell.openExternal('https://code.claude.com/docs/en/setup') }

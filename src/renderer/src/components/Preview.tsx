@@ -181,19 +181,28 @@ function ImageView({ url, name }: { url: string; name: string }) {
 
 function HtmlView({ st, cwd, rev }: { st: FileStat; cwd: string; rev: number }) {
   const [src, setSrc] = useState('')
+  const [error, setError] = useState('')
   const [mode, setMode] = useState<'page' | 'code'>('page')
   const inProject = within(st.path, cwd)
   useEffect(() => {
-    void api.files.htmlUrl(st.path, inProject ? cwd : undefined).then(setSrc)
+    let alive = true
+    setSrc('')
+    setError('')
+    void api.files.htmlUrl(st.path, inProject ? cwd : undefined).then((url) => {
+      if (alive) setSrc(url)
+    }).catch(() => {
+      if (alive) setError('无法进行静态预览：文件必须位于预览根目录内，且不能通过符号链接越界。')
+    })
+    return () => { alive = false }
   }, [st.path, cwd, inProject])
   return (
     <div className="pv-html">
       <div className="pv-subbar">
-        <Segmented value={mode} onChange={setMode} options={[{ value: 'page', label: '网页' }, { value: 'code', label: '源码' }]} />
-        <small>页面在隔离环境中运行，只能读取{inProject ? '项目目录' : '同一文件夹'}里的文件</small>
+        <Segmented value={mode} onChange={setMode} options={[{ value: 'page', label: '静态预览' }, { value: 'code', label: '源码' }]} />
+        <small>静态预览：禁用脚本、外网与页面交互，仅加载{inProject ? '项目目录' : '同一文件夹'}内的资源。运行交互页请使用「服务」中的本地服务，并由你点击打开。</small>
       </div>
       {mode === 'page' ? (
-        src ? <iframe className="pv-frame white" src={`${src}?v=${rev}`} title={st.name} sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals" /> : <div className="pv-center"><Spinner size={18} /></div>
+        error ? <Empty>{error}</Empty> : src ? <iframe className="pv-frame white" src={`${src}?v=${rev}`} title={st.name} sandbox="" referrerPolicy="no-referrer" /> : <div className="pv-center"><Spinner size={18} /></div>
       ) : (
         <DataView st={{ ...st, kind: 'code' }} />
       )}

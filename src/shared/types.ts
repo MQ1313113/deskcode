@@ -444,8 +444,7 @@ export interface ModelList {
 export const MODE_OPTIONS: { value: PermissionMode; label: string; hint: string; danger?: boolean }[] = [
   { value: 'default', label: '每次询问', hint: '编辑文件、运行命令前先问你' },
   { value: 'acceptEdits', label: '自动接受编辑', hint: '文件修改自动通过，命令仍需确认' },
-  { value: 'plan', label: '计划模式', hint: '只读分析，先给方案再动手' },
-  { value: 'bypassPermissions', label: '完全放行', hint: '不再询问任何操作，请谨慎使用', danger: true }
+  { value: 'plan', label: '计划模式', hint: '只读分析，先给方案再动手' }
 ]
 
 // ---------- 版本校验与更新 ----------

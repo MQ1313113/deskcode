@@ -1,0 +1,16 @@
+{
+  "passed": true,
+  "phase": "完成",
+  "fixture": false,
+  "officialCli": true,
+  "restart": true,
+  "electron": "45.5.0",
+  "version": "0.4.2-preview.1",
+  "checks": {
+    "隔离网络且隐藏真实主目录": true,
+    "真实经典首页和生产 preload": true,
+    "真实新 Electron 进程恢复四任务与历史且项目隔离": true
+  },
+  "created": [],
+  "scope": "真实经典 UI/preload/自写引擎＋官方独立 CLI＋回环固定 SSE；非真实账号登录/非模型质量验证"
+}

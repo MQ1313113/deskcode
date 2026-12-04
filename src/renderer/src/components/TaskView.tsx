@@ -4,7 +4,7 @@ import { collectFileChanges } from '@shared/timeline'
 import { isLive } from '@shared/services'
 import { api } from '../api'
 import { EMPTY_ITEMS, projectServices, selectActiveTask, useStore } from '../store'
-import { baseName, cx, homeShort, resumeCommand } from '../utils'
+import { baseName, cx, homeShort } from '../utils'
 import { clearHighlight, collectRanges, setHighlight, tokensOf } from '../highlight'
 import { LostBanner, PendingCards } from './Cards'
 import { Composer } from './Composer'
@@ -173,7 +173,7 @@ export function TaskView() {
                 {git.dirty > 0 && <i className="dirty">{git.dirty}</i>}
               </span>
             )}
-            <button className="icon-btn" data-tip="在终端中继续当前会话" aria-label="在终端中继续当前会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
+            <button className="icon-btn" data-tip="复制终端续聊命令" aria-label="复制终端续聊命令" onClick={() => void api.tasks.copyResume(task.id).then(r => useStore.getState().toast(`已复制续聊命令，请在这个目录的终端粘贴：${r.cwd}`)).catch(() => useStore.getState().toast('此任务还没有可续聊的本机会话。'))}>
               <SquareTerminal size={16} />
             </button>
             <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'services' && 'on')} data-tip={rightOpen && !preview && rightTab === 'services' ? '收起服务面板' : '查看服务输出与启停工具'} aria-label={rightOpen && !preview && rightTab === 'services' ? '收起服务面板' : '打开服务面板'} onClick={() => toggleRight('services')}>
@@ -243,6 +243,7 @@ export function TaskView() {
             <PendingCards key={task.id} taskId={task.id} cwd={task.cwd} />
             {task.lostPerm && nPending === 0 && <LostBanner key={task.id} taskId={task.id} lost={task.lostPerm} />}
             <Composer
+              key={task.id}
               draftKey={task.id}
               cwd={task.cwd}
               mode={task.permissionMode}
@@ -251,7 +252,7 @@ export function TaskView() {
               autoFocus
               onMode={(m) => void setMode(m)}
               onModel={(m) => void setModel(m)}
-              onSend={(text, images) => void send(text, images)}
+              onSend={(text, images, files, signal) => send(text, images, files, task.id, signal)}
               onStop={() => void interrupt()}
               placeholder={running ? 'Claude 正在工作，你可以继续补充要求…' : '继续对话…  @ 引用文件，/ 使用命令'}
             />

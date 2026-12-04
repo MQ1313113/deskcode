@@ -1,8 +1,10 @@
 import { app, safeStorage } from 'electron'
-import { join } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { DEFAULT_PREFS, DEFAULT_SETTINGS, type AppNotification, type OrganizeBatch, type OutputFile, type ProjectPrefs, type Settings, type TaskMeta } from '@shared/types'
 import { normalize } from '@shared/files'
+import { isClassicImportedTask, type ClassicImportedTaskMeta } from '@shared/classicDirectoryImport'
 
 function dataDir(): string {
   const dir = join(app.getPath('userData'), 'data')
@@ -13,26 +15,44 @@ function dataDir(): string {
 /** 带防抖的原子 JSON 文件存储 */
 class JsonFile<T> {
   private timer: NodeJS.Timeout | null = null
-  data: T
+  private value: T
+  readFault = false
+  get data(): T {
+    if (classicImportRecoveryFault && ['tasks.json', 'projects.json'].includes(this.name)) throw new Error(classicImportRecoveryFault)
+    return this.value
+  }
+  set data(value: T) { this.value = value }
   constructor(
     private name: string,
     defaults: T
   ) {
-    this.data = defaults
+    this.value = defaults
     const file = this.path()
     try {
       if (existsSync(file)) {
         const raw = JSON.parse(readFileSync(file, 'utf8'))
+        if (Array.isArray(defaults) ? !Array.isArray(raw) : !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('JSON 索引形状无效')
         this.data = Array.isArray(defaults) ? (raw as T) : ({ ...defaults, ...raw } as T)
       }
     } catch (e) {
+      this.readFault = true
       console.error('[store] 读取失败', name, e)
     }
   }
   path() {
     return join(dataDir(), this.name)
   }
+  cancelPending() {
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = null
+  }
+  saveStrict() {
+    this.cancelPending()
+    if (this.readFault) throw new Error('原索引读取失败，拒绝导入以免覆盖原数据。')
+    writeClassicImportJson(this.path(), this.data)
+  }
   save(immediate = false) {
+    if (classicImportRecoveryFault && ['tasks.json', 'projects.json'].includes(this.name)) return
     if (this.timer) clearTimeout(this.timer)
     const write = () => {
       this.timer = null
@@ -60,6 +80,8 @@ export interface MyProject {
 interface ProjectsData {
   recent: { path: string; lastUsed: number }[]
   trusted: string[]
+  /** 独立经典版确认过的实际目录身份；旧 trusted 字符串不自动升级。 */
+  trustIdentities?: Record<string, TrustedDirectoryIdentity>
   /** 用户新建 / 添加的项目 */
   mine: MyProject[]
   /** 从列表中移除的项目 */
@@ -90,9 +112,11 @@ let organizeFile: JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>
 let outputsFile: JsonFile<Record<string, OutputFile[]>>
 
 export function initStore() {
+  classicImportRecoveryFault = ''
+  recoverClassicDirectoryImport()
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
-  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [], prefs: {} })
+  projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], trustIdentities: {}, mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [], prefs: {} })
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
   organizeFile = new JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>('organize.json', { batches: [], dismissed: '' })
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
@@ -295,14 +319,48 @@ export function renameProject(path: string, name: string) {
   setName(path, name)
   projectsFile.save()
 }
+interface TrustedDirectoryIdentity { path: string; dev: number; ino: number; birthtimeMs: number }
+const trustKey = (path: string) => {
+  const value = resolve(path).replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+function trustedDirectoryIdentity(path: string): TrustedDirectoryIdentity | null {
+  if (typeof path !== 'string' || !isAbsolute(path) || /[\u0000-\u001f\u007f]/.test(path)) return null
+  try {
+    const full = resolve(path)
+    for (let p = full; ; p = dirname(p)) {
+      const st = lstatSync(p)
+      if (!st.isDirectory() || st.isSymbolicLink()) return null
+      if (dirname(p) === p) break
+    }
+    const canonical = realpathSync(full)
+    if (trustKey(canonical) !== trustKey(full)) return null
+    const st = lstatSync(canonical)
+    // Some filesystems expose ino=0. Require a useful birthtime fallback; no weak
+    // pathname-only trust on filesystems which expose neither identity signal.
+    if (!st.isDirectory() || st.isSymbolicLink() || !Number.isFinite(st.dev) || !Number.isFinite(st.ino) || !Number.isFinite(st.birthtimeMs) || (st.ino === 0 && st.birthtimeMs <= 0)) return null
+    return { path: canonical, dev: st.dev, ino: st.ino, birthtimeMs: st.birthtimeMs }
+  } catch { return null }
+}
+function validTrustedDirectoryIdentity(value: unknown): value is TrustedDirectoryIdentity {
+  const v = value as Partial<TrustedDirectoryIdentity> | null
+  return !!v && typeof v === 'object' && typeof v.path === 'string' && isAbsolute(v.path) && typeof v.dev === 'number' && Number.isFinite(v.dev) && typeof v.ino === 'number' && Number.isFinite(v.ino) && typeof v.birthtimeMs === 'number' && Number.isFinite(v.birthtimeMs) && (v.ino !== 0 || v.birthtimeMs > 0)
+}
+const sameTrustedDirectory = (a: TrustedDirectoryIdentity, b: TrustedDirectoryIdentity) => a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs
 export function isTrustedByApp(path: string): boolean {
-  return projectsFile.data.trusted.includes(path)
+  const current = trustedDirectoryIdentity(path)
+  if (!current) return false
+  const saved = projectsFile.data.trustIdentities?.[trustKey(current.path)]
+  return validTrustedDirectoryIdentity(saved) && trustKey(saved.path) === trustKey(current.path) && sameTrustedDirectory(saved, current) && projectsFile.data.trusted.some(value => typeof value === 'string' && trustKey(value) === trustKey(current.path))
 }
 export function trustPath(path: string) {
-  if (!projectsFile.data.trusted.includes(path)) {
-    projectsFile.data.trusted.push(path)
-    projectsFile.save()
-  }
+  const identity = trustedDirectoryIdentity(path)
+  if (!identity) throw new Error('工作目录不存在、是链接或无法验证磁盘身份；请重新选择普通目录后确认。')
+  const before = projectsFile.data
+  const key = trustKey(identity.path)
+  projectsFile.data = { ...before, trusted: [...before.trusted.filter(value => trustKey(value) !== key), identity.path], trustIdentities: { ...(before.trustIdentities ?? {}), [key]: identity } }
+  try { projectsFile.saveStrict() }
+  catch (error) { projectsFile.data = before; throw error }
 }
 
 // ---------- 文件夹改名 ----------
@@ -335,7 +393,18 @@ export function applyFolderMove(from: string, to: string, map: (p: string) => st
   d.mine = uniq(d.mine.map((p) => ({ ...p, path: m(p.path) })), (p) => p.path)
   d.recent = uniq(d.recent.map((p) => ({ ...p, path: m(p.path) })), (p) => p.path)
   d.trusted = [...new Set(d.trusted.map(m))]
-  if (keepTrust && !d.trusted.includes(to)) d.trusted.push(to)
+  // A genuine rename may retain trust only when the old disk identity matches.
+  // keepTrust or an old string record alone never authorizes a replacement folder.
+  const trustIdentities: Record<string, TrustedDirectoryIdentity> = {}
+  for (const old of Object.values(d.trustIdentities ?? {})) {
+    if (!validTrustedDirectoryIdentity(old)) continue
+    const nextPath = map(old.path)
+    if (nextPath === null) { trustIdentities[trustKey(old.path)] = old; continue }
+    const next = trustedDirectoryIdentity(nextPath)
+    if (next && sameTrustedDirectory(old, next)) trustIdentities[trustKey(next.path)] = next
+  }
+  d.trustIdentities = trustIdentities
+  void keepTrust
   d.hidden = [...new Set(d.hidden.map(m))]
   d.pinned = [...new Set(d.pinned.map(m))]
   d.order = [...new Set(d.order.map(m))]
@@ -454,3 +523,148 @@ export function resolveNotificationsByRef(ref: string): boolean {
 }
 
 export { dataDir }
+
+// ---------- 目录导入：仅这条跨 projects/tasks 的同步事务使用 journal ----------
+// Journal is an app-owned before/after image, NEVER a source directory/index/chat file.
+// A prepared journal rolls back at startup; a committed journal rolls forward. Recovery
+// happens before ANY JsonFile is loaded. Corrupt/unsafe recovery fails closed, not reset.
+let classicImportRecoveryFault = ''
+const CLASSIC_IMPORT_JOURNAL = 'classic-directory-import-journal.json'
+const CLASSIC_IMPORT_MAX_BYTES = 32 * 1024 * 1024
+interface ClassicImportSnapshot { projects: ProjectsData; tasks: Record<string, TaskMeta> }
+interface ClassicImportJournal { schema: 1; phase: 'prepared' | 'committed'; before: ClassicImportSnapshot; after: ClassicImportSnapshot }
+const importRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+function checkClassicImportDataPath() {
+  const dir = dataDir()
+  // No source paths participate in persistence. Check every ancestor before opening files.
+  for (let p = dir; ; p = dirname(p)) {
+    const st = lstatSync(p)
+    if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('DeskCode 数据目录或父目录不是普通目录，拒绝导入/恢复。')
+    if (dirname(p) === p) break
+  }
+}
+function checkClassicImportFile(file: string) {
+  try {
+    const st = lstatSync(file)
+    if (!st.isFile() || st.isSymbolicLink()) throw new Error('DeskCode 索引或恢复日志不是普通文件，拒绝覆盖。')
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+}
+function syncClassicImportDirectory() {
+  // fsync(directory) is supported on POSIX, not every Windows filesystem.
+  let fd: number | undefined
+  try { fd = openSync(dataDir(), constants.O_RDONLY); fsyncSync(fd) } catch { /* file fsync is still required */ }
+  finally { if (fd !== undefined) closeSync(fd) }
+}
+function writeClassicImportJson(file: string, value: unknown) {
+  checkClassicImportDataPath()
+  checkClassicImportFile(file)
+  const text = JSON.stringify(value, null, 2) + '\n'
+  if (Buffer.byteLength(text) > CLASSIC_IMPORT_MAX_BYTES) throw new Error('目录导入索引或事务日志超出安全大小上限。')
+  const tmp = `${file}.${randomUUID()}.tmp`
+  let fd: number | undefined
+  try {
+    fd = openSync(tmp, 'wx', 0o600)
+    writeFileSync(fd, text, 'utf8'); fsyncSync(fd); closeSync(fd); fd = undefined
+    checkClassicImportDataPath(); checkClassicImportFile(file)
+    renameSync(tmp, file)
+    syncClassicImportDirectory()
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+    try { unlinkSync(tmp) } catch { /* already renamed */ }
+  }
+}
+function validClassicImportSnapshot(value: unknown): value is ClassicImportSnapshot {
+  if (!importRecord(value) || !importRecord(value.projects) || !importRecord(value.tasks)) return false
+  const p = value.projects
+  return ['recent', 'trusted', 'mine', 'hidden', 'moved', 'pinned', 'order'].every(k => Array.isArray(p[k])) &&
+    ['names', 'ids', 'prefs'].every(k => importRecord(p[k])) && typeof p.lastParent === 'string' &&
+    (p.mine as unknown[]).every(v => importRecord(v) && typeof v.path === 'string' && typeof v.addedAt === 'number') &&
+    Object.values(value.tasks).every(v => importRecord(v) && typeof v.id === 'string' && typeof v.cwd === 'string')
+}
+function applyClassicImportSnapshot(value: ClassicImportSnapshot) {
+  writeClassicImportJson(join(dataDir(), 'projects.json'), value.projects)
+  writeClassicImportJson(join(dataDir(), 'tasks.json'), value.tasks)
+}
+function removeClassicImportJournal() {
+  unlinkSync(join(dataDir(), CLASSIC_IMPORT_JOURNAL))
+  syncClassicImportDirectory()
+}
+function recoverClassicDirectoryImport() {
+  const file = join(dataDir(), CLASSIC_IMPORT_JOURNAL)
+  // lstat (not existsSync): a dangling symlink must fail closed, not count as absent.
+  try { lstatSync(file) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+  try {
+    checkClassicImportDataPath(); checkClassicImportFile(file)
+    const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    let raw: unknown
+    try {
+      if (fstatSync(fd).size > CLASSIC_IMPORT_MAX_BYTES) throw new Error('恢复日志太大。')
+      raw = JSON.parse(readFileSync(fd, 'utf8'))
+    } finally { closeSync(fd) }
+    if (!importRecord(raw) || raw.schema !== 1 || !['prepared', 'committed'].includes(String(raw.phase)) || !validClassicImportSnapshot(raw.before) || !validClassicImportSnapshot(raw.after)) throw new Error('恢复日志格式无效。')
+    applyClassicImportSnapshot(raw.phase === 'committed' ? raw.after : raw.before)
+    removeClassicImportJournal()
+  } catch (error) {
+    classicImportRecoveryFault = `目录导入事务待恢复，原数据与日志已保留。请检查数据目录权限后重启；不会加载部分索引：${String((error as Error)?.message ?? error)}`
+    throw new Error(classicImportRecoveryFault)
+  }
+}
+
+/** Atomic logical boundary, synchronous/no awaits, original source cwd is NEVER written. */
+export function importClassicDirectoriesAtomically(projects: { path: string; name: string }[], tasks: ClassicImportedTaskMeta[]): void {
+  if (classicImportRecoveryFault) throw new Error(classicImportRecoveryFault)
+  if (tasksFile.readFault || projectsFile.readFault) throw new Error('原任务或项目索引读取失败；拒绝导入，未覆盖原数据。')
+  const before: ClassicImportSnapshot = JSON.parse(JSON.stringify({ projects: projectsFile.data, tasks: tasksFile.data }))
+  if (!validClassicImportSnapshot(before)) throw new Error('原任务或项目索引格式无效；拒绝导入，未覆盖原数据。')
+  const after: ClassicImportSnapshot = JSON.parse(JSON.stringify(before))
+  const key = (p: string) => { const n = normalize(p).replace(/\\/g, '/').replace(/\/+$/, ''); return process.platform === 'win32' ? n.toLowerCase() : n }
+  const projectPaths = new Set(after.projects.mine.map(p => key(p.path)))
+  const taskPaths = new Set(Object.values(after.tasks).map(t => key(t.cwd)))
+  const now = Date.now()
+  for (const p of projects) {
+    if (projectPaths.has(key(p.path)) || taskPaths.has(key(p.path))) throw new Error('目录已有记录，请重新预览；未导入任何条目。')
+    projectPaths.add(key(p.path))
+    after.projects.mine.unshift({ path: p.path, addedAt: now })
+    after.projects.hidden = after.projects.hidden.filter(path => key(path) !== key(p.path))
+    after.projects.recent = [{ path: p.path, lastUsed: now }, ...after.projects.recent.filter(v => key(v.path) !== key(p.path))].slice(0, 40)
+    if (!Object.prototype.hasOwnProperty.call(after.projects.names, p.path)) after.projects.names[p.path] = p.name
+    after.projects.order = after.projects.order.filter(path => key(path) !== key(p.path))
+  }
+  for (const t of tasks) {
+    if (!isClassicImportedTask(t) || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(t.id) || Object.prototype.hasOwnProperty.call(after.tasks, t.id) || taskPaths.has(key(t.cwd)) || projectPaths.has(key(t.cwd)) || !t.dirOf || !projectPaths.has(key(t.dirOf)) || t.memory !== 'task' || t.dirMode !== 'folder') throw new Error('导入任务身份、目录、记忆或所属项目无效；未导入任何条目。')
+    after.tasks[t.id] = JSON.parse(JSON.stringify(t))
+    taskPaths.add(key(t.cwd))
+  }
+  if (!projects.length && !tasks.length) return
+  checkClassicImportDataPath()
+  const journalFile = join(dataDir(), CLASSIC_IMPORT_JOURNAL)
+  try { lstatSync(journalFile); throw new Error('存在尚未恢复的目录导入日志，请重启后再试。') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  // Persist pending ordinary edits before taking the journal's before-image. No queued
+  // timer may later overwrite committed state. This is a normal-edit durability boundary.
+  tasksFile.saveStrict(); projectsFile.saveStrict()
+  const journal: ClassicImportJournal = { schema: 1, phase: 'prepared', before, after }
+  writeClassicImportJson(journalFile, journal)
+  try {
+    applyClassicImportSnapshot(after)
+    writeClassicImportJson(journalFile, { ...journal, phase: 'committed' })
+  } catch (failure) {
+    try { applyClassicImportSnapshot(before); removeClassicImportJournal() }
+    catch (rollbackFailure) {
+      tasksFile.cancelPending(); projectsFile.cancelPending()
+      classicImportRecoveryFault = `导入未完成且回滚需重启恢复，日志已保留；为避免部分索引已暂停任务/项目存储：${String((rollbackFailure as Error)?.message ?? rollbackFailure)}`
+      throw new Error(classicImportRecoveryFault)
+    }
+    throw failure
+  }
+  // Commit marker is the authority. Publish both images only after it is durable.
+  projectsFile.data = after.projects
+  tasksFile.data = after.tasks
+  // Cleanup failure must not report a failed import that actually committed. Preserve
+  // the committed journal and block subsequent access until restart can roll forward.
+  try { removeClassicImportJournal() }
+  catch {
+    try { recoverClassicDirectoryImport() }
+    catch (error) { console.error('[store] 导入已提交；日志清理需重启恢复', error) }
+  }
+}

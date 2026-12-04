@@ -1,0 +1,8 @@
+{
+  "code": 1,
+  "loggedIn": false,
+  "authMethod": "none",
+  "apiProvider": "firstParty",
+  "realCredentials": false,
+  "realAuthentication": false
+}

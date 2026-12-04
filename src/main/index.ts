@@ -1,12 +1,16 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron'
+import { getDeskSessionInfo } from './classicHistory'
+import { app, clipboard, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron'
 import { join, basename, dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import * as store from './store'
 import { oplog, onOpLog, readOpLog, exportOpLogCsv } from './oplog'
 import * as engine from './engine'
+import { ClassicDirectoryImport } from './classicDirectoryImport'
+import { ensureClassicWorkspace } from './classicWorkspace'
 import { initNotify, refreshBadge, setActiveTask } from './notify'
-import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './updater'
+import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './classicUpdates'
 import { cancelLogin, checkEnv, installClaude, installGit, openInTerminal, startLogin } from './env'
 import { findClaude, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
 import * as files from './files'
@@ -21,11 +25,16 @@ import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } 
 import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, MemScope, MemoryMode, PermissionDecision, PermissionMode, ProjectInfo, ProjectPrefs, SearchQuery, Settings, ShareTarget, TaskSetup, UpdateInstallResult, UpdateState } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
-if (process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
-app.setName('DeskCode')
+app.setName('DeskCodeClassicPreview')
+if (!app.isPackaged && process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
+else if (app.isPackaged || !app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData', join(app.getPath('appData'), 'DeskCodeClassicPreview'))
+if (process.platform === 'win32') app.setAppUserModelId('com.deskcode.classicpreview')
+const rendererFile = join(__dirname, '../renderer/index.html')
+const expectedPage = pathToFileURL(rendererFile).href
 files.registerFileScheme()
 
 let win: BrowserWindow | null = null
+let directoryImport: ClassicDirectoryImport | null = null
 const emit = (channel: string, payload: any) => {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
 }
@@ -47,7 +56,7 @@ function createWindow() {
     minWidth: 980,
     minHeight: 620,
     show: false,
-    title: 'DeskCode',
+    title: 'DeskCode · 经典预览版',
     ...(hasIcon && !isMac ? { icon: iconPath } : {}),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff',
     ...(isMac
@@ -57,11 +66,14 @@ function createWindow() {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false,
       plugins: true // 内置 PDF 预览
     }
   })
+  const imports = new ClassicDirectoryImport()
+  directoryImport = imports
+  win.webContents.once('destroyed', () => { imports.dispose(); if (directoryImport === imports) directoryImport = null })
   win.on('close', (e) => {
     // 安装询问 / helper 启动期间保留窗口；失败后必须还能显示错误。
     if (!quitReady && (exitKind === 'update' || process.platform !== 'darwin')) {
@@ -88,8 +100,7 @@ function createWindow() {
       if (/^https?:\/\//.test(url)) shell.openExternal(url)
     }
   })
-  if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL)
-  else win.loadFile(join(__dirname, '../renderer/index.html'))
+  void win.loadFile(rendererFile)
 }
 
 // ---------- 应用菜单（mac 菜单栏；Windows 上隐藏，仅保留编辑快捷键） ----------
@@ -216,9 +227,31 @@ function searchFiles(cwd: string, q: string): FileHit[] {
 
 // ---------- IPC ----------
 function registerIpc() {
-  const h = (ch: string, fn: (...a: any[]) => any) => ipcMain.handle(ch, async (_e, ...args) => fn(...args))
+  const h = (ch: string, fn: (...a: any[]) => any) => ipcMain.handle(ch, async (e, ...args) => {
+    if (!win || win.isDestroyed() || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || e.senderFrame.url.split('#')[0] !== expectedPage) throw new Error('只接受本地经典工作台主页面的请求。')
+    return fn(...args)
+  })
   const envLog = (l: EnvLogLine) => emit('env:log', l)
 
+  h('app:quickWorkspace', () => {
+    const { path, created } = ensureClassicWorkspace(homedir())
+    store.addProject(path)
+    // 只预信任刚由本次调用独占新建的空目录；同名已有目录仍需用户确认。
+    if (created) store.trustPath(path)
+    oplog('user', 'project.quick-workspace', { cwd: path, detail: created ? '首次发送，新建默认工作区' : '首次发送，使用已有默认工作区' })
+    return path
+  })
+  h('classicDirectoryImport:pick', (...args: unknown[]) => {
+    if (args.length || !directoryImport || !win) throw new Error('请在当前经典工作台中选择目录。')
+    return directoryImport.pick(win)
+  })
+  h('classicDirectoryImport:confirm', (token: unknown, picks: unknown) => {
+    if (!directoryImport) throw new Error('预览未打开，请重新选择目录。')
+    const result = directoryImport.confirm(token, picks)
+    emit('projects:changed', null); emit('tasks:changed', null)
+    return result
+  })
+  h('classicDirectoryImport:cancel', (token: unknown) => directoryImport?.cancel(token))
   h('app:info', () => ({ version: app.getVersion(), platform: process.platform, arch: process.arch, userData: app.getPath('userData'), home: homedir() }))
   h('app:openExternal', (url: string) => /^https?:\/\//.test(url) && shell.openExternal(url))
   // 版本校验与更新
@@ -300,6 +333,13 @@ function registerIpc() {
   h('tasks:setModel', (id: string, m: string) => engine.setModel(id, m))
   h('tasks:rename', (id: string, t: string) => engine.renameTask(id, t))
   // 拖到其他项目分组（只改归属，不动工作文件夹和会话记录）
+  h('tasks:copyResume', (id: unknown) => {
+    if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) throw new Error('无效的任务标识。')
+    const info = getDeskSessionInfo(id)
+    if (!info || info.resumeSessionId !== id) throw new Error('此任务尚没有经过本机命令确认的会话。')
+    clipboard.writeText(`claude --resume ${id}`)
+    return { cwd: info.cwd }
+  })
   h('tasks:runDir', (id: string) => engine.runDirOf(id))
   h('tasks:move', (ids: string | string[], project: string) => engine.moveTasks(Array.isArray(ids) ? ids : [ids], project, projects.displayName))
   h('tasks:patch', async (ids: string | string[], p: any) => {
@@ -551,7 +591,7 @@ function registerIpc() {
   h('services:openUrl', (url: string, inApp?: boolean) => {
     if (!/^https?:\/\//.test(url)) return
     if (!inApp) return void shell.openExternal(url)
-    const w = new BrowserWindow({ width: 1200, height: 820, title: url, backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff', autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } })
+    const w = new BrowserWindow({ width: 1200, height: 820, title: url, backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff', autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: 'classic-service-preview' } })
     w.webContents.setWindowOpenHandler(({ url: u }) => {
       if (/^https?:\/\//.test(u)) shell.openExternal(u)
       return { action: 'deny' }
