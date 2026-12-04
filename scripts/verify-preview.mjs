@@ -180,7 +180,7 @@ function auditWin() {
 }
 let provenance, signedTree
 try {
-  assert.equal(pkg.version, '0.4.1-preview.3'); assert.equal(pkg.build.mac.bundleVersion, '401.3')
+  assert.equal(pkg.version, '0.4.1-preview.4'); assert.equal(pkg.build.mac.bundleVersion, '401.4')
   assert.equal(pkg.build.appId, 'com.deskcode.preview'); assert.equal(pkg.build.nsis.guid, 'ad7f3dad-3ce5-4621-91ab-0be12fbce2e6'); assert.equal(pkg.build.nsis.deleteAppDataOnUninstall, false)
   provenance = JSON.parse(readFileSync(join(out, 'build-provenance.json'), 'utf8'))
   assertFrozen(root, contentState(provenance))

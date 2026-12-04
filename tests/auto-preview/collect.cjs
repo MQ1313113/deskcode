@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const output=process.argv[2];if(!output||!path.isAbsolute(output))throw new Error('Pass an absolute verification output directory');
-if(!output.startsWith('/tmp/deskcode-auto-qa/')&&!output.startsWith('/home/ubuntu/deskcode-0.4.1-preview.3/'))throw new Error('Output outside authorized verification roots');
+const pkg=require('../../package.json');
+const arg=process.argv[2];if(!arg||!path.isAbsolute(arg))throw new Error('Pass an absolute verification output directory');
+const output=path.resolve(arg),roots=['/tmp/deskcode-auto-qa',path.resolve(__dirname,'../../..',`deskcode-${pkg.version}`)];
+if(!roots.some(root=>output===root||output.startsWith(root+path.sep)))throw new Error('Output outside authorized verification roots');
 fs.mkdirSync(output,{recursive:true});
 const sourceRoot='/tmp/deskcode-auto-qa',modes=['cli','electron-official','electron-fixture'],results={};
 for(const mode of modes){

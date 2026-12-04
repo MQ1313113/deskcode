@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, ArrowUpRight, Bell, ChevronDown, ChevronRight, CircleHelp, Folder, FolderPlus, Home, LoaderCircle, MessageSquare, MoreHorizontal, PanelRight, Pencil, Plus, RefreshCw, Search, Settings, SquareTerminal, Trash2, X } from 'lucide-react'
 import { ExtrasPanel } from './ExtrasPanel'
 import { ChatPane, isAdapterOccupied, phaseLabels } from './ChatPane'
@@ -30,6 +30,7 @@ export default function App() {
   const [searchError, setSearchError] = useState('')
   const [searchText, setSearchText] = useState('')
   const [dialog, setDialog] = useState<Dialog>(null)
+  const closeDialog = useCallback(() => setDialog(null), [])
   const [menu, setMenu] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(false)
   const [nativeOpen, setNativeOpen] = useState(false)
@@ -347,7 +348,7 @@ export default function App() {
       {active && <div className="cwd-strip" title={active.cwd} data-testid="task-cwd"><Folder size={12} /><span>{active.cwd}</span><button className="icon-btn sm" aria-label="打开任务目录" data-testid="chat-reveal" onClick={() => void Promise.resolve(bridge.reveal(active.id)).catch(error => notify(errorText(error)))}><FolderPlus size={12} /></button><span className="cwd-note">{project?.path === active.cwd ? '项目目录 · 共用文件' : '独立任务目录 · 非安全沙箱'}</span></div>}
     </main>
     <aside className="extras-rail" hidden={!rightOpen} data-testid="extras-panel" aria-label="本次文件、预览与服务"><ExtrasPanel taskId={active?.id ?? null} projectPath={project?.path ?? null} cwd={active?.cwd ?? null} /></aside>
-    {dialog && <AppDialog key={dialog.kind + ('task' in dialog ? dialog.task.id : 'projectId' in dialog ? dialog.projectId : '')} dialog={dialog} projects={data.projects} tasks={data.tasks} registry={registry} chatStates={chatStates} settings={settings} settingsError={settingsError} onConfigured={refreshSettings} onManual={newManualTask} onClose={() => setDialog(null)} onNew={async id => { const result = await refresh(); const task = result?.tasks.find(item => item.id === id); if (task) selectTask(task) }} onRemoved={async ids => { ids.forEach(id => registry?.remove(id)); setOpenedIds(previous => previous.filter(id => !ids.includes(id))); if (activeId && ids.includes(activeId)) { setActiveId(null); setNativeOpen(false); setExpanded(false) } await refresh() }} onRefresh={async () => { await refresh() }} />}
+    {dialog && <AppDialog key={dialog.kind + ('task' in dialog ? dialog.task.id : 'projectId' in dialog ? dialog.projectId : '')} dialog={dialog} projects={data.projects} tasks={data.tasks} registry={registry} chatStates={chatStates} settings={settings} settingsError={settingsError} onConfigured={refreshSettings} onManual={newManualTask} onClose={closeDialog} onNew={async id => { const result = await refresh(); const task = result?.tasks.find(item => item.id === id); if (task) selectTask(task) }} onRemoved={async ids => { ids.forEach(id => registry?.remove(id)); setOpenedIds(previous => previous.filter(id => !ids.includes(id))); if (activeId && ids.includes(activeId)) { setActiveId(null); setNativeOpen(false); setExpanded(false) } await refresh() }} onRefresh={async () => { await refresh() }} />}
     {toast && <div className="toast" role="status" data-testid="toast">{toast}</div>}<TooltipLayer />
   </div>
 }
@@ -366,15 +367,26 @@ function AppDialog({ dialog, projects, tasks, registry, chatStates, settings, se
   const [error, setError] = useState('')
   const [stopFirst, setStopFirst] = useState(false)
   const box = useRef<HTMLDivElement>(null)
+  const titleInput = useRef<HTMLInputElement>(null)
   const affected = dialog.kind === 'remove-task' ? [dialog.task] : dialog.kind === 'remove-project' ? tasks.filter(task => task.projectId === dialog.project.id) : []
   const projectHasTasks = dialog.kind === 'remove-project' && affected.length > 0
   const running = dialog.kind === 'remove-task' ? affected.filter(task => chatStates[task.id]?.running || ['running', 'opening'].includes(registry?.peek(task.id)?.getSnapshot().phase ?? '')) : []
   useEffect(() => { if (!settingsEdited && settings) { setExecutable(settings.executable); setArgsText(settings.args.join('\n')) } }, [settings, settingsEdited])
+  // 初始定位与还焦仅属于弹窗的打开/关闭；待办轮询、编辑或保存状态都不应移动光标。
+  useLayoutEffect(() => {
+    const modal = box.current
+    if (!modal) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const initial = titleInput.current ?? modal.querySelector<HTMLElement>('input:not([type="radio"]):not(:disabled), select:not(:disabled)') ?? modal.querySelector<HTMLElement>('button:not(:disabled)')
+    initial?.focus({ preventScroll: true })
+    return () => {
+      // 创建成功后的任务输入框可能已接管焦点，不要再将其拉回侧栏。
+      if (opener?.isConnected && (modal.contains(document.activeElement) || document.activeElement === document.body)) opener.focus({ preventScroll: true })
+    }
+  }, [])
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    const target = box.current?.querySelector<HTMLElement>('input:not([type="radio"]), select') ?? box.current?.querySelector<HTMLElement>('button'); target?.focus()
     const handler = (event: KeyboardEvent) => {
-      if (event.isComposing) return
+      if (event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape' && !busy) { event.preventDefault(); event.stopPropagation(); onClose() }
       if (event.key === 'Tab') {
         const nodes = Array.from(box.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]') ?? [])
@@ -384,7 +396,7 @@ function AppDialog({ dialog, projects, tasks, registry, chatStates, settings, se
       }
     }
     document.addEventListener('keydown', handler)
-    return () => { document.removeEventListener('keydown', handler); if (previous?.isConnected) previous.focus() }
+    return () => document.removeEventListener('keydown', handler)
   }, [busy, onClose])
   async function saveCustom() {
     if (!executable.trim()) throw new Error('请填写自定义工具的程序名称或完整路径，不能只填参数。')
@@ -425,7 +437,7 @@ function AppDialog({ dialog, projects, tasks, registry, chatStates, settings, se
   return <div className="modal-mask" onPointerDown={event => { if (event.target === event.currentTarget && !busy) onClose() }}><div ref={box} className="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-heading" data-testid={`dialog-${dialog.kind}`}><div className="modal-head"><h2 id="dialog-heading">{heading}</h2><button className="icon-btn" aria-label="关闭对话框" disabled={busy} onClick={onClose}><X size={17} /></button></div><form onSubmit={event => { event.preventDefault(); void submit() }} onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault() }}><div className="modal-body">
     {dialog.kind === 'settings' && <><p className="settings-intro"><strong>自动对话无需这里的配置。</strong>仅供需要自行操作原生终端的高级用户。旧自定义设置保留；不会主动切换，不会将自动消息发送给此程序。</p>{settingsError && <div className="form-error" data-testid="settings-error">{settingsError}</div>}<label className="field-label">自定义可执行程序<input className="input mono" data-testid="settings-executable" aria-label="自定义可执行程序" value={executable} placeholder="my-assistant 或 /path/to/my-assistant" disabled={busy} onChange={event => { setSettingsEdited(true); setExecutable(event.target.value) }} /></label><p className="field-hint">仅填写已安装的程序名称或完整路径，不填写整行 shell 命令。保存不代表安装或登录成功。</p><label className="field-label">启动参数 <span className="optional">可选 · 每行一个参数</span><textarea className="input mono settings-args" data-testid="settings-args" aria-label="启动参数，每行一个" value={argsText} placeholder={'--option\nvalue'} rows={3} disabled={busy} onChange={event => { setSettingsEdited(true); setArgsText(event.target.value) }} /></label><div className="settings-steps"><strong>与自动对话隔离</strong><p>自定义程序只在新建的独立手动任务内运行。创建后仍须点击“启动自定义工具”，所有输入由你在原生终端手动完成。</p>{projects.length > 0 ? <><label className="field-label">手动工具所属项目<select className="input" data-testid="manual-tool-project" value={projectId} disabled={busy} onChange={event => setProjectId(event.target.value)}>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label><button type="button" className="btn" data-testid="manual-tool-create" disabled={busy || !executable.trim() || !projectId} onClick={() => void createManual()}><SquareTerminal size={14} />保存并创建独立手动任务</button></> : <p>请先在侧栏添加项目，或在首页创建自动任务后，再创建独立手动任务。</p>}</div><p className="form-note">保存不会启动程序，也不影响默认自动模块。安装、登录、模型及费用由工具自身管理；DeskCode 不自动同意授权。</p></>}
     {dialog.kind === 'new' && <label className="field-label">所属项目<select className="input" data-testid="new-task-project" value={projectId} disabled={busy} onChange={event => setProjectId(event.target.value)}>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}
-    {(dialog.kind === 'new' || dialog.kind === 'rename') && <label className="field-label">任务名称<input className="input" data-testid="task-title-input" value={title} placeholder="例如：做一个产品页面" maxLength={100} disabled={busy} onChange={event => setTitle(event.target.value)} /></label>}
+    {(dialog.kind === 'new' || dialog.kind === 'rename') && <label className="field-label">任务名称<input ref={titleInput} className="input" data-testid="task-title-input" value={title} placeholder="例如：做一个产品页面" maxLength={100} disabled={busy} onChange={event => setTitle(event.target.value)} /></label>}
     {dialog.kind === 'new' && <><div className="field-label">工作目录</div><div className="directory-options"><label className={isolated ? 'on' : ''}><input type="radio" name="directory-mode" checked={isolated} data-testid="new-task-isolated" disabled={busy} onChange={() => setIsolated(true)} /><span><strong>独立任务目录 <small>默认</small></strong><span>项目内单独的新文件夹，不自动复制已有文件</span></span></label><label className={!isolated ? 'on' : ''}><input type="radio" name="directory-mode" checked={!isolated} data-testid="new-task-root" disabled={busy} onChange={() => setIsolated(false)} /><span><strong>项目根目录</strong><span>修改已有项目时显式选择；直接操作共用文件</span></span></label></div><p className="form-note">创建后直接对话，发送时自动启动。目录隔离用于整理文件，不是安全沙箱。要修改已有项目文件，请选择“项目根目录”。</p></>}
     {(dialog.kind === 'remove-task' || dialog.kind === 'remove-project') && <><p>确定移除“{dialog.kind === 'remove-task' ? dialog.task.title : dialog.project.name}”？</p><div className="remove-warning"><strong>仅从 DeskCode 列表移除，不删除任何文件。</strong><span>{dialog.kind === 'remove-project' ? affected.length ? `项目下还有 ${affected.length} 个任务，请先逐个移除任务记录。` : '项目已无任务，可安全移除列表记录。' : '以后可以重新添加项目或创建任务。'}</span></div>{running.length > 0 && <label className="stop-confirm"><input type="checkbox" data-testid="remove-stop-confirm" checked={stopFirst} disabled={busy} onChange={event => setStopFirst(event.target.checked)} /><span>我确认先停止 {running.length} 个活动程序，再从列表移除</span></label>}<p className="form-note">如果提示仍在运行，请先打开任务并停止。</p></>}
     {dialog.kind === 'help' && <div className="help-content"><p>在首页直接描述需求，点击一次发送，即会创建独立任务并提交。无需配置、命名或先打开原生界面。自动模块不可用时可点击“重新检测”；不会悄悄发送到旧工具或普通 shell。</p><p>登录与权限仅由结构化任务状态生成图形卡片；普通消息文字不代表授权请求。可以允许、拒绝、取消登录或停止任务；密码和密钥不应发到对话中。后台任务等待处理时，左侧会持续显示可点击提醒。</p><dl><dt>⌘N / Ctrl+N</dt><dd>主动新建任务</dd><dt>⌘⇧N / Ctrl+Shift+N</dt><dd>添加项目</dd><dt>⌘K / Ctrl+K</dt><dd>搜索任务与历史</dd><dt>⌘, / Ctrl+,</dt><dd>高级设置</dd><dt>Enter / Shift+Enter</dt><dd>发送 / 换行</dd></dl><p>首页任务使用默认工作区。项目主页快捷输入会在该项目下创建独立任务目录；要修改现有项目文件，请主动新建任务并明确选择“项目根目录”。独立目录不复制项目文件，也不是安全沙箱。</p><p>切换任务、返回首页不会停止后台工作。旧可读历史保留，但不代表自动模式回复；重开应用不自动启动历史任务，不会自动重放旧需求。自定义工具保留在高级设置，仅用于独立手动任务。</p></div>}

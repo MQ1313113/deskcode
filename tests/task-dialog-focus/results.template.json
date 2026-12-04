@@ -1,0 +1,30 @@
+{
+  "note": "Template only. Copy real metadata.json/results.json values here; NOT_RUN is never PASS. Detailed per-scenario evidence is emitted by suite.cjs.",
+  "baseline": {
+    "label": "old",
+    "expectedStatus": "FAIL",
+    "actualStatus": "NOT_RUN",
+    "sourceHead": "f1e03077110688542d65a0c3115bb803a0b8b47e",
+    "sourceAppSha256": null,
+    "reportPath": null,
+    "coreFailureIds": [],
+    "focusBefore": null,
+    "focusAfterRefresh": null,
+    "nativeEventsTrusted": null
+  },
+  "fixed": {
+    "label": "current",
+    "expectedStatus": "PASS",
+    "actualStatus": "NOT_RUN",
+    "sourceHead": null,
+    "sourceStatus": null,
+    "sourceAppSha256": null,
+    "reportPath": null,
+    "passed": null,
+    "total": null,
+    "nativeCompositionStartEnd": null,
+    "createCallCount": null,
+    "createdTitle": null,
+    "blockedNetworkAttempts": null
+  }
+}
