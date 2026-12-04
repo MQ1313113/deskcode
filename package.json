@@ -1,8 +1,8 @@
 {
-  "name": "deskcode-classic-preview",
-  "productName": "DeskCodeClassicPreview",
-  "version": "0.4.2-preview.1",
-  "description": "DeskCode 经典对话界面 · 独立预览版（复用本机 CLI，无内置模型 SDK）",
+  "name": "deskcode",
+  "productName": "DeskCode",
+  "version": "0.4.2",
+  "description": "DeskCode - 经典对话工作台（复用本机 CLI，无内置模型 SDK）",
   "main": "out/main/index.js",
   "author": "DeskCode",
   "license": "MIT",
@@ -16,7 +16,9 @@
     "dist:mac": "node scripts/classic-preview.mjs --only=mac",
     "dist:win": "node scripts/classic-preview.mjs --only=win",
     "release": "node scripts/classic-preview.mjs",
-    "verify:classic": "node scripts/verify-classic-preview.mjs"
+    "verify:classic": "node scripts/verify-classic-preview.mjs",
+    "test:packaging": "node --test scripts/classic-packaging.test.mjs scripts/stable-zip.test.mjs",
+    "build:stable": "node scripts/build-stable.mjs"
   },
   "dependencies": {
     "jszip": "^3.10.2",
@@ -44,11 +46,11 @@
     "zustand": "^5.1.0"
   },
   "build": {
-    "appId": "com.deskcode.classicpreview",
-    "productName": "DeskCodeClassicPreview",
-    "executableName": "DeskCodeClassicPreview",
+    "appId": "com.deskcode.app",
+    "productName": "DeskCode",
+    "executableName": "DeskCode",
     "directories": {
-      "output": "release/classic-preview/0.4.2-preview.1",
+      "output": "release/stable/0.4.2",
       "buildResources": "build"
     },
     "files": [
@@ -77,7 +79,7 @@
       "gatekeeperAssess": false,
       "icon": "build/icon.png",
       "bundleShortVersion": "0.4.2",
-      "bundleVersion": "402.1"
+      "bundleVersion": "0.4.2"
     },
     "win": {
       "target": [
@@ -86,26 +88,32 @@
           "arch": [
             "x64"
           ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
         }
       ],
-      "signAndEditExecutable": false,
+      "signAndEditExecutable": true,
       "icon": "build/icon.png"
     },
     "nsis": {
       "oneClick": true,
       "perMachine": false,
       "allowElevation": false,
-      "runAfterFinish": false,
+      "runAfterFinish": true,
       "createDesktopShortcut": "always",
       "createStartMenuShortcut": true,
-      "shortcutName": "DeskCodeClassicPreview（经典预览版）",
-      "uninstallDisplayName": "DeskCodeClassicPreview（经典预览版）",
+      "shortcutName": "DeskCode",
+      "uninstallDisplayName": "DeskCode",
       "installerLanguages": [
         "zh_CN"
       ],
       "language": "2052",
       "deleteAppDataOnUninstall": false,
-      "guid": "8fb7ca35-cbe3-4e1b-97ad-13c5eb8ef421",
+      "guid": "449b313d-1c20-4c5e-8cdd-2c697cb3c01e",
       "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}",
       "differentialPackage": false
     },

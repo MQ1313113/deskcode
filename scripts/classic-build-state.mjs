@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 
 // The ready marker is integration-only. Only the coordinating build owner's
 // final marker (with every out file's sha256sum) authorizes delivery packaging.
-export const BUILD_MARKER = '/tmp/dc-classic/build.ready'
+export const BUILD_MARKER = '/tmp/dc042/build.ready'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 export function filesUnder(root, relative) {
   const files = []
@@ -41,7 +41,7 @@ export function requireFreshBuild(root, markerPath = BUILD_MARKER) {
     assert(!fingerprints.has(match[2]), `最终标记有重复指纹：${match[2]}`)
     fingerprints.set(match[2], match[1])
   }
-  assert.deepEqual([...fingerprints.keys()].sort(), Object.keys(state.outputs).sort(), '最终标记必须包含完整 out 文件集合：find out -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/dc-classic/build.ready')
+  assert.deepEqual([...fingerprints.keys()].sort(), Object.keys(state.outputs).sort(), '最终标记必须包含完整 out 文件集合：find out -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/dc042/build.ready')
   for (const [name, fingerprint] of fingerprints) assert.equal(fingerprint, state.outputs[name].sha256, `最终标记与 out 字节不同：${name}`)
   const latestInput = Math.max(...Object.keys(state.inputs).map(n => statSync(join(root, n)).mtimeMs))
   const compiled = Object.keys(state.outputs).filter(n => /\.(?:[cm]?js|html|css)$/.test(n))

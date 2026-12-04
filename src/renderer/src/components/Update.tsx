@@ -5,28 +5,194 @@ import { api } from '../api'
 import { useStore } from '../store'
 import { cx } from '../utils'
 import { Markdown } from './Markdown'
-import { Modal, Spinner, useOutside } from './ui'
+import { Modal, Segmented, Spinner, Toggle, useOutside } from './ui'
 
 const mb = (n?: number) => (n ? `${(n / 1048576).toFixed(n > 10485760 ? 0 : 1)} MB` : '')
+const spd = (n?: number) => (!n ? '' : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB/s` : `${Math.max(1, Math.round(n / 1024))} KB/s`)
 const pct = (p?: { received: number; total: number }) => (p && p.total ? Math.min(100, Math.floor((p.received / p.total) * 100)) : 0)
 const closeDialog = () => useStore.setState({ updateOpen: false })
 
-// ---------------- 手动检查同渠道，不下载、不替换应用 ----------------
+// ---------------- 更新弹窗 ----------------
 export function UpdateDialog() {
-  const u = useStore(s => s.update)
+  const u = useStore((s) => s.update)
+  const running = useStore((s) => s.tasks.filter((t) => t.state === 'running' || t.state === 'waiting').length)
+  const toast = useStore((s) => s.toast)
+  const [busy, setBusy] = useState(false)
+  const installLock = useRef(false)
+  const [installError, setInstallError] = useState('')
   if (!u) return null
-  const checking = u.status === 'checking'
-  const available = u.status === 'available' && u.info
-  return <Modal title="经典预览版更新" width={520} onClose={closeDialog} footer={<>
-    <button className="btn ghost" onClick={closeDialog}>关闭</button>
-    <button className="btn" data-tip="在默认浏览器中查看经典版说明及安装包" onClick={() => void api.update.openPage()}><ExternalLink size={13} /> 打开发布页</button>
-    <button className="btn primary" disabled={checking} onClick={() => void api.update.check()}>{checking ? '检查中…' : '检查经典版更新'}</button>
-  </>}><div className="upd">
-    <div className="upd-head">{checking ? '正在检查经典版…' : available ? `发现经典预览版 v${available.version}` : u.status === 'uptodate' ? '目前没有更新的经典预览版' : u.status === 'error' ? '检查更新失败' : '还没有检查更新'}</div>
-    <div className="upd-sub">当前 v{u.current}。只查询公开的经典预发布，不会后台下载、重启或替换应用。</div>
-    {u.error && <div className="upd-warn bad"><CircleAlert size={14} />{u.error}</div>}
-    {available && <>{available.assetSize ? <p>安装包：{mb(available.assetSize)}</p> : null}{available.notes && <Notes text={available.notes} />}</>}
-  </div></Modal>
+  const info = u.info
+  const asset = !!info?.assetName
+  const installing = busy || !!u.installPending || u.status === 'installing'
+
+  const doInstall = async () => {
+    if (installLock.current || installing) return
+    installLock.current = true
+    setBusy(true)
+    setInstallError('')
+    try {
+      const r = await api.update.install()
+      if (!r.ok && !r.canceled) {
+        const error = r.error || '更新失败'
+        setInstallError(error)
+        toast(error)
+      }
+    } catch (e: any) {
+      const error = String(e?.message || e || '更新请求失败')
+      setInstallError(error)
+      toast(error)
+    } finally {
+      installLock.current = false
+      setBusy(false)
+    }
+  }
+
+  let body: React.ReactNode
+  let footer: React.ReactNode
+  if (u.status === 'checking') {
+    body = (
+      <div className="upd-line">
+        <Spinner size={16} /> 正在检查新版本…
+      </div>
+    )
+  } else if (u.status === 'downloading') {
+    const p = pct(u.progress)
+    body = (
+      <>
+        <div className="upd-head">正在下载 v{info?.version}</div>
+        <div className="bar big"><span style={{ width: `${p}%` }} /></div>
+        <div className="upd-sub upd-stat">
+          <span>{[`${mb(u.progress?.received) || '0 MB'} / ${mb(u.progress?.total || info?.assetSize)}`, `${p}%`, spd(u.progress?.speed)].filter(Boolean).join(' · ')}</span>
+          {u.progress?.via && <span className="upd-via">{u.progress.via}{u.progress.conns && u.progress.conns > 1 ? ` · ${u.progress.conns} 条连接` : ''}</span>}
+        </div>
+        {u.progress?.note && (
+          <div className="upd-note">
+            <Spinner size={12} /> {u.progress.note}
+          </div>
+        )}
+        <div className="upd-sub muted">多条连接并行下载；网络切换或中断会自动重连并从断点继续，关掉这个窗口也会在后台接着下。下载完成后会用 GitHub 官方的 SHA-256 校验。</div>
+      </>
+    )
+    footer = (
+      <>
+        <button className="btn" onClick={() => void api.update.cancel()}>取消下载</button>
+        <button className="btn ghost" data-tip="关闭更新窗口，安装包继续在后台下载" onClick={closeDialog}>后台继续</button>
+      </>
+    )
+  } else if (u.status === 'ready' && info) {
+    body = (
+      <>
+        <div className="upd-head">v{info.version} 已下载并校验通过</div>
+        <div className="upd-sub">点击“重启并更新”，会先询问正在运行的任务和服务是否退出；确认后启动更新程序，自动替换文件并重新打开。沿用原 DeskCode 数据目录；更新不会删除任务历史、设置或本机 CLI 配置。</div>
+        {(installError || u.error) && (
+          <div className="upd-warn bad" role="alert"><CircleAlert size={14} /> {installError || u.error}</div>
+        )}
+        {installing && <div className="upd-line"><Spinner size={14} /> 正在确认退出并准备更新…</div>}
+        {running > 0 && (
+          <div className="upd-warn">
+            <CircleAlert size={14} /> 现在有 {running} 个任务正在运行，重启会中断它们。建议等任务结束后再更新。
+          </div>
+        )}
+        {info.notes && <Notes text={info.notes} />}
+      </>
+    )
+    footer = (
+      <>
+        <button className="btn ghost" disabled={installing} onClick={closeDialog}>稍后</button>
+        <button className={cx('btn', running > 0 ? 'warn' : 'primary')} disabled={installing} data-tip={installing ? '正在确认退出并准备更新，请稍候' : running > 0 ? `先确认退出任务与服务，再重启更新；会中断 ${running} 个运行或待确认任务` : '先确认退出任务与服务，再重启安装更新；保留历史与设置'} onClick={() => void doInstall()}>
+          {installing ? '正在准备更新…' : running > 0 ? '仍然重启并更新' : '重启并更新'}
+        </button>
+      </>
+    )
+  } else if (u.status === 'installing') {
+    body = (
+      <div className="upd-line">
+        <Spinner size={16} /> 正在重启并更新，请稍候…
+      </div>
+    )
+  } else if ((u.status === 'available' || (u.status === 'error' && info)) && info) {
+    body = (
+      <>
+        <div className="upd-head">
+          发现新版本 v{info.version}
+          <span className="upd-from">当前 v{u.current}</span>
+        </div>
+        <div className="upd-sub">
+          {[info.publishedAt && new Date(info.publishedAt).toLocaleDateString('zh-CN'), asset && `安装包 ${mb(info.assetSize)}`].filter(Boolean).join(' · ')}
+        </div>
+        {u.status === 'error' && u.error && (
+          <div className="upd-warn bad">
+            <CircleAlert size={14} /> {u.error}
+          </div>
+        )}
+        {!u.canAutoInstall && u.manualReason && <div className="upd-warn"><CircleAlert size={14} /> {u.manualReason}</div>}
+        {!asset && <div className="upd-warn"><CircleAlert size={14} /> 这个版本里没有适合这台电脑的安装包，请到发布页查看。</div>}
+        {info.notes && <Notes text={info.notes} />}
+      </>
+    )
+    footer = (
+      <>
+        <button className="btn ghost" data-tip="自动检查不再提醒此版本，仍可手动检查；以后新版本不受影响" onClick={() => (void api.update.skip(), closeDialog())}>跳过此版本</button>
+        <button className="btn ghost" onClick={closeDialog}>稍后</button>
+        <button className="btn" data-tip="在浏览器中打开 GitHub 发布页，查看说明或手动下载安装包" onClick={() => void api.update.openPage()}>
+          <ExternalLink size={13} /> 发布页
+        </button>
+        {u.canAutoInstall && asset && (
+          <button className="btn primary" data-tip={u.status === 'error' ? '重试下载安装包并校验，完成后由你确认重启' : '下载安装包并校验，完成后由你确认重启，不会立即安装'} onClick={() => void api.update.download()}>
+            {u.status === 'error' ? '重试下载' : '下载并更新'}
+          </button>
+        )}
+      </>
+    )
+  } else if (u.status === 'error') {
+    body = (
+      <div className="upd-warn bad">
+        <CircleAlert size={14} /> {u.error || '检查更新失败'}
+      </div>
+    )
+    footer = (
+      <>
+        <button className="btn ghost" onClick={closeDialog}>关闭</button>
+        <button className="btn" data-tip="在浏览器中打开 GitHub 发布页，查看说明或手动下载安装包" onClick={() => void api.update.openPage()}>
+          <ExternalLink size={13} /> 发布页
+        </button>
+        <button className="btn primary" onClick={() => void api.update.check()}>重新检查</button>
+      </>
+    )
+  } else if (u.status === 'idle') {
+    body = (
+      <>
+        <div className="upd-head">尚未检查更新</div>
+        <div className="upd-sub">当前 v{u.current}。{u.repo ? `更新源：${u.repo}` : '还没有配置更新源，请在“设置 → 关于与更新 → 高级”里填写 GitHub 仓库。'}</div>
+      </>
+    )
+    footer = (
+      <>
+        <button className="btn ghost" onClick={closeDialog}>关闭</button>
+        <button className="btn primary" onClick={() => void api.update.check()}>检查更新</button>
+      </>
+    )
+  } else {
+    body = (
+      <>
+        <div className="upd-head">已是最新版本</div>
+        <div className="upd-sub">当前 v{u.current}{u.lastCheck ? ` · 刚刚检查过（${new Date(u.lastCheck).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}）` : ''}</div>
+      </>
+    )
+    footer = (
+      <>
+        <button className="btn ghost" onClick={closeDialog}>关闭</button>
+        <button className="btn" onClick={() => void api.update.check()}>
+          <RefreshCw size={13} /> 重新检查
+        </button>
+      </>
+    )
+  }
+  return (
+    <Modal title="版本更新" width={520} onClose={closeDialog} closable={!installing} footer={footer}>
+      <div className="upd">{body}</div>
+    </Modal>
+  )
 }
 
 function Notes({ text }: { text: string }) {
@@ -40,10 +206,105 @@ function Notes({ text }: { text: string }) {
 
 // ---------------- 设置里的“关于与更新” ----------------
 export function UpdateSettings() {
-  const u = useStore(s => s.update)
-  const version = useStore(s => s.app.version)
-  return <div className="set-section" id="settings-update"><h3>关于与更新</h3><div className="set-row"><div><b>DeskCode 经典预览版 · v{u?.current || version}</b><small>采用 0.3.7 工作台与自研本机命令适配器。只查询经典预览版，不自动下载，也不会覆盖旧版。</small></div></div>
-    <div className="set-row"><button className="btn" disabled={u?.status === 'checking'} onClick={() => { useStore.setState({ updateOpen: true }); void api.update.check() }}><RefreshCw size={14} /> 检查经典版更新</button><button className="btn ghost" onClick={() => void api.update.openPage()}><ExternalLink size={14} /> 发布页</button><button className="btn ghost" onClick={() => useStore.setState({changelogOpen:true})}>更新记录</button></div></div>
+  const settings = useStore((s) => s.settings)
+  const save = useStore((s) => s.saveSettings)
+  const u = useStore((s) => s.update)
+  const toast = useStore((s) => s.toast)
+  const [repo, setRepo] = useState(settings.updateRepo)
+  const [mirror, setMirror] = useState(settings.updateMirror)
+  const [tok, setTok] = useState('')
+  const checking = u?.status === 'checking'
+  const hasNew = !!u?.info && ['available', 'downloading', 'ready', 'error'].includes(u.status)
+
+  let line = '尚未检查'
+  if (checking) line = '正在检查…'
+  else if (u?.status === 'uptodate') line = '已是最新版本'
+  else if (hasNew && u?.info) line = u.status === 'ready' ? `v${u.info.version} 已下载好，等你重启更新` : u.status === 'downloading' ? `正在下载 v${u.info.version}（${[`${pct(u.progress)}%`, spd(u.progress?.speed)].filter(Boolean).join(' · ')}）` : `发现新版本 v${u.info.version}`
+  else if (u?.status === 'error') line = u.error || '检查失败'
+
+  return (
+    <section id="settings-update">
+      <h4>关于与更新</h4>
+      <div className="field row">
+        <div>
+          <label>DeskCode · v{u?.current ?? ''} · 正式稳定版</label>
+          <small className={cx(u?.status === 'error' && !hasNew && 'bad-text')}>
+            {line}
+            {u?.lastCheck ? ` · 上次检查 ${new Date(u.lastCheck).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : ''}
+          </small>
+        </div>
+        <div className="row gap">
+          {hasNew && (
+            <button className="btn primary" data-tip={u?.status === 'ready' ? '查看更新内容与重启确认，不会立即重启' : u?.status === 'downloading' ? '查看安装包的下载进度' : '查看新版本内容和下载选项'} onClick={() => useStore.setState({ updateOpen: true, settingsOpen: false })}>
+              <ArrowUpCircle size={14} /> 查看新版本
+            </button>
+          )}
+          {u?.status === 'error' && !hasNew && (
+            <button className="btn" data-tip="在浏览器中打开 GitHub 发布页，查看说明或手动下载安装包" onClick={() => void api.update.openPage()}>
+              <ExternalLink size={13} /> 发布页
+            </button>
+          )}
+          <button className="btn" disabled={checking} onClick={() => void api.update.check()}>
+            {checking ? <Spinner size={13} /> : <RefreshCw size={13} />} 检查更新
+          </button>
+        </div>
+      </div>
+      <div className="field row">
+        <div>
+          <label>自动检查更新</label>
+          <small>启动时和之后每隔几小时检查 GitHub 正式稳定版；不接收预览版</small>
+        </div>
+        <Toggle on={settings.autoCheckUpdate} label="自动检查更新" tip={settings.autoCheckUpdate ? '已开启：启动时及之后定期检查新版本' : '已关闭：只在你点击检查更新时检查'} onChange={(v) => void save({ autoCheckUpdate: v })} />
+      </div>
+      <div className="field row">
+        <div>
+          <label>发现新版本后</label>
+          <small>{settings.updateMode === 'auto' ? '自动在后台下载并校验，下载好后提醒你重启更新（不会擅自重启）' : '只提醒，由你点“下载并更新”后才开始下载'}</small>
+        </div>
+        <Segmented value={settings.updateMode} onChange={(v) => void save({ updateMode: v })} options={[{ value: 'auto', label: '自动下载' }, { value: 'manual', label: '手动' }]} />
+      </div>
+      {u && !u.canAutoInstall && u.manualReason && <div className="upd-warn"><CircleAlert size={14} /> {u.manualReason}</div>}
+      <details className="upd-adv">
+        <summary data-tip="设置 GitHub 更新仓库、只读 Token 与下载加速线路">高级：更新源 / 私有仓库 / 下载加速</summary>
+        <div className="field">
+          <label>更新源（GitHub 仓库）</label>
+          <input className="input" placeholder={u?.repo ? `默认 ${u.repo}` : '用户名/仓库名，例如 yourname/deskcode'} value={repo} onChange={(e) => setRepo(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>只读 Token（私有仓库需要；公开仓库一般不用填）</label>
+          <input className="input" type="password" placeholder={settings.updateTokenEnc ? '已加密保存，留空则不修改' : '可选：GitHub Fine-grained token，仅需 Contents 只读'} value={tok} onChange={(e) => setTok(e.target.value)} />
+        </div>
+        <div className="field row">
+          <div>
+            <label>自动选择下载线路</label>
+            <small>直连 GitHub 很慢或连不上时，自动测试并改用更快的公共加速线路（ghfast.top、gh-proxy.com 等）。无论走哪条线路，安装包都会用 GitHub 官方的 SHA-256 校验，被篡改会自动丢弃并改为直连重下。</small>
+          </div>
+          <Toggle on={settings.updateAutoMirror !== false} label="自动选择下载线路" tip={settings.updateAutoMirror !== false ? '已开启：直连缓慢时可自动使用公共加速线路，仍校验安装包' : '已关闭：不自动切换公共线路；固定加速前缀仍可使用'} onChange={(v) => void save({ updateAutoMirror: v })} />
+        </div>
+        <div className="field">
+          <label>固定加速前缀</label>
+          <input className="input" placeholder="可选。想固定使用某个你信任的加速地址时填写（以 / 结尾），例如 https://ghfast.top/" value={mirror} onChange={(e) => setMirror(e.target.value)} />
+        </div>
+        <div className="row gap">
+          <button
+            className="btn primary"
+            data-tip="保存更新仓库、固定加速前缀及新填写的 Token"
+            onClick={() => {
+              void save({ updateRepo: repo.trim(), updateMirror: mirror.trim(), ...(tok ? { updateTokenPlain: tok } : {}) }).then(() => {
+                setTok('')
+                toast('更新设置已保存')
+              })
+            }}
+          >
+            保存
+          </button>
+          {settings.updateTokenEnc && (
+            <button className="btn ghost" data-tip="立即清除已保存的 GitHub 更新 Token，私有仓库可能无法再检查或下载" onClick={() => void save({ updateTokenPlain: '' }).then(() => toast('已清除 Token'))}>清除 Token</button>
+          )}
+        </div>
+      </details>
+    </section>
+  )
 }
 
 // ---------------- 侧栏底部常驻的版本号 ----------------

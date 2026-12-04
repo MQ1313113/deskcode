@@ -24,7 +24,7 @@ export const LIBDMG = {
   sha256: 'fa7adfee2029acb511929f30839e7b8811d26ec4582193e794c5f5d4b7f06aa7',
   dir: 'libdmg-hfsplus-d6287b5afc2406b398de42f74eba432f2123b937'
 }
-export const VOLUME_NAME = 'DeskCodeClassicPreview'
+export const VOLUME_NAME = 'DeskCode'
 // 2026-01-01 00:00:00，自 1904-01-01 起的秒数；必须与 scripts/dmg-dsstore.py 里的 VOLUME_DATE 一致
 const VOLUME_DATE_MAC = 3850070400
 
@@ -86,8 +86,8 @@ function walk(root) {
 }
 
 function assets(root, app) {
-  if (!app.endsWith('/DeskCodeClassicPreview.app')) throw new Error('只接受经典预览版 app')
-  return { dsstore: join(root, '.cache/classic-dmg/DS_Store'), volume: 'DeskCodeClassicPreview' }
+  if (!app.endsWith('/DeskCode.app')) throw new Error('只接受正式 DeskCode.app')
+  return { dsstore: join(root, '.cache/classic-dmg/DS_Store'), volume: 'DeskCode' }
 }
 
 /**

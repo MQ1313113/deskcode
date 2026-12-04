@@ -124,7 +124,7 @@ def verify_file(path):
 
 if __name__ == '__main__':
     app = Path(sys.argv[1]).resolve()
-    assert app.name == 'DeskCodeClassicPreview.app'
+    assert app.name == 'DeskCode.app'
     results = []
     for p in sorted(app.rglob('*')):
         if p.is_file() and not p.is_symlink():

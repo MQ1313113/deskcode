@@ -26,9 +26,9 @@ function fixture() {
   writeFileSync(marker, Object.entries(state.outputs).map(([name, item]) => `${item.sha256}  ${name}`).join('\n') + '\n')
   return { dir, marker, state }
 }
-test('独立产品身份严格匹配，旧预览/正式版/发布配置全部拒绝', () => {
+test('正式产品身份严格匹配，预览身份/发布配置全部拒绝', () => {
   identity(pkg)
-  for (const change of [p => p.build.appId = 'com.deskcode.app', p => p.build.productName = 'DeskCodePreview', p => p.build.nsis.guid = 'ad7f3dad-3ce5-4621-91ab-0be12fbce2e6', p => p.build.publish = { provider: 'github' }, p => p.dependencies.zod = '*']) {
+  for (const change of [p => p.build.appId = 'com.deskcode.classicpreview', p => p.build.productName = 'DeskCodePreview', p => p.build.nsis.guid = 'ad7f3dad-3ce5-4621-91ab-0be12fbce2e6', p => p.build.publish = { provider: 'github' }, p => p.dependencies.zod = '*']) {
     const p = structuredClone(pkg); change(p); assert.throws(() => identity(p))
   }
 })
@@ -68,8 +68,8 @@ test('输入输出符号链接禁止；已签名 app 树包含权限/字节/链�
 test('真实 NSIS 头解码检查 GUID/快捷方式；旧身份和损坏压缩拒绝', () => {
   const dir = mkdtempSync(join(tmpdir(), 'classic-nsis-unit-'))
   try {
-    function installer(extra = '') {
-      const header = Buffer.from([PRODUCT, APP_ID, NSIS_GUID, 'DeskCodeClassicPreview（经典预览版）', PRODUCT + '.exe', extra].join('\0'), 'utf16le')
+    function installer(extra = '', executable = PRODUCT + '.exe') {
+      const header = Buffer.from([PRODUCT, APP_ID, NSIS_GUID, executable, 'Uninstall DeskCode.exe', 'Software\\' + NSIS_GUID, 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\' + NSIS_GUID, 'InstallLocation', 'DisplayVersion', '0.4.2', extra].join('\0'), 'utf16le')
       const zipped = deflateRawSync(header), first = Buffer.alloc(28)
       first.writeUInt32LE(0xdeadbeef, 4); first.write('NullsoftInst', 8); first.writeUInt32LE(header.length, 20)
       const block = Buffer.alloc(4); block.writeUInt32LE((zipped.length | 0x80000000) >>> 0)
@@ -78,7 +78,11 @@ test('真实 NSIS 头解码检查 GUID/快捷方式；旧身份和损坏压缩�
     const path = join(dir, 'installer.exe'), script = join(root, 'scripts/verify-classic-nsis.py')
     writeFileSync(path, installer())
     assert.equal(JSON.parse(execFileSync('python3', [script, path], { encoding: 'utf8' })).status, 'PASS')
-    writeFileSync(path, installer('com.deskcode.app'))
+    writeFileSync(path, installer('', '\u0003\u8095\\DeskCode.exe'))
+    assert.equal(JSON.parse(execFileSync('python3', [script, path], { encoding: 'utf8' })).status, 'PASS')
+    writeFileSync(path, installer('', 'NotDeskCode.exe'))
+    assert.notEqual(spawnSync('python3', [script, path]).status, 0)
+    writeFileSync(path, installer('com.deskcode.classicpreview'))
     assert.notEqual(spawnSync('python3', [script, path]).status, 0)
     writeFileSync(path, Buffer.from('bad NSIS'))
     assert.notEqual(spawnSync('python3', [script, path]).status, 0)

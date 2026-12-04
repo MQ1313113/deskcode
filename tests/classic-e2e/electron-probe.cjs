@@ -19,6 +19,10 @@ ipcMain.handle=(channel,listener)=>originalHandle(channel,async function(e,...ar
 const picks=[path.join(run,'work','project-a'),path.join(run,'work','project-b')];
 dialog.showOpenDialog=async(...args)=>{const o=args.find(a=>a?.properties)||{};assert.equal(o.title,'选择项目文件夹','仅测试替代明确选项目的原生对话框');assert.ok(picks.length);const selected=picks.shift();event('测试目录选择边界',{selected});return{canceled:false,filePaths:[selected]}};
 dialog.showMessageBox=async(...args)=>{const o=args.find(a=>a?.buttons)||{};event('系统询问',{title:o.title,buttons:o.buttons});return{response:o.cancelId??0}};
+// showErrorBox is synchronous and may block the JS watchdog. Record its real
+// arguments before delegating; never suppress a product startup failure.
+const originalShowErrorBox=dialog.showErrorBox.bind(dialog);
+dialog.showErrorBox=(title,content)=>{event('原生错误对话框',{title,content});save(restart?'restart-native-error':'native-error',{title,content,phase});return originalShowErrorBox(title,content)};
 for(const name of ['openExternal','openPath','showItemInFolder'])shell[name]=async(...args)=>{event('已阻止系统外部打开',{name,args});return name==='openPath'?'':undefined};
 const watchdog=setTimeout(()=>finish(new Error('测试总超时：135 秒')),135000);
 async function finish(error){if(done)return;done=true;clearTimeout(watchdog);

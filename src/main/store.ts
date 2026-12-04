@@ -5,7 +5,9 @@ import { randomUUID } from 'node:crypto'
 import { DEFAULT_PREFS, DEFAULT_SETTINGS, type AppNotification, type OrganizeBatch, type OutputFile, type ProjectPrefs, type Settings, type TaskMeta } from '@shared/types'
 import { normalize } from '@shared/files'
 import { isClassicImportedTask, type ClassicImportedTaskMeta } from '@shared/classicDirectoryImport'
+import { prepareStableMigration, StableMigrationError } from './stableMigration'
 
+let stableBackupDirectory: string | undefined
 function dataDir(): string {
   const dir = join(app.getPath('userData'), 'data')
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
@@ -18,6 +20,7 @@ class JsonFile<T> {
   private value: T
   readFault = false
   get data(): T {
+    if (this.readFault) throw new Error('原索引读取失败，已停止访问和写入；请保留本地备份后检查数据目录。')
     if (classicImportRecoveryFault && ['tasks.json', 'projects.json'].includes(this.name)) throw new Error(classicImportRecoveryFault)
     return this.value
   }
@@ -30,13 +33,14 @@ class JsonFile<T> {
     const file = this.path()
     try {
       if (existsSync(file)) {
+        checkClassicImportDataPath(); checkClassicImportFile(file)
         const raw = JSON.parse(readFileSync(file, 'utf8'))
         if (Array.isArray(defaults) ? !Array.isArray(raw) : !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('JSON 索引形状无效')
         this.data = Array.isArray(defaults) ? (raw as T) : ({ ...defaults, ...raw } as T)
       }
     } catch (e) {
       this.readFault = true
-      console.error('[store] 读取失败', name, e)
+      throw new StableMigrationError('STORE_READ_FAILED', app.getPath('userData'), stableBackupDirectory)
     }
   }
   path() {
@@ -52,14 +56,14 @@ class JsonFile<T> {
     writeClassicImportJson(this.path(), this.data)
   }
   save(immediate = false) {
+    if (this.readFault || !storeReady) return
     if (classicImportRecoveryFault && ['tasks.json', 'projects.json'].includes(this.name)) return
     if (this.timer) clearTimeout(this.timer)
     const write = () => {
       this.timer = null
+      if (this.readFault || !storeReady) return
       try {
-        const tmp = this.path() + '.tmp'
-        writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8')
-        renameSync(tmp, this.path())
+        writeClassicImportJson(this.path(), this.data)
       } catch (e) {
         console.error('[store] 写入失败', this.name, e)
       }
@@ -110,8 +114,12 @@ let projectsFile: JsonFile<ProjectsData>
 let notifFile: JsonFile<AppNotification[]>
 let organizeFile: JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>
 let outputsFile: JsonFile<Record<string, OutputFile[]>>
+let storeReady = false
 
 export function initStore() {
+  storeReady = false
+  for (const file of [settingsFile, tasksFile, projectsFile, notifFile, organizeFile, outputsFile]) file?.cancelPending()
+  stableBackupDirectory = prepareStableMigration(app.getPath('userData')).backupDirectory
   classicImportRecoveryFault = ''
   recoverClassicDirectoryImport()
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
@@ -120,9 +128,11 @@ export function initStore() {
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
   organizeFile = new JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>('organize.json', { batches: [], dismissed: '' })
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
+  storeReady = true
 }
 
 export function flushStore() {
+  if (!storeReady) return
   settingsFile?.save(true)
   tasksFile?.save(true)
   projectsFile?.save(true)

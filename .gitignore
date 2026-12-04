@@ -6,3 +6,5 @@ release
 .DS_Store
 .cache
 .runtime
+__pycache__/
+*.py[cod]

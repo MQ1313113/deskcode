@@ -8,7 +8,7 @@ import plistlib
 import sys
 from classic_macho import bundle_binary, verify_file
 app = Path(sys.argv[1]).resolve()
-assert app.name == 'DeskCodeClassicPreview.app'
+assert app.name == 'DeskCode.app'
 reports = []
 for current, dirs, names in os.walk(app, followlinks=False):
     dirs[:] = [n for n in dirs if not (Path(current) / n).is_symlink()]

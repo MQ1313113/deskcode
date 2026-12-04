@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { PRODUCT } from './classic-packaging-tools.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const app = resolve(process.argv[2] || '')
-assert(app.endsWith(`/${PRODUCT}.app`), '只能检查经典预览 app')
+assert(app.endsWith(`/${PRODUCT}.app`), '只能检查正式 DeskCode.app')
 const reportFile = process.argv.find(a => a.startsWith('--report='))?.slice(9)
 const files = [], seals = []
 const run = (bin, args) => execFileSync(bin, args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })

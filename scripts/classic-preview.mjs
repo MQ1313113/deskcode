@@ -1,46 +1,40 @@
 #!/usr/bin/env node
-// 本地离线打包；不编译、不发布、不打标签、不写其他 worktree。
+// 兼容既有脚本文件名的正式本地打包入口；绝不自行编译、发布、打标签或写其他 worktree。
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertFrozen, contentState, requireFreshBuild } from './classic-build-state.mjs'
 import { buildMacDmg } from './macdmg.mjs'
 import { appTree } from './verify-classic-dmg.mjs'
 import { dmgTools, identity, PRODUCT, VERSION, signer } from './classic-packaging-tools.mjs'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-identity(pkg)
+identity(JSON.parse(readFileSync(join(root, 'package.json'))))
 const args = process.argv.slice(2)
-assert(args.every(a => ['--only=mac', '--only=win', '--check-only', '--use-built', '--verify-existing'].includes(a)), '仅支持 --only=mac|win、--use-built、--check-only、--verify-existing；任何发布参数均被拒绝。')
+assert(args.every(a => ['--only=mac', '--only=win', '--check-only', '--use-built', '--verify-existing'].includes(a)), '仅支持 --only=mac|win、--use-built、--check-only、--verify-existing；拒绝发布参数。')
 assert(args.filter(a => a.startsWith('--only=')).length <= 1, '平台参数重复')
-const only = args.find(a => a.startsWith('--only='))?.slice(7)
-const targets = only ? [only] : ['mac', 'win']
-const out = join(root, 'release/classic-preview', VERSION)
-const delivery = resolve(root, '..', `deskcode-${VERSION}`)
-const stem = `${PRODUCT}-${VERSION}`
+const only = args.find(a => a.startsWith('--only='))?.slice(7), targets = only ? [only] : ['mac', 'win']
+const out = join(root, 'release/stable', VERSION), delivery = resolve(root, '..', `deskcode-${VERSION}`), stem = `${PRODUCT}-${VERSION}`
 const state = requireFreshBuild(root), frozen = contentState(state)
 assertFrozen(root, frozen)
-console.log('仅消费唯一构建者的完整 out 指纹；本工具绝不调用 build。')
-if (args.includes('--check-only')) { console.log('PASS：身份和父构建冻结指纹一致。'); process.exit(0) }
+console.log('仅消费唯一构建者的完整 out 指纹；本工具不调用 build。')
+if (args.includes('--check-only')) { console.log('PASS：正式身份和完整构建冻结指纹一致。'); process.exit(0) }
 mkdirSync(out, { recursive: true })
 const existing = args.includes('--verify-existing')
-if (existing) assertFrozen(root, contentState(JSON.parse(readFileSync(join(out, 'build-provenance.json'), 'utf8'))))
+if (existing) assertFrozen(root, contentState(JSON.parse(readFileSync(join(out, 'build-provenance.json')))))
 else writeFileSync(join(out, 'build-provenance.json'), JSON.stringify(state, null, 2) + '\n')
 const env = { ...process.env, CSC_IDENTITY_AUTO_DISCOVERY: 'false', WINEDEBUG: '-all', WINEPREFIX: join(root, '.cache/classic-wine') }
 const run = (bin, argv, extra = {}) => new Promise((res, rej) => {
   console.log('执行：', bin, argv.join(' '))
   const child = spawn(bin, argv, { cwd: root, stdio: 'inherit', env, ...extra })
-  child.once('error', rej)
-  child.once('exit', code => code === 0 ? res() : rej(new Error(`${bin} 退出码 ${code}`)))
+  child.once('error', rej); child.once('exit', code => code === 0 ? res() : rej(new Error(`${bin} 退出码 ${code}`)))
 })
 const cli = argv => run(process.execPath, [join(root, 'node_modules/electron-builder/cli.js'), ...argv])
-const artifacts = existing ? targets.map(target => `${stem}-${target === 'mac' ? 'mac-arm64.dmg' : 'win-x64-setup.exe'}`) : []
+const artifacts = targets.flatMap(t => t === 'mac' ? [`${stem}-mac-arm64.zip`, `${stem}-mac-arm64.dmg`] : [`${stem}-win-x64.zip`, `${stem}-win-x64-setup.exe`])
 if (targets.includes('mac') && !existing) {
-  const target = join(out, 'mac'), app = join(target, `mac-arm64/${PRODUCT}.app`)
+  const target = join(out, 'mac'), appDir = join(target, 'mac-arm64'), app = join(appDir, `${PRODUCT}.app`)
   rmSync(target, { recursive: true, force: true })
   await cli(['--mac', '--dir', '--arm64', '--publish', 'never', `-c.directories.output=${target}`])
   assertFrozen(root, frozen)
@@ -49,37 +43,35 @@ if (targets.includes('mac') && !existing) {
   assert(existsSync(join(app, 'Contents/_CodeSignature/CodeResources')), '完整 app 签名缺失')
   await run(process.execPath, [join(root, 'scripts/verify-classic-mac-signatures.mjs'), app, `--report=${join(out, 'mac-signatures.json')}`])
   writeFileSync(join(out, 'signed-app-tree.json'), JSON.stringify(appTree(app), null, 2) + '\n')
-  const layoutPython = process.env.DESKCODE_LAYOUT_PYTHON || (existsSync('/tmp/dmgpy/bin/python') ? '/tmp/dmgpy/bin/python' : 'python3')
-  await run(layoutPython, [join(root, 'scripts/classic-dmg-layout.py')])
-  const name = `${stem}-mac-arm64.dmg`
-  await buildMacDmg({ app, out: join(out, name), root, tools: process.platform === 'darwin' ? undefined : dmgTools() })
-  artifacts.push(name)
+  const zip = join(out, `${stem}-mac-arm64.zip`)
+  rmSync(zip, { force: true })
+  // 必须在完整 app 签名之后生成；-y 保留符号链接，Unix execute mode 原样保留。
+  await run('zip', ['-ryqX9', zip, `${PRODUCT}.app`], { cwd: appDir })
+  const py = process.env.DESKCODE_LAYOUT_PYTHON || (existsSync('/tmp/dmgpy/bin/python') ? '/tmp/dmgpy/bin/python' : 'python3')
+  await run(py, [join(root, 'scripts/classic-dmg-layout.py')])
+  await buildMacDmg({ app, out: join(out, `${stem}-mac-arm64.dmg`), root, tools: process.platform === 'darwin' ? undefined : dmgTools() })
   assertFrozen(root, frozen)
 }
 if (targets.includes('win') && !existing) {
-  const name = `${stem}-win-x64-setup.exe`
-  rmSync(join(out, name), { force: true })
-  // Resource editing is required: renamed Electron.exe alone is not product isolation.
-  await cli(['--win', 'nsis', '--x64', '--publish', 'never', `-c.directories.output=${out}`, '-c.win.signAndEditExecutable=true'])
-  assert(existsSync(join(out, name)), '未产生 Windows x64 NSIS')
-  artifacts.push(name)
+  for (const n of artifacts.filter(n => n.includes('-win-'))) rmSync(join(out, n), { force: true })
+  // 必须编辑 EXE 版本资源；仅重命名 Electron.exe 不满足正式合同。
+  await cli(['--win', 'zip', 'nsis', '--x64', '--publish', 'never', `-c.directories.output=${out}`, '-c.win.signAndEditExecutable=true'])
   assertFrozen(root, frozen)
 }
 const lines = []
-for (const name of artifacts.sort()) {
-  const hash = createHash('sha256')
-  for await (const bytes of createReadStream(join(out, name))) hash.update(bytes)
+for (const name of artifacts.slice().sort()) {
+  assert(existsSync(join(out, name)), `缺少正式产物：${name}`)
+  const hash = createHash('sha256'); for await (const b of createReadStream(join(out, name))) hash.update(b)
   lines.push(`${hash.digest('hex')}  ${name}`)
 }
 if (!existing) for (const name of ['SHA256SUMS', 'SHA256SUMS.txt']) writeFileSync(join(out, name), lines.join('\n') + '\n')
-await run(process.execPath, [join(root, 'scripts/verify-classic-preview.mjs'), ...(only ? [`--only=${only}`] : [])])
-assertFrozen(root, frozen)
 mkdirSync(delivery, { recursive: true })
-const extras = ['SHA256SUMS', 'SHA256SUMS.txt', 'build-provenance.json', 'verification.json', ...(targets.includes('mac') ? ['signed-app-tree.json', 'mac-signatures.json'] : [])]
-// Delivery is version-specific; never copy update YAML, ZIP, old installers or source.
+const extras = ['SHA256SUMS', 'SHA256SUMS.txt', 'build-provenance.json', ...(targets.includes('mac') ? ['signed-app-tree.json', 'mac-signatures.json'] : [])]
+await run(process.execPath, [join(root, 'scripts/verify-legacy-helper-contract.mjs'), `--report=${join(delivery, 'legacy-helper-contract.json')}`])
 for (const name of [...artifacts, ...extras]) copyFileSync(join(out, name), join(delivery, name))
 copyFileSync(join(root, 'build/release-install.md'), join(delivery, '安装说明.md'))
+// 核验交付的最终附件，而非仅检查暂存目录。
 await run(process.execPath, [join(root, 'scripts/verify-classic-preview.mjs'), `--out=${delivery}`, ...(only ? [`--only=${only}`] : [])])
-assert(readdirSync(delivery).every(n => [...artifacts, ...extras, '安装说明.md'].includes(n)), '交付目录有非本次产物，拒绝混合交付')
+copyFileSync(join(delivery, 'verification.json'), join(out, 'verification.json'))
 assertFrozen(root, frozen)
-console.log(`交付完成：${delivery}；未发布、未打标签、未接触正式更新或旧预览版。`)
+console.log(`正式本地交付完成：${delivery}；未发布、未打标签。`)

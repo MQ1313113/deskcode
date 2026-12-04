@@ -10,7 +10,7 @@ import * as engine from './engine'
 import { ClassicDirectoryImport } from './classicDirectoryImport'
 import { ensureClassicWorkspace } from './classicWorkspace'
 import { initNotify, refreshBadge, setActiveTask } from './notify'
-import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './classicUpdates'
+import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, shutdownUpdater, skipVersion } from './updater'
 import { cancelLogin, checkEnv, installClaude, installGit, openInTerminal, startLogin } from './env'
 import { findClaude, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
 import * as files from './files'
@@ -25,10 +25,12 @@ import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } 
 import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, MemScope, MemoryMode, PermissionDecision, PermissionMode, ProjectInfo, ProjectPrefs, SearchQuery, Settings, ShareTarget, TaskSetup, UpdateInstallResult, UpdateState } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
-app.setName('DeskCodeClassicPreview')
+// v0.3.7 正式包 productName / Electron app name 均为 DeskCode（大小写不可改）。
+// 正式版沿用同一 userData，绝不读取或迁入 DeskCodeClassicPreview。
+app.setName('DeskCode')
 if (!app.isPackaged && process.env.DESKCODE_USERDATA) app.setPath('userData', process.env.DESKCODE_USERDATA)
-else if (app.isPackaged || !app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData', join(app.getPath('appData'), 'DeskCodeClassicPreview'))
-if (process.platform === 'win32') app.setAppUserModelId('com.deskcode.classicpreview')
+else if (app.isPackaged || !app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData', join(app.getPath('appData'), 'DeskCode'))
+if (process.platform === 'win32') app.setAppUserModelId('com.deskcode.app')
 const rendererFile = join(__dirname, '../renderer/index.html')
 const expectedPage = pathToFileURL(rendererFile).href
 files.registerFileScheme()
@@ -56,7 +58,7 @@ function createWindow() {
     minWidth: 980,
     minHeight: 620,
     show: false,
-    title: 'DeskCode · 经典预览版',
+    title: 'DeskCode',
     ...(hasIcon && !isMac ? { icon: iconPath } : {}),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#161618' : '#ffffff',
     ...(isMac
@@ -689,7 +691,7 @@ async function confirmExit(kind: ExitKind): Promise<ServiceQuitMode | null> {
   // 询问运行任务 / 服务期间可能新出现审批；不能被前一次许可永久放行。
   if (!await approvePending()) return null
   // 停止服务可能等待数秒，期间任务仍可发起审批；同样属于本次退出许可范围。
-  if (mode === 'stop' && !(kind === 'update' && process.env.DESKCODE_UPDATE_DRYRUN)) {
+  if (mode === 'stop' && !(kind === 'update' && !app.isPackaged && process.env.DESKCODE_UPDATE_DRYRUN)) {
     await stopServicesForQuit()
     if (!await approvePending()) return null
   }
@@ -730,7 +732,7 @@ function requestExit(kind: ExitKind): Promise<UpdateInstallResult> {
       const mode = await confirmExit(kind)
       if (!mode) return { ok: false, canceled: true }
       // dry-run 仍走完整询问与 helper 流程，但不停止 / 脱离用户服务或退出应用。
-      const dryRun = kind === 'update' && !!process.env.DESKCODE_UPDATE_DRYRUN
+      const dryRun = kind === 'update' && !app.isPackaged && !!process.env.DESKCODE_UPDATE_DRYRUN
       if (kind === 'update') {
         const result = await installUpdate()
         if (!result.ok) throw new Error(result.error || '更新程序启动失败。')
@@ -774,6 +776,7 @@ if (!gotLock) {
   })
 
   app.whenReady().then(async () => {
+    // 数据代理在此入口先完成备份 / 迁移；抛错时绝不能继续写入模块或显示主窗口。
     store.initStore()
     nativeTheme.themeSource = store.getSettings().theme
     files.installFileProtocol()
@@ -811,6 +814,17 @@ if (!gotLock) {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
       else win?.show()
     })
+  }).catch((error: unknown) => {
+    // 迁移错误已由数据模块脱敏；其它启动异常不展示可能含凭据的原始内容。
+    const detail = error instanceof Error && error.name === 'StableMigrationError'
+      ? error.message
+      : '启动安全检查失败。未继续打开工作台；请保留原数据与备份后重试。'
+    try {
+      dialog.showErrorBox('DeskCode 无法安全启动', detail)
+    } finally {
+      // app.exit 不走 before-quit，避免失败启动触发 store / services / oplog 收尾写入。
+      app.exit(1)
+    }
   })
 
   app.on('window-all-closed', () => {
@@ -827,7 +841,7 @@ if (!gotLock) {
     // 关窗口后 window-all-closed 还会再触发一次 app.quit()，收尾只做一次
     if (quitDone) return
     quitDone = true
-    for (const cleanup of [() => oplog('system', 'app.quit'), () => engine.shutdownAll(), () => services.flushServices(), () => store.flushStore()]) {
+    for (const cleanup of [() => oplog('system', 'app.quit'), () => shutdownUpdater(), () => engine.shutdownAll(), () => services.flushServices(), () => store.flushStore()]) {
       try { cleanup() } catch (error) { console.error('[quit] 收尾失败', error) }
     }
   })

@@ -1,0 +1,30 @@
+{
+  "passed": true,
+  "oldUserIndex": 0,
+  "oldAssistantIndex": 1,
+  "newUserIndex": 2,
+  "oldTranscriptSha256": "dc9d6cd9748509c6d043f685e2f1ea923ca931fee0599671315fbaddeb64cfaf",
+  "说明": "回环网关实际接收旧问题、旧回答、新问题。索引按请求正文顺序计数。",
+  "旧版源码": {
+    "tag": "v0.3.7",
+    "commit": "c589edd0dde19c4f9ce3841f7bb85c8b64956862",
+    "sources": {
+      "src/main/store.ts": "2a317e4d9ad6a64f86a154e734e01282f6302fdca30d2d6440bbd91c09b9cc3e",
+      "src/shared/types.ts": "35dfd731992f892a9eda80a5a2ecc9999e7bfdb2895361a0b1a6a88ed5e2db61",
+      "src/shared/files.ts": "0c288a78d8af55f82b7211ddb6654077a08eddb66d09f69511dc9ab0de3e160f"
+    },
+    "transform": "Node stripTypeScriptTypes and import/export-only CommonJS syntax conversion; implementation unchanged"
+  },
+  "桌面检查": {
+    "仅回环 namespace 且真实 HOME 隐藏": true,
+    "真实旧任务 UUID/cwd 及原始问题回答界面可见": true,
+    "网关实际收到按序完整旧问答和跟进，不仅 UI 或 UUID": true,
+    "旧任务发送和信任确认均为可信可见交互且未创建新任务": true
+  },
+  "重新打开": {
+    "仅回环 namespace 且真实 HOME 隐藏": true,
+    "真实旧任务 UUID/cwd 及原始问题回答界面可见": true,
+    "独立第二 Electron 进程保留新旧历史且未多建任务或请求模型": true
+  },
+  "产品指纹未变": true
+}

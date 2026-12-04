@@ -229,7 +229,7 @@ export async function listTasks(): Promise<TaskListItem[]> {
       updatedAt: Math.max(s.lastModified, meta?.updatedAt ?? 0),
       permissionMode: meta?.permissionMode ?? defaults.defaultPermissionMode,
       model: meta?.model ?? '',
-      source: 'desk',
+      source: meta?.source ?? 'desk',
       gitBranch: s.gitBranch,
       unread: meta?.unread ?? false,
       lastError: meta?.lastError,
@@ -523,6 +523,9 @@ export async function sendMessage(taskId: string, text: string, images: ImageAtt
       owned = registerDeskSession({ taskId, cwd: initialMeta.cwd, title: initialMeta.title, createdAt: initialMeta.createdAt })
     }
     if (!owned) throw new Error('没有找到本版本 DeskCode 登记的任务，不能续聊其它终端会话')
+    if (owned.legacy?.origin === 'classic-0.3' && !owned.legacy.resumable && !owned.resumeSessionId) {
+      throw new Error(`旧任务索引与可验证的对话已保留，但没有完整、唯一且目录匹配的 CLI 会话证据（${owned.legacy.reason}），不会当作新任务覆盖或假装续聊。请保留原始记录，或在此项目明确新建任务。`)
+    }
     const files = sanitizeFiles(rawFiles)
     let rt = runtimes.get(taskId)
     const meta = getTaskMeta(taskId)
@@ -1483,8 +1486,19 @@ export async function deleteTask(taskId: string) {
 
 export async function loadHistory(taskId: string): Promise<any[]> {
   if (!getDeskSessionInfo(taskId) && isClassicImportedTask(getTaskMeta(taskId))) return []
-  assertOwned(taskId)
-  return getDeskSessionMessages(taskId)
+  const owned = assertOwned(taskId)
+  const messages = getDeskSessionMessages(taskId)
+  if (!owned.legacy) return messages
+  const boundary = owned.legacy
+  const unavailable = ['transcript-too-large', 'transcript-budget-exhausted'].includes(boundary.reason)
+    ? '旧历史超过本地安全读取预算，本次没有完整复制；原始 CLI 文件未改动'
+    : '旧历史缺失、未完整落盘、目录不匹配或候选不唯一'
+  const explanation = boundary.origin === 'workbench-0.4'
+    ? '版本升级保留说明：此任务来自 0.4.0 普通终端工作台，已保留名称、工作目录及所属项目。旧终端滚屏、输入和运行中的 shell 未写入磁盘，不能恢复或当作 CLI 对话续聊。这里发送第一条消息会创建新的经典对话，不会重启旧终端或补发旧命令。'
+    : boundary.resumable
+      ? '版本升级保留说明：已按本应用登记的任务 ID 和目录验证并保留旧对话主链。只有本机 CLI 仍能恢复该 ID、原工作目录可用并重新获准时才能续聊；查看历史不启动 CLI。未落盘的流式片段、旧审批和运行中的工具不会恢复。'
+      : `版本升级保留说明：旧任务索引、项目归属和可验证的完整消息已保留；${unavailable}（${boundary.reason}）。这不表示旧任务原本没有对话。为避免错接或覆盖，已禁止直接续聊；可在原项目明确新建任务。`
+  return [{ type: 'deskcode_error', uuid: `migration-${taskId}`, error: explanation, timestamp: new Date(owned.createdAt).toISOString() }, ...messages]
 }
 
 export function projectName(cwd: string) {

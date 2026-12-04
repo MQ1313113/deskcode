@@ -33,7 +33,7 @@ export async function checkEnv(): Promise<EnvReport> {
   invalidateClaudeCache()
   const items: EnvCheckItem[] = []
   const supported = isMac || isWin || process.platform === 'linux'
-  items.push({ id: 'system', title: '操作系统', status: supported ? 'ok' : 'warn', detail: `${process.platform} · ${process.arch} · 经典预览版`, fixable: false, required: false })
+  items.push({ id: 'system', title: '操作系统', status: supported ? 'ok' : 'warn', detail: `${process.platform} · ${process.arch} · 本应用`, fixable: false, required: false })
   const loc = await findClaude()
   items.push({ id: 'claude', title: 'Claude Code 引擎', status: loc ? 'ok' : 'missing', detail: loc ? `v${loc.version} · ${loc.source === 'custom' ? '明确指定路径' : '本机已安装'} · ${loc.path}` : '未找到已验证的本机 Claude Code。可在设置中指定真实程序绝对路径；不支持终端别名、项目脚本或 SDK 内置回退。', fixable: !loc, fixLabel: '安装指南', required: true })
   if (loc) {
@@ -47,7 +47,7 @@ export async function checkEnv(): Promise<EnvReport> {
 }
 /** Legacy API, explicit user action only. Does not execute downloaded code or package managers. */
 export async function installClaude(log: LogFn): Promise<boolean> {
-  log({ stepId: 'claude', stream: 'info', text: '经典预览版不执行远程安装脚本。请按官方指南手动安装本机 Claude Code，然后点击重新检测。' })
+  log({ stepId: 'claude', stream: 'info', text: '本应用不执行远程安装脚本。请按官方指南手动安装本机 Claude Code，然后点击重新检测。' })
   await shell.openExternal('https://code.claude.com/docs/en/setup')
   return false
 }

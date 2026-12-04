@@ -1,4 +1,4 @@
 #!/bin/sh
-# 经典预览版不允许从 releases/latest 在线替换正式应用。
-printf '%s\n' '本分支在线安装脚本已停用。请校验并手动安装 DeskCodeClassicPreview 专用 DMG，不得覆盖 DeskCode 或 DeskCodePreview。' >&2
+# 正式版本仅交付本地附件，在线安装与外部发布入口保持停用。
+printf '%s\n' '在线安装入口已停用。请先校验 SHA256SUMS.txt，再使用正式 DeskCode 的 DMG 拖拽安装或完整签名 ZIP；详情见随附件提供的中文安装说明。' >&2
 exit 2

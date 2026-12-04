@@ -71,10 +71,10 @@ export function verifyDmg({ image, expectedTree, inspect }) {
       assert(count > 0 || path !== '/', 'HFS 根目录为空或无法解析')
     }
     list('/')
-    const app = 'DeskCodeClassicPreview.app'
+    const app = 'DeskCode.app'
     assert.deepEqual(Object.keys(metadata).filter(n => n === app || n.startsWith(app + '/')).sort(), Object.keys(expectedTree).sort(), 'DMG app 文件树不等于已签名 app')
     const top = Object.keys(metadata).filter(n => !n.includes('/')).sort()
-    assert.deepEqual(top, ['.DS_Store', '.VolumeIcon.icns', 'Applications', app].sort(), 'DMG 根目录不是预期的独立预览布局')
+    assert.deepEqual(top, ['.DS_Store', '.VolumeIcon.icns', 'Applications', app].sort(), 'DMG 根目录不是预期的正式应用布局')
     assert.equal(metadata.Applications.type, 'link', 'Applications 不是符号链接')
     for (const [name, expected] of Object.entries(expectedTree)) {
       const actual = metadata[name]
@@ -89,7 +89,7 @@ export function verifyDmg({ image, expectedTree, inspect }) {
     assert.equal(readlinkSync(join(extracted, 'Applications')), '/Applications', 'Applications 链接目标错误')
     const actualTree = appTree(join(extracted, app))
     assert.deepEqual(actualTree, expectedTree, '最终 DMG 解码的文件字节/链接/权限与已签名 app 不一致')
-    assert.deepEqual(readFileSync(join(extracted, '.DS_Store')), readFileSync(join(root, '.cache/classic-dmg/DS_Store')), 'DMG Finder 布局不是预览版素材')
+    assert.deepEqual(readFileSync(join(extracted, '.DS_Store')), readFileSync(join(root, '.cache/classic-dmg/DS_Store')), 'DMG Finder 布局不是本次正式布局')
     assert.deepEqual(readFileSync(join(extracted, '.VolumeIcon.icns')), readFileSync(join(extracted, app, 'Contents/Resources/icon.icns')), 'DMG 卷图标与应用图标不符')
     for (const [name, entry] of Object.entries(actualTree)) {
       if (entry.type === 'link') {

@@ -4,7 +4,7 @@ import { createDeskHistory, type DeskHistory } from './classicHistoryStore'
 export { createDeskHistory, DeskHistoryError, redactDeskHistoryText } from './classicHistoryStore'
 export type { DeskHistory, DeskSessionInfo, RegisterDeskSessionInput } from './classicHistoryStore'
 let history: DeskHistory | undefined
-/** Call after setting the classic-preview app identity/userData; never migrate the original profile. */
+/** Select the final app identity/userData and complete store's backup/migration guard first. */
 export function initDeskHistory(profileDirectory: string): void { history = createDeskHistory(profileDirectory) }
 const current = () => history ??= createDeskHistory(app.getPath('userData'))
 export const registerDeskSession: DeskHistory['registerDeskSession'] = (...args) => current().registerDeskSession(...args)

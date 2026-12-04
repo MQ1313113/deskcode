@@ -2,6 +2,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, normalize } from 'node:path'
 
+export interface LegacySessionBoundary {
+  origin: 'classic-0.3' | 'workbench-0.4'
+  resumable: boolean
+  reason: string
+}
 export interface DeskSessionInfo {
   sessionId: string
   cwd: string
@@ -13,6 +18,8 @@ export interface DeskSessionInfo {
   gitBranch?: string
   resumeSessionId?: string
   messageCount: number
+  /** A preserved reference is not proof that the current CLI can restore it. */
+  legacy?: LegacySessionBoundary
 }
 export interface RegisterDeskSessionInput { taskId: string; cwd: string; title?: string; createdAt?: number; gitBranch?: string }
 interface RecordData { info: DeskSessionInfo; deleted: boolean; messages: any[]; keys: string[] }
@@ -63,6 +70,7 @@ function validData(data: any): data is RecordData {
   return plain(data) && plain(info) && idOK(info.sessionId) && cwdOK(info.cwd) && timeOK(info.createdAt) && timeOK(info.lastModified)
     && ['customTitle', 'firstPrompt', 'summary'].every((k) => typeof info[k] === 'string')
     && (info.resumeSessionId === undefined || idOK(info.resumeSessionId)) && typeof data.deleted === 'boolean'
+    && (info.legacy === undefined || (plain(info.legacy) && ['classic-0.3', 'workbench-0.4'].includes(info.legacy.origin) && typeof info.legacy.resumable === 'boolean' && typeof info.legacy.reason === 'string'))
     && Array.isArray(data.messages) && Array.isArray(data.keys) && data.messages.length === data.keys.length
     && data.keys.every((key: unknown) => typeof key === 'string') && info.messageCount === data.messages.length
     && data.messages.every((m: any) => plain(m) && conversationTypes.has(m.type) && (['result', 'deskcode_error'].includes(m.type) || plain(m.message)) && idOK(m.uuid))
@@ -183,8 +191,14 @@ export function createDeskHistory(profileDirectory: string) {
   function appendDeskSessionMessage(id: string, cwd: string, raw: unknown): boolean {
     const record = owned(id, cwd)
     if (!record) return false
+    if (!appendToRecord(record.data, raw)) return false
+    write(id, record.data, record.checksum)
+    return true
+  }
+  function appendToRecord(data: RecordData, raw: unknown, seen?: Set<string>): boolean {
     if (!plain(raw) || !conversationTypes.has(raw.type) || raw.isSidechain || raw.isMeta || raw.isCompactSummary) return false
-    const info = record.data.info
+    const info = data.info
+    const id = info.sessionId
     if (raw.session_id !== undefined && raw.session_id !== id && raw.session_id !== info.resumeSessionId) return false
     if (raw.taskId !== undefined && raw.taskId !== id) return false
     if (raw.cwd !== undefined && canonicalCwd(raw.cwd) !== info.cwd) return false
@@ -200,7 +214,8 @@ export function createDeskHistory(profileDirectory: string) {
     const clean = sanitize(payload)
     const suppliedId = idOK(raw.uuid) ? raw.uuid : idOK(raw.message?.id) ? raw.message.id : undefined
     const key = suppliedId ? `id:${raw.type}:${suppliedId}` : `body:${digest(JSON.stringify({ type: raw.type, ...clean }))}`
-    if (record.data.keys.includes(key)) return false
+    if (seen ? seen.has(key) : data.keys.includes(key)) return false
+    seen?.add(key)
     const uuid = suppliedId || digest(`${id}:${key}`)
     const saved: any = { type: raw.type, uuid, session_id: id, ...clean, timestamp: typeof raw.timestamp === 'string' && Number.isFinite(Date.parse(raw.timestamp)) ? raw.timestamp : new Date().toISOString() }
     if (raw.parent_tool_use_id === null || idOK(raw.parent_tool_use_id)) saved.parent_tool_use_id = raw.parent_tool_use_id
@@ -210,14 +225,26 @@ export function createDeskHistory(profileDirectory: string) {
       if (suppliedId) saved.message.id = suppliedId
     }
     if (raw.type === 'user' && raw.tool_use_result !== undefined) saved.tool_use_result = sanitize(raw.tool_use_result)
-    record.data.messages.push(saved); record.data.keys.push(key)
-    info.messageCount = record.data.messages.length
+    data.messages.push(saved); data.keys.push(key)
+    info.messageCount = data.messages.length
     info.lastModified = Math.max(Date.now(), info.lastModified)
     const text = textOf(saved).replace(/\s+/g, ' ').trim()
     if (saved.type === 'user' && !info.firstPrompt && text) info.firstPrompt = text.slice(0, 500)
     if (saved.type === 'assistant' && text) info.summary = text.slice(0, 500)
-    write(id, record.data, record.checksum)
     return true
+  }
+  /** Migration-only, one durable write, never overwrites an existing record/tombstone. */
+  function importLegacyDeskSession(input: RegisterDeskSessionInput, messages: unknown[], boundary: LegacySessionBoundary, updatedAt?: number): void {
+    if (read(input.taskId)) return
+    const at = input.createdAt ?? 0
+    if (!timeOK(at) || (updatedAt !== undefined && !timeOK(updatedAt))) throw new DeskHistoryError('INVALID_TIME')
+    const info: DeskSessionInfo = { sessionId: input.taskId, cwd: canonicalCwd(input.cwd), createdAt: at, lastModified: updatedAt ?? at, customTitle: redactDeskHistoryText(input.title || ''), firstPrompt: '', summary: '', messageCount: 0, legacy: boundary }
+    if (boundary.resumable) info.resumeSessionId = input.taskId
+    const data: RecordData = { info, deleted: false, messages: [], keys: [] }
+    const seen = new Set<string>()
+    for (const message of messages) if (!appendToRecord(data, message, seen)) throw new DeskHistoryError('INVALID_LEGACY_MESSAGE')
+    info.lastModified = updatedAt ?? at
+    write(input.taskId, data)
   }
   function renameDeskSession(id: string, title: string): boolean {
     const record = owned(id)
@@ -249,6 +276,6 @@ export function createDeskHistory(profileDirectory: string) {
     write(id, record.data, record.checksum); return true
   }
   function getDeskHistoryWarnings() { return [...warnings].map(([record, code]) => ({ record, code })) }
-  return { registerDeskSession, listDeskSessions, getDeskSessionInfo, getDeskSessionMessages, appendDeskSessionMessage, renameDeskSession, deleteDeskSession, setDeskSessionResumeId, relocateDeskSession, getDeskHistoryWarnings }
+  return { registerDeskSession, listDeskSessions, getDeskSessionInfo, getDeskSessionMessages, appendDeskSessionMessage, importLegacyDeskSession, renameDeskSession, deleteDeskSession, setDeskSessionResumeId, relocateDeskSession, getDeskHistoryWarnings }
 }
 export type DeskHistory = ReturnType<typeof createDeskHistory>

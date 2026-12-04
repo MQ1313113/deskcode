@@ -3,23 +3,28 @@ import { createHash } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensureDmgTools } from './macdmg.mjs'
-export const PRODUCT = 'DeskCodeClassicPreview'
-export const VERSION = '0.4.2-preview.1'
-export const APP_ID = 'com.deskcode.classicpreview'
-export const NSIS_GUID = '8fb7ca35-cbe3-4e1b-97ad-13c5eb8ef421'
+export const PRODUCT = 'DeskCode'
+export const VERSION = '0.4.2'
+export const APP_ID = 'com.deskcode.app'
+export const NSIS_GUID = '449b313d-1c20-4c5e-8cdd-2c697cb3c01e'
 export const REFERENCE_CACHE = '/home/ubuntu/deskcode/.cache'
 export function identity(pkg) {
-  assert.equal(pkg.name, 'deskcode-classic-preview')
+  assert.equal(pkg.name, 'deskcode')
   assert.equal(pkg.version, VERSION)
   assert.equal(pkg.productName, PRODUCT)
   assert.equal(pkg.build.appId, APP_ID)
   assert.equal(pkg.build.productName, PRODUCT)
   assert.equal(pkg.build.executableName, PRODUCT)
-  assert.equal(pkg.build.mac.bundleVersion, '402.1')
+  assert.equal(pkg.build.mac.bundleVersion, '0.4.2')
   assert.equal(pkg.build.mac.bundleShortVersion, '0.4.2')
   assert.equal(pkg.build.nsis.guid, NSIS_GUID)
-  assert(pkg.build.nsis.shortcutName.startsWith(PRODUCT))
-  assert(pkg.build.nsis.uninstallDisplayName.startsWith(PRODUCT))
+  assert.equal(pkg.build.nsis.shortcutName, PRODUCT)
+  assert.equal(pkg.build.nsis.uninstallDisplayName, PRODUCT)
+  assert.equal(pkg.build.nsis.oneClick, true)
+  assert.equal(pkg.build.nsis.perMachine, false)
+  assert.equal(pkg.build.nsis.allowElevation, false)
+  assert.equal(pkg.build.nsis.runAfterFinish, true)
+  assert.equal(pkg.build.win.signAndEditExecutable, true)
   assert.equal(pkg.build.nsis.deleteAppDataOnUninstall, false)
   assert.equal(pkg.build.publish, null)
   assert(!Object.keys(pkg.scripts).some(n => /publish/.test(n)))
