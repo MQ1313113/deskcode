@@ -39,7 +39,9 @@ async function buildMac() {
   }
   if (!existsSync(join(app, 'Contents/_CodeSignature/CodeResources'))) throw new Error('预览版缺少本地签名。')
   const name = `${stem}-mac-arm64.pkg`
-  await buildMacPkg({app, out:join(out,name), mkbom:ensureMkbom(join(root,'.cache'))})
+  const mkbom = ensureMkbom(join(root,'.cache'))
+  await buildMacPkg({app, out:join(out,name), mkbom})
+  await run('python3', [join(root,'scripts/verify-mac-pkg-permissions.py'), join(out,name), '--app', 'DeskCodePreview.app', '--lsbom', join(dirname(mkbom),'lsbom')])
   console.log('Mac 安装程序已就绪：',name); packages.push(name)
 }
 async function buildWin() {

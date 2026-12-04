@@ -16,9 +16,22 @@ test('actual win32-x64 and darwin-arm64 native packages are target-correct and l
     const report = verifyPackage(native.destination, target)
     if (platform === 'darwin') {
       const helper = path.join(native.destination, 'prebuilds', target, 'spawn-helper')
+      const checkRuntime = (file) => {
+        const st = fs.lstatSync(file)
+        assert.equal(st.mode & 0o7777, st.isDirectory() || file === helper ? 0o755 : 0o644, file)
+        if (st.isDirectory()) for (const child of fs.readdirSync(file)) checkRuntime(path.join(file, child))
+      }
+      checkRuntime(native.destination)
+      checkRuntime(path.join(path.dirname(native.destination), 'node-pty'))
       assert.equal(fs.statSync(helper).mode & 0o777, 0o755)
       assert.ok(report['spawn-helper'].signedPages > 0)
       assert.ok(report['pty.node'].signedPages > 0)
+      if (process.platform !== 'win32') {
+        fs.chmodSync(helper, 0o700)
+        assert.throws(() => verifyPackage(native.destination, target), /spawn-helper 权限/)
+        assert.equal(fs.statSync(helper).mode & 0o777, 0o700)
+        fs.chmodSync(helper, 0o755)
+      }
       const original = fs.readFileSync(helper)
       const changed = Buffer.from(original); changed[4096] ^= 1
       fs.writeFileSync(helper, changed)

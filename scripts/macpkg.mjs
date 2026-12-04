@@ -12,7 +12,7 @@
 // （这样以后应用内更新不需要管理员密码），并以当前用户身份自动打开 DeskCode。
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -270,6 +270,8 @@ export async function buildMacPkg(o) {
   const shortVer = plistValue(plist, 'CFBundleShortVersionString')
   const bundleVer = plistValue(plist, 'CFBundleVersion') || shortVer
   if (!shortVer) throw new Error('读不到 Info.plist 里的版本号')
+  // 各预览版对外短版本相同；用递增的构建号区别安装器收据，便于直接覆盖旧预览。
+  const receiptVersion = preview ? bundleVer : shortVer
   const pkgId = `${bundleId}.pkg`
   const work = mkdtempSync(join(tmpdir(), 'deskcode-pkg-'))
   try {
@@ -282,6 +284,14 @@ export async function buildMacPkg(o) {
     const comp = join(work, 'flat', 'DeskCode.pkg')
     mkdirSync(comp, { recursive: true })
     const entries = walk(root)
+    // 只改私有的安装负载副本，不跟随 framework 符号链接，不更改系统目录或已签名内容字节。
+    // 让目录可遍历、文件可读，并保留原有的可执行类别；BOM 和 CPIO 均来自同一棵树。
+    for (const { abs } of entries) {
+      const st = lstatSync(abs)
+      if (st.isSymbolicLink()) continue
+      if (!st.isDirectory() && !st.isFile()) throw new Error(`不支持的 Mac 安装条目：${abs}`)
+      chmodSync(abs, st.isDirectory() || (st.mode & 0o111) ? 0o755 : 0o644)
+    }
     const { files, bytes } = await writeCpioGz(entries, join(comp, 'Payload'), { uid: 0, gid: 80 })
     const bom = spawnSync(o.mkbom, ['-u', '0', '-g', '80', root, join(comp, 'Bom')], { stdio: 'inherit' })
     if (bom.status !== 0) throw new Error('mkbom 生成 Bom 失败')
@@ -296,7 +306,7 @@ export async function buildMacPkg(o) {
     writeFileSync(
       join(comp, 'PackageInfo'),
       `<?xml version="1.0" encoding="utf-8"?>
-<pkg-info overwrite-permissions="true" relocatable="false" identifier="${pkgId}" postinstall-action="none" version="${esc(shortVer)}" format-version="2" generator-version="DeskCode-macpkg" install-location="/Applications" auth="root">
+<pkg-info overwrite-permissions="true" relocatable="false" identifier="${pkgId}" postinstall-action="none" version="${esc(receiptVersion)}" format-version="2" generator-version="DeskCode-macpkg" install-location="/Applications" auth="root">
     <payload numberOfFiles="${files}" installKBytes="${kb}"/>
     <bundle path="./${appName}" id="${bundleId}" CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}"/>
     <bundle-version>
@@ -343,7 +353,7 @@ export async function buildMacPkg(o) {
     <choice id="${pkgId}" visible="false">
         <pkg-ref id="${pkgId}"/>
     </choice>
-    <pkg-ref id="${pkgId}" version="${esc(shortVer)}" onConclusion="none" installKBytes="${kb}">#DeskCode.pkg</pkg-ref>
+    <pkg-ref id="${pkgId}" version="${esc(receiptVersion)}" onConclusion="none" installKBytes="${kb}">#DeskCode.pkg</pkg-ref>
     <pkg-ref id="${pkgId}">
         <bundle-version>
             <bundle CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}" id="${bundleId}" path="${appName}"/>

@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { app, BrowserWindow, dialog, ipcMain, session } = require('electron')
 const root = process.env.DC_CHAT_PREVIEW_ROOT
-assert.ok(root && root.startsWith('/tmp/deskcode041-chat-qa/runs/'), 'Run the isolated harness')
+assert.ok(root && /^\/tmp\/deskcode-\d+\.\d+\.\d+-preview\.\d+-chat-qa\/runs\/run-[a-zA-Z0-9]+$/.test(root), 'Run the isolated harness')
 assert.equal(process.env.HOME, path.join(root, 'home'))
 const phase = process.argv.at(-1)
 assert.ok(['initial', 'reopen'].includes(phase))

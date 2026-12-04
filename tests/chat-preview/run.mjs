@@ -8,9 +8,12 @@ import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const project = path.resolve(here, '../..')
-const reports = '/tmp/deskcode041-chat-qa'
-const delivery = '/home/ubuntu/deskcode-0.4.1-preview.1'
-const fingerprintFile = path.join(here, 'build-fingerprint.json')
+const manifest = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
+assert.equal(manifest.name, 'deskcode-preview')
+assert.match(manifest.version, /^\d+\.\d+\.\d+-preview\.\d+$/)
+const reports = `/tmp/deskcode-${manifest.version}-chat-qa`
+const delivery = path.resolve(project, '..', `deskcode-${manifest.version}`)
+const fingerprintFile = path.join(reports, 'build-fingerprint.json')
 const hash = (data) => crypto.createHash('sha256').update(data).digest('hex')
 function tree(directory) {
   if (!fs.existsSync(directory)) return []
@@ -30,13 +33,14 @@ function fingerprint() {
 }
 if (process.argv.includes('--record-build')) {
   const current = fingerprint()
-  assert.equal(current.version, '0.4.1-preview.1', 'Only the requested preview can be certified')
+  assert.equal(current.version, manifest.version)
+  fs.mkdirSync(reports, { recursive: true })
   fs.writeFileSync(fingerprintFile, JSON.stringify({ recordedAt: new Date().toISOString(), ...current }, null, 2) + '\n')
   console.log(`Fresh preview build recorded: ${fingerprintFile}; Electron has NOT been run.`)
   process.exit(0)
 }
 if (!process.argv.includes('--run')) {
-  console.log('After a coordinated successful npm run build:\n  node tests/chat-preview/run.mjs --record-build\n  node tests/chat-preview/run.mjs --run\nRuns real Electron/native PTY in user+mount+network namespaces. Reports: /tmp/deskcode041-chat-qa; delivery: ' + delivery)
+  console.log(`构建成功后运行：\n  node tests/chat-preview/run.mjs --record-build\n  node tests/chat-preview/run.mjs --run\n报告：${reports}；交付：${delivery}`)
   process.exit(0)
 }
 assert.equal(process.platform, 'linux')

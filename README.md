@@ -1,10 +1,10 @@
 # DeskCode 对话预览版
 
-**从项目和任务进入聊天框，不从命令提示符开始。** 这个分支是 `0.4.1-preview.1`，用来试用恢复后的图形工作流。DeskCode 不内置模型、模型 SDK 或供应商专用接口；只在任务目录的本机伪终端中启动你指定的交互程序，把普通需求作为程序输入。无需登录 DeskCode，外部程序仍按它自己的方式登录、联网和计费。
+**从项目和任务进入聊天框，不从命令提示符开始。** 这个分支用来试用恢复后的图形工作流。DeskCode 不内置模型、模型 SDK 或供应商专用接口；只在任务目录的本机伪终端中启动你指定的交互程序，把普通需求作为程序输入。无需登录 DeskCode，外部程序仍按它自己的方式登录、联网和计费。
 
 ## 安装与首次使用
 
-Windows 64 位使用本次交付的 `DeskCodePreview-0.4.1-preview.1-win-x64-setup.exe`，M 系列 Mac 使用 `DeskCodePreview-0.4.1-preview.1-mac-arm64.pkg`。预览版单独安装，项目列表、对话记录和服务定义也单独存放。它不会替换正式版、自动导入旧账号或同步旧聊天。Mac 应用为本地签名，无 Apple 公证；若系统拦截，请先确认来源，再按系统的「隐私与安全性」提示处理。预览版没有推送到[正式更新频道](https://github.com/MQ1313113/deskcode/releases/latest)。
+Windows 64 位继续使用 `DeskCodePreview-0.4.1-preview.1-win-x64-setup.exe`。M 系列 Mac 使用修正版 `DeskCodePreview-0.4.1-preview.2-mac-arm64.pkg`：如果上一版启动时报终端组件「权限被拒绝」，请完全退出 DeskCodePreview 后双击新版覆盖安装，不要删除应用数据或手动改权限。修正版沿用预览版项目列表、对话记录和设置，不替换正式版，也不会导入旧账号或同步旧聊天。Mac 应用为本地签名，无 Apple 公证；若系统拦截，请先确认来源，再按系统的「隐私与安全性」提示处理。预览版没有推送到[正式更新频道](https://github.com/MQ1313113/deskcode/releases/latest)。
 
 1. 打开预览版，添加一个临时项目文件夹，新建任务。默认使用任务自己的子目录；如果要修改原有工程，才选择项目目录。预览和正式版仍可能访问你明确选择的同一份项目文件，建议先用测试文件夹。
 2. 在「设置本机工具」中填你平常在终端输入的**程序名**。例如，本机已能运行 `claude`，程序填 `claude`，参数留空。不要填整行命令、密钥、`cd` 或管道。找不到程序时可以改填其可执行文件的绝对路径。
@@ -27,5 +27,7 @@ Windows 64 位使用本次交付的 `DeskCodePreview-0.4.1-preview.1-win-x64-set
 ## 源码和验证
 
 使用 Node.js 22 和项目锁定的依赖。从源码试用可运行 `npm ci`、`npm run build`、`npm run start`；`npm run typecheck` 检查类型。预览安装包由 `npm run release` 在本地生成，正式发布命令在这个分支会拒绝执行。Linux 构建主机可运行 `node scripts/verify-preview.mjs`，直接解包两个安装器，检查版本、架构、本机终端资源与模型 SDK 残留。
+
+本次只构建 Mac：`node scripts/preview.mjs --only=mac`，然后在 Linux 构建机运行 `node scripts/verify-preview.mjs --only=mac`。Mac 打包还需要 Python 3 和与 `mkbom` 配套的 `lsbom`；会分别核验最终包的安装清单和归档负载，不再用构建用户能够读到文件作为启动权限合格的依据。
 
 原 [0.3.7 图形版](https://github.com/MQ1313113/deskcode/releases/tag/v0.3.7) 使用旧 SDK；[0.4.0 正式版](https://github.com/MQ1313113/deskcode/releases/tag/v0.4.0) 是以普通终端为主的版本。两者都没有因为本次独立试用被撤回或覆盖。

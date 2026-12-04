@@ -1,6 +1,6 @@
 'use strict'
 const { createHash, timingSafeEqual } = require('node:crypto')
-const { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs')
+const { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } = require('node:fs')
 const path = require('node:path')
 const tar = require('tar')
 
@@ -72,7 +72,7 @@ function verifyPackage(directory, target) {
     const file = path.join(prebuild, name)
     report[name] = verifyBinary(file, target)
     if (name.endsWith('.node')) check(readFileSync(file).includes(Buffer.from('napi_register_module_v1')), `${file}: not a Node-API addon`)
-    if (name === 'spawn-helper') chmodSync(file, 0o755)
+    if (name === 'spawn-helper' && process.platform !== 'win32') check((lstatSync(file).mode & 0o7777) === 0o755, `spawn-helper 权限须为 0755：${file}`)
   }
   return report
 }
@@ -115,6 +115,7 @@ async function prepareTarget(target) {
   const name = `@lydell/node-pty-${target}`
   const wrapper = await lockedPackage('@lydell/node-pty')
   const platform = await lockedPackage(name)
+  if (target === 'darwin-arm64') chmodSync(path.join(platform, 'prebuilds', target, 'spawn-helper'), 0o755)
   const report = verifyPackage(platform, target)
   check(JSON.parse(readFileSync(path.join(wrapper, 'package.json'), 'utf8')).optionalDependencies[name] === JSON.parse(readFileSync(path.join(platform, 'package.json'), 'utf8')).version, 'wrapper and native versions differ')
   return { target, wrapper, platform, report }
@@ -134,6 +135,22 @@ async function packTarget(context) {
   cpSync(native.wrapper, path.join(scope, 'node-pty'), { recursive: true })
   const destination = path.join(scope, `node-pty-${target}`)
   cpSync(native.platform, destination, { recursive: true, filter: (file) => !file.endsWith('.pdb') })
+  if (target === 'darwin-arm64') {
+    // mkdtemp 的 0700 只属于构建缓存。cpSync 会复制根目录模式，不能让其进入签名应用。
+    // 只处理已验证且不含链接的运行时包；不放宽缓存、用户数据或项目的权限。
+    const helper = path.join(destination, 'prebuilds', target, 'spawn-helper')
+    const normalize = (file) => {
+      const st = lstatSync(file)
+      if (st.isDirectory()) {
+        chmodSync(file, 0o755)
+        for (const name of readdirSync(file)) normalize(path.join(file, name))
+      } else {
+        check(st.isFile(), `不支持的运行时条目：${file}`)
+        chmodSync(file, file === helper ? 0o755 : 0o644)
+      }
+    }
+    normalize(path.join(scope, 'node-pty')); normalize(destination)
+  }
   const report = verifyPackage(destination, target)
   rmSync(native.wrapper, { recursive: true, force: true })
   rmSync(native.platform, { recursive: true, force: true })
