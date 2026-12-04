@@ -1,5 +1,7 @@
 # DeskCode 0.4.1-preview.1 对话/文件主流程验收
 
+> 历史验收：这里测试 `.1` / `.2` 的原生手动工作流。`.3` 默认首页和本机 Claude 自动对话的验收入口是 [`../auto-preview/`](../auto-preview/README.md)，不要把本目录的通关数算作新版一键对话的证据。
+
 本目录独立维护验收工具，不修改产品源码、不发布、不提交。验收启动**当前新构建的真实 Electron 主进程、真实 preload、真实 React UI、`@lydell/node-pty` 原生 PTY**。不替换 IPC 实现，不注入 `window.desk`，不伪造消息或 React state，不合成界面截图。
 
 ## 执行

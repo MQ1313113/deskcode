@@ -168,6 +168,20 @@ export class WorkbenchStore {
     this.persist({ ...this.state, projects: [...this.state.projects, { id: randomUUID(), name: label(basename(canonical), '项目'), path: canonical }] })
   }
 
+  /** 仅用户从首页明确发送后调用；探测、打开首页、读历史均不写项目目录。 */
+  quickTask(title: unknown): { id: string } {
+    if (this.fault) throw new Error(this.fault)
+    if (typeof title !== 'string' || !title.trim() || title.length > 120 || /[\u0000-\u001f\u007f]/.test(title)) throw new Error('快速任务名称无效。')
+    if (this.state.tasks.length >= MAX_TASKS) throw new Error('任务数量已达到上限。')
+    const root = ordinaryPath(join(realpathSync(homedir()), 'DeskCode 工作区'))
+    // 绝不经已有符号链接在别的目录建任务（例如桌面上其他项目或凭据目录）。
+    try { mkdirSync(root, { mode: 0o700 }) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+    if (!lstatSync(root).isDirectory() || checkedDirectory(root) !== root) throw new Error('默认工作区不是普通目录，请从左侧添加项目文件夹。')
+    this.addProject(root)
+    const project = this.state.projects.find(p => p.path === root)!
+    return this.newTask(project.id, title, true)
+  }
+
   newTask(projectId: unknown, title: unknown, isolated: unknown): { id: string } {
     if (this.fault) throw new Error(this.fault)
     const project = this.getProject(projectId)

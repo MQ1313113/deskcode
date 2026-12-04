@@ -5,19 +5,31 @@ export interface TerminalSnapshot { buffer: string; running: boolean; seq: numbe
 export interface TerminalOutput { id: string; data: string; seq: number }
 export interface TerminalExit { id: string; code: number | null }
 export interface ChatEntry { id: string; kind: 'user' | 'output' | 'notice'; text: string; at: number }
-export interface ChatState { running: boolean; entries: ChatEntry[] }
+export type AdapterPhase = 'idle' | 'starting' | 'working' | 'ready' | 'permission' | 'login' | 'logging-in' | 'error'
+export interface AdapterTurn { id: string; status: 'working' | 'succeeded' | 'failed' }
+export interface AdapterState { phase: AdapterPhase; pending: Array<{ id: string; tool: string; detail: string }>; message?: string; turn?: AdapterTurn }
+export interface ChatState { running: boolean; entries: ChatEntry[]; adapter?: AdapterState }
+export interface ChatAttention { id: string; count: number; kind: 'permission' | 'login' }
+export interface ChatDetection { available: boolean; message: string }
 export interface ChatSettings { executable: string; args: string[] }
 export interface ChatApi {
+  detect(): Promise<ChatDetection>
+  quickTask(title: string): Promise<{ id: string }>
+  submit(id: string, text: string): Promise<void>
+  decide(id: string, requestId: string, allow: boolean): Promise<void>
+  login(id: string): Promise<void>
+  cancelLogin(id: string): Promise<void>
+  attention(): Promise<ChatAttention[]>
   settings(): Promise<ChatSettings>
   configure(executable: string, args: string[]): Promise<void>
   select(id: string): Promise<ChatState>
   state(id: string): Promise<ChatState>
+  /** Only explicitly separate advanced/manual tool tasks may use start. */
   start(id: string): Promise<ChatState>
-  send(id: string, text: string): Promise<void>
   search(q: string): Promise<Array<{ id: string; text: string }>>
 }
 
-/** Fixed preload capabilities. A native drawer attaches the chat program; it never falls back to a shell. */
+/** Automatic tasks never attach a native terminal or fall back to a shell. */
 export interface DeskBridge {
   chat: ChatApi
   list(): Promise<DeskList>
@@ -38,6 +50,14 @@ export interface DeskBridge {
 }
 
 declare global { interface Window { desk: DeskBridge } }
+
+/** A failed latest accepted turn may be recovered, never inferred from absent output or process exit. */
+export function recoverableMessage(state: ChatState | null): { id: string; text: string } | null {
+  const turn = state?.adapter?.turn
+  if (turn?.status !== 'failed') return null
+  const entry = state?.entries.findLast(item => item.kind === 'user')
+  return entry ? { id: turn.id, text: entry.text } : null
+}
 
 export function errorText(error: unknown): string {
   return String(error instanceof Error ? error.message : error)

@@ -1,14 +1,18 @@
 import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { WORKBENCH_CHANNELS as CH, type TerminalExit, type TerminalOutput, type TerminalSnapshot } from '../shared/terminal'
 import { openPty, openProgramPty, type TerminalPty } from './terminalPty'
 import { assertId, ordinaryPath, WorkbenchStore } from './workbenchStore'
-import { CHAT_CHANNELS as CHAT, type ChatState } from '../shared/chat'
+import { CHAT_CHANNELS as CHAT, type ChatState, type ClaudeTurn } from '../shared/chat'
 import { ChatStore } from './chatStore'
 import { ChatScreen } from './chatScreen'
 import { chatEnvironment, resolveChatProgram, validateChatText } from './chatProgram'
 import { ArtifactTracker } from './artifactTracker'
+import { claudeEnvironment, discoverClaude, detectClaude } from './claudeDiscovery'
+import { getClaudeAuthStatus, startClaudeLogin } from './claudeLogin'
+import { ClaudeAdapter } from './claudeAdapter'
 
 const SCROLLBACK_CHARS = 256 * 1024
 const OUTPUT_CHUNK_CHARS = 16 * 1024
@@ -21,7 +25,17 @@ type Session = {
   stopping: boolean
   starting: boolean
   chat: boolean
-  mode: 'shell' | 'tool'
+  mode: 'shell' | 'tool' | 'claude'
+  adapter?: NonNullable<ChatState['adapter']>
+  claude?: ClaudeAdapter
+  login?: { stop(): void }
+  startingWork?: Promise<unknown>
+  turn?: ClaudeTurn // Last accepted submit survives process/adapter and login lifecycle changes.
+  turnActive?: boolean
+  turnText?: string
+  turnFailed?: boolean
+  authWork?: Promise<void>
+  authGeneration?: number
   screen?: ChatScreen
   finalizing?: Promise<void>
   sending: boolean
@@ -101,11 +115,11 @@ export class Workbench {
     if (this.window.isDestroyed() || event.sender !== this.window.webContents || event.senderFrame !== this.window.webContents.mainFrame || event.senderFrame.url.split('#')[0] !== this.pageUrl) throw new Error('拒绝非本地工作台主页面的 IPC 请求。')
   }
 
-  private writableTask(id: unknown): string {
+  private writableTask(id: unknown, allowStarting = false): string {
     const task = this.store.getTask(id)
     if (isWorkbenchQuitting()) throw new Error('正在确认退出，暂不能操作终端。')
     if (this.busyTasks.has(task.id)) throw new Error('该任务正在处理停止或移除请求。')
-    if (this.sessions.get(task.id)?.starting) throw new Error('该任务正在准备启动，请稍后重试。')
+    if (!allowStarting && this.sessions.get(task.id)?.starting) throw new Error('该任务正在准备启动，请稍后重试。')
     return task.id
   }
 
@@ -126,23 +140,38 @@ export class Workbench {
     return { buffer: session.buffer, running: session.running && !session.stopping, seq: session.seq }
   }
 
-  private async launch(id: string, cols: number, rows: number, tool = false): Promise<TerminalSnapshot> {
+  private trackStart<T>(session: Session, operation: Promise<T>): Promise<T> {
+    session.startingWork = operation
+    void operation.finally(() => { if (session.startingWork === operation) session.startingWork = undefined }).catch(() => undefined)
+    return operation
+  }
+
+  private launch(id: string, cols: number, rows: number, tool = false): Promise<TerminalSnapshot> {
+    const session = this.session(id)
+    if (session.running || session.starting) return Promise.reject(new Error('终端仍在运行或启动中，请先停止或稍后重试。'))
+    return this.trackStart(session, this.launchPty(id, cols, rows, tool))
+  }
+
+  private async launchPty(id: string, cols: number, rows: number, tool: boolean): Promise<TerminalSnapshot> {
     const cwd = this.store.taskDirectory(id)
     const session = this.session(id)
     if (session.running || session.starting) throw new Error('终端仍在运行或启动中，请先停止或稍后重试。')
     if (this.activeCount() >= MAX_RUNNING) throw new Error('同时运行的终端已达到 16 个，请先停止一个终端。')
     const program = tool ? resolveChatProgram(this.chats.settings()) : null
+    session.stopping = false
     session.starting = true // Reserve a slot while the asynchronous baseline is prepared.
     try {
       await session.finalizing
+      if (session.stopping || isWorkbenchQuitting() || this.shutdownRequest) throw new Error('启动已取消。')
       await this.artifacts.begin(id, cwd) // Never spawn before the baseline finishes.
-      if (isWorkbenchQuitting() || this.shutdownRequest) throw new Error('正在退出，未启动工具。')
+      if (session.stopping || isWorkbenchQuitting() || this.shutdownRequest) throw new Error('启动已取消，未启动工具。')
       if (this.store.taskDirectory(id) !== cwd) throw new Error('启动期间工作目录发生变化。')
       this.store.markStarted(id)
       session.buffer = ''
       session.stopping = false
       session.running = true
       session.mode = tool ? 'tool' : 'shell'
+      session.adapter = undefined
       session.inputBytes = 0
       session.inputAt = Date.now()
       session.screen = tool ? new ChatScreen(id, this.chats, cols, rows) : undefined
@@ -193,9 +222,344 @@ export class Workbench {
     return this.snapshot(session)
   }
 
+  /** Only user text and completed assistant text cross the persistence boundary.
+   * Adapter notices, authorization details and OAuth diagnostics remain ephemeral.
+   */
+  private claudeText(text: string): string {
+    return text
+      .replace(/https?:\/\/[^\s<>"']*(?:oauth|authorize|[?&](?:code|state|code_challenge|access_token|refresh_token)=)[^\s<>"']*/gi, '[登录链接已省略]')
+      .replace(/\bsk-ant-[a-z0-9_-]+/gi, '[令牌已省略]')
+      .replace(/((?:refresh[_-]?token|id[_-]?token|code_verifier)\s*[=:]\s*)[^\s,;]+/gi, '$1[已省略]')
+  }
+
+  private failClaudeTurn(session: Session): void {
+    if (session.turn?.status === 'working') session.turn.status = 'failed'
+  }
+
+  private claudeAction(id: string, action: '请求授权' | '发送允许授权' | '发送拒绝授权' | '取消授权请求' | '需要登录' | '开始登录' | '取消登录' | '登录成功' | '登录未完成' | '停止'): void {
+    try { this.chats.append(id, 'notice', `Claude：${action}。`); this.chats.flush() }
+    catch {
+      const session = this.sessions.get(id)
+      if (session) this.failClaudeTurn(session)
+      console.warn('Claude action history could not be saved')
+    }
+  }
+
+  private finishClaudeArtifacts(id: string, session: Session): void {
+    const turn = session.turn
+    session.finalizing = Promise.resolve(session.finalizing).then(() => this.artifacts.finish(id)).catch((error: unknown) => {
+      console.warn('Claude artifact finalization failed', error)
+      if (session.turn === turn) this.failClaudeTurn(session)
+      if (session.adapter && session.adapter.phase !== 'login' && session.adapter.phase !== 'logging-in') {
+        session.adapter.phase = 'error'
+        session.adapter.message = '产物索引保存失败；工作文件保留，请检查磁盘后重试。'
+      }
+    })
+  }
+
+  private async startClaude(id: string): Promise<void> {
+    const session = this.session(id)
+    if (session.running || session.starting || session.login) throw new Error('此任务仍有活动程序，请先停止。')
+    if (this.activeCount() >= MAX_RUNNING) throw new Error('同时运行的程序已达到 16 个，请先停止一个。')
+    const cwd = this.store.taskDirectory(id)
+    const generation = ++session.generation
+    session.mode = 'claude'
+    session.chat = true
+    session.stopping = false
+    session.starting = true
+    session.turnFailed = false
+    session.turnActive = false
+    session.turnText = ''
+    session.adapter = { phase: 'starting', pending: [], message: '正在准备 Claude…' }
+    const current = () => this.sessions.get(id) === session && session.generation === generation
+    const check = () => {
+      if (!current() || session.stopping || isWorkbenchQuitting() || this.shutdownRequest) throw new Error('Claude 启动已取消；消息未发送。')
+      if (this.store.taskDirectory(id) !== cwd) throw new Error('启动期间工作目录发生变化。')
+    }
+    let baseline = false
+    try {
+      await session.finalizing
+      check()
+      const program = await discoverClaude()
+      check()
+      baseline = true
+      await this.artifacts.begin(id, cwd)
+      check() // Never spawn before the task-local baseline, or after cancellation.
+      this.store.markStarted(id)
+      session.running = true
+      session.buffer = ''
+      const live = () => current() && session.running && !session.stopping
+      const checkAuth = () => {
+        if (!live() || session.authWork || !session.adapter) return
+        this.failClaudeTurn(session)
+        session.turnFailed = true
+        session.turnActive = false
+        session.turnText = ''
+        session.adapter = { phase: 'error', pending: [], message: 'Claude 报告结构化认证问题，正在核对本机账号状态；未自动登录或重发。' }
+        const authGeneration = session.authGeneration = (session.authGeneration || 0) + 1
+        const authCurrent = () => current() && session.authGeneration === authGeneration && !session.stopping && !isWorkbenchQuitting() && !this.shutdownRequest
+        const operation = getClaudeAuthStatus(program, cwd).then((status) => {
+          if (!authCurrent()) return
+          if (status.state !== 'logged-in') {
+            // auth status cannot distinguish absent official credentials from a
+            // keyless route in user settings. Login is OPTIONAL, never mandatory.
+            session.adapter = { phase: 'login', pending: [], message: '未找到可用凭据。如使用 Claude 账号，可明确点击登录；若使用 CC Switch / 第三方供应商，请修复本机服务与凭据配置后点击取消，再从草稿明确重发。不会自动登录或重放。' }
+            this.claudeAction(id, '需要登录')
+          } else {
+            session.adapter = { phase: 'error', pending: [], message: this.claudeText(status.message) + ' 未自动登录或重放，请核对本机供应商路由与凭据。' }
+          }
+          try { session.claude?.stop() } catch { /* Explicit stop can be retried. */ }
+        }).catch(() => {
+          if (authCurrent()) {
+            session.adapter = { phase: 'login', pending: [], message: 'Claude 未找到凭据，且无法确认本机账号状态。Claude 账号可明确登录；若使用 CC Switch，请修复本机供应商配置后点击取消并从草稿重发。不会自动登录或重放。' }
+            this.claudeAction(id, '需要登录')
+          }
+        }).finally(() => { if (session.authWork === operation) session.authWork = undefined })
+        session.authWork = operation
+      }
+      const adapter = new ClaudeAdapter({
+        program, cwd, env: claudeEnvironment(program.executable, cwd),
+        onText: (text) => {
+          if (live() && session.turnActive && session.adapter?.phase !== 'login' && typeof text === 'string') {
+            session.turnText = ((session.turnText || '') + text).slice(-SCROLLBACK_CHARS)
+          }
+        },
+        onPermission: (request) => {
+          if (!live() || !session.turnActive || !session.adapter || (session.adapter.phase !== 'working' && session.adapter.phase !== 'permission')) return
+          if (!request || typeof request.id !== 'string' || !request.id || request.id.length > 512 || typeof request.tool !== 'string' || typeof request.detail !== 'string') return
+          if (session.adapter.pending.some((item) => item.id === request.id)) return
+          if (session.adapter.pending.length >= 64) {
+            session.adapter.message = '待授权请求过多，请停止任务后检查。'
+            return
+          }
+          session.adapter.pending.push({ id: request.id, tool: request.tool.slice(0, 200), detail: this.claudeText(request.detail).slice(0, 8192) })
+          this.claudeAction(id, '请求授权')
+          session.adapter.phase = 'permission'
+          session.adapter.message = 'Claude 正在等待你明确允许或拒绝工具请求。'
+        },
+        onPermissionEnd: (requestId) => {
+          if (!live() || !session.adapter) return
+          if (session.adapter.pending.some((item) => item.id === requestId)) this.claudeAction(id, '取消授权请求')
+          session.adapter.pending = session.adapter.pending.filter((item) => item.id !== requestId)
+          if (session.turnActive && (session.adapter.phase === 'working' || session.adapter.phase === 'permission')) {
+            session.adapter.phase = session.adapter.pending.length ? 'permission' : 'working'
+            session.adapter.message = undefined
+          }
+        },
+        onLogin: () => {
+          checkAuth() // no_credential still may refer to a third-party provider route.
+        },
+        onNotice: (message) => {
+          if (!live() || !session.adapter || session.adapter.phase === 'login') return
+          // Adapter notices are generated by trusted protocol code, not scraped TUI text.
+          // Its supplier 401/403/billing classification is authoritative: retain the
+          // safe actionable text and do not perform a second auth probe or infer logout.
+          // CLI close can emit these generic diagnostics after a concrete failure.
+          if (session.turnFailed && session.adapter.message && /^(?:Claude 进程已退出，当前轮次未正常完成。|Claude 输出在完整协议消息前中断。)/.test(message)) return
+          const failed = !/审批已超时|已拒绝(?:需要)?额外问答|已拒绝工具请求|显示上限/.test(message)
+          if (failed) {
+            this.failClaudeTurn(session)
+            session.turnFailed = true
+            session.adapter.phase = 'error'
+            session.adapter.pending = []
+          }
+          session.adapter.message = this.claudeText(message).slice(0, 2048)
+        },
+        onTurnEnd: () => {
+          if (!live() || !session.turnActive || !session.adapter || session.adapter.phase === 'login') return
+          session.turnActive = false
+          const text = session.turnText || ''
+          session.turnText = ''
+          session.adapter.pending = []
+          try {
+            if (!session.turnFailed && text.trim()) this.chats.append(id, 'output', this.claudeText(text))
+            this.chats.flush()
+            session.adapter.phase = session.turnFailed ? 'error' : 'ready'
+            if (!session.turnFailed) session.adapter.message = undefined
+            if (session.turn?.status === 'working') session.turn.status = session.turnFailed ? 'failed' : 'succeeded'
+          } catch {
+            this.failClaudeTurn(session)
+            session.adapter.phase = 'error'
+            session.adapter.message = '聊天记录保存失败；请检查磁盘后再发送。'
+          }
+          // End-of-turn is NOT process exit. Keep the same adapter alive.
+          this.finishClaudeArtifacts(id, session)
+        },
+        onExit: (code) => {
+          if (!current() || !session.running) return
+          const stopped = session.stopping
+          this.failClaudeTurn(session)
+          session.running = false
+          session.stopping = false
+          session.claude = undefined
+          session.turnActive = false
+          session.turnText = '' // Incomplete/tool/login output is never committed as a final reply.
+          if (session.adapter) {
+            if (session.adapter.pending.length) this.claudeAction(id, '取消授权请求')
+            session.adapter.pending = []
+            if (session.adapter.phase !== 'login' && session.adapter.phase !== 'logging-in') {
+              session.adapter.phase = stopped ? 'idle' : session.turnFailed || code !== 0 ? 'error' : 'idle'
+              if (stopped) session.adapter.message = 'Claude 已停止；未自动重放消息。'
+              else if (!session.turnFailed) session.adapter.message = code === 0 ? 'Claude 已退出；可明确发送新消息。' : 'Claude 进程异常退出；请检查后明确重试，不会自动重放。'
+            }
+          }
+          this.finishClaudeArtifacts(id, session)
+          for (const finish of session.exited) finish()
+          session.exited.clear()
+          this.emit(CH.exit, { id, code: Number.isInteger(code) ? code : -1 })
+        }
+      })
+      if (live()) {
+        session.claude = adapter
+        if (session.adapter?.phase === 'login') adapter.stop()
+        else if (session.adapter?.phase === 'starting') { session.adapter.phase = 'ready'; session.adapter.message = undefined }
+      } else adapter.stop()
+    } catch (error) {
+      this.failClaudeTurn(session)
+      session.running = false
+      session.claude = undefined
+      session.turnActive = false
+      session.turnText = ''
+      if (session.adapter) session.adapter = { phase: session.stopping ? 'idle' : 'error', pending: [], message: session.stopping ? '启动已取消；消息未发送。' : '无法启动 Claude。请检查安装与登录状态后明确重试。' }
+      if (baseline) this.finishClaudeArtifacts(id, session)
+      throw new Error(session.adapter?.message || '无法启动 Claude。')
+    } finally { session.starting = false }
+  }
+
+  private async submitClaude(id: string, text: string): Promise<void> {
+    const session = this.session(id)
+    this.chats.assertWritable()
+    if (session.sending || session.starting || session.stopping) throw new Error('上一条消息正在准备或提交，请稍后重试。')
+    if (session.authWork) throw new Error('正在核对本机认证状态，请稍后明确重试或停止。')
+    if (session.login || session.adapter?.phase === 'login' || session.adapter?.phase === 'logging-in') throw new Error('请先完成登录；登录后需明确从草稿重发。')
+    if (session.running && session.mode !== 'claude') throw new Error('此任务仍有高级终端程序，请明确停止；不会发送到 shell 或自定义程序。')
+    if (session.running && session.adapter?.phase !== 'ready') throw new Error('Claude 正在工作、等待授权或处于错误状态，请先处理或停止。')
+    session.chat = true
+    this.activeId = id
+    session.sending = true // Reserve before discovery, scans or any other await.
+    try {
+      if (!session.running) await this.trackStart(session, this.startClaude(id))
+      else {
+        const generation = session.generation
+        await session.finalizing
+        if (!session.running || session.stopping || session.generation !== generation || isWorkbenchQuitting() || this.shutdownRequest) throw new Error('任务已停止，消息未发送。')
+        await this.artifacts.begin(id, this.store.taskDirectory(id))
+        if (!session.running || session.stopping || session.generation !== generation) throw new Error('任务已停止，消息未发送。')
+      }
+      if (!session.claude || !session.running || session.stopping || session.authWork || session.adapter?.phase !== 'ready' || isWorkbenchQuitting() || this.shutdownRequest || this.busyTasks.has(id)) throw new Error('Claude 未就绪，消息未发送；不会自动重放。')
+      session.turnText = ''
+      session.turnActive = true
+      session.turnFailed = false
+      session.adapter.phase = 'working'
+      session.adapter.message = undefined
+      // Allocate only after all readiness/cancellation guards. The fallback id also
+      // identifies an accepted submit whose user history cannot be appended.
+      session.turn = { id: randomUUID(), status: 'working' }
+      session.turn.id = this.chats.append(id, 'user', this.claudeText(text))
+      this.chats.flush()
+      session.claude.send(text)
+    } catch (error) {
+      if (session.turnActive && session.adapter) {
+        this.failClaudeTurn(session)
+        session.turnActive = false
+        session.turnText = ''
+        session.adapter.phase = 'error'
+        session.adapter.pending = []
+        session.adapter.message = '消息未能完成提交；请检查后从草稿明确重试。'
+      }
+      throw new Error(session.adapter?.message || 'Claude 消息未提交；请明确重试，不会自动重放。')
+    } finally { session.sending = false }
+  }
+
+  private async stopClaude(id: string, preserveLogin = false): Promise<void> {
+    const session = this.session(id)
+    this.failClaudeTurn(session)
+    const login = session.login
+    if (!preserveLogin && !login && (session.adapter?.phase === 'login' || session.adapter?.phase === 'logging-in')) this.claudeAction(id, '取消登录')
+    if (login) {
+      ++session.generation // Ignore late OAuth completion, including synchronous stop callbacks.
+      session.login = undefined
+      if (session.adapter) session.adapter = { phase: preserveLogin ? 'login' : 'idle', pending: [], message: '登录已取消；不会自动发送草稿。' }
+      this.claudeAction(id, '取消登录')
+      login.stop()
+    }
+    if (!session.running || !session.claude) {
+      if (!preserveLogin && session.adapter) session.adapter = { phase: 'idle', pending: [], message: 'Claude 已停止；不会自动发送或重放草稿。' }
+      await session.finalizing
+      return
+    }
+    const adapter = session.claude
+    session.stopping = true
+    session.turnActive = false
+    session.turnText = ''
+    if (session.adapter) {
+      if (session.adapter.pending.length) this.claudeAction(id, '取消授权请求')
+      session.adapter.pending = []
+      if (!preserveLogin) { session.adapter.phase = 'idle'; session.adapter.message = '正在停止 Claude…' }
+    }
+    if (!preserveLogin) this.claudeAction(id, '停止')
+    await new Promise<void>((resolve, reject) => {
+      const finish = () => { clearTimeout(timer); session.exited.delete(finish); resolve() }
+      const timer = setTimeout(() => {
+        session.exited.delete(finish)
+        reject(new Error('Claude 尚未退出；未创建第二个进程或移除记录，请稍后重试停止。'))
+      }, 5000)
+      session.exited.add(finish)
+      try { adapter.stop() } catch (error) { clearTimeout(timer); session.exited.delete(finish); reject(error) }
+    })
+    await session.finalizing
+  }
+
+  private async loginClaude(id: string): Promise<void> {
+    const session = this.session(id)
+    if (session.mode !== 'claude' || session.adapter?.phase !== 'login' || session.login || session.starting || session.stopping) throw new Error('此任务没有可处理的登录请求。')
+    if ([...this.sessions.values()].some((item) => item.login || item.adapter?.phase === 'logging-in')) throw new Error('已有登录流程进行中，请先完成或取消。')
+    if (this.activeCount() >= MAX_RUNNING && !session.running) throw new Error('活动程序过多，请先停止一个。')
+    session.starting = true
+    session.stopping = false
+    session.adapter = { phase: 'logging-in', pending: [], message: '正在打开 Claude 原生登录；DeskCode 不读取凭据。' }
+    try {
+      await this.stopClaude(id, true)
+      if (session.stopping || isWorkbenchQuitting() || this.shutdownRequest) throw new Error('登录已取消。')
+      const generation = ++session.generation
+      const program = await discoverClaude()
+      if (session.stopping || session.generation !== generation || isWorkbenchQuitting() || this.shutdownRequest) throw new Error('登录已取消。')
+      const cwd = this.store.taskDirectory(id)
+      this.claudeAction(id, '开始登录')
+      let completed = false
+      const login = startClaudeLogin(program, cwd, (success, message) => {
+        completed = true
+        if (this.sessions.get(id) !== session || session.generation !== generation || session.stopping) return
+        session.login = undefined
+        this.claudeAction(id, success ? '登录成功' : '登录未完成')
+        session.adapter = { phase: success ? 'idle' : 'login', pending: [], message: this.claudeText(message).slice(0, 2048) + (success ? ' 请从草稿明确重发；未自动提交任何消息。' : ' 未发送草稿。') }
+      })
+      if (!completed && !session.stopping && session.generation === generation) session.login = login
+      else if (!completed) login.stop()
+    } catch (error) {
+      session.adapter = { phase: session.stopping ? 'idle' : 'login', pending: [], message: session.stopping ? '登录已取消；未发送草稿。' : '无法完成登录；请检查 Claude 安装后明确重试。' }
+      throw new Error(session.adapter.message)
+    } finally { session.starting = false }
+  }
+
   private async stopSession(id: string): Promise<void> {
     const session = this.session(id)
-    if (session.starting) throw new Error('终端正在准备启动，请稍后重试停止。')
+    this.failClaudeTurn(session)
+    const authWork = session.authWork
+    session.authGeneration = (session.authGeneration || 0) + 1 // Fence late auth-status results immediately.
+    if (session.starting) {
+      session.stopping = true // Fence discovery/baseline continuations before waiting for them.
+      if (session.adapter?.phase === 'logging-in') this.claudeAction(id, '取消登录')
+      if (session.adapter) { session.adapter.phase = 'idle'; session.adapter.pending = []; session.adapter.message = '启动已取消；不会发送或重放草稿。' }
+      await session.startingWork?.catch(() => undefined)
+      session.stopping = false
+      await session.finalizing
+    }
+    if (session.mode === 'claude') {
+      await this.stopClaude(id)
+      await authWork // Auth status has no cancellation API; its helper has a fixed 3s timeout.
+      return
+    }
     if (!session.running || !session.pty) return
     const pty = session.pty
     const generation = session.generation
@@ -224,7 +588,7 @@ export class Workbench {
     await session.finalizing
   }
 
-  activeCount(): number { return [...this.sessions.values()].filter((s) => s.running || s.starting).length }
+  activeCount(): number { return [...this.sessions.values()].filter((s) => s.running || s.starting || !!s.login || !!s.authWork).length }
 
   getDirectories(): { projectPath: string | null; cwd: string | null } {
     if (!this.activeId) return { projectPath: null, cwd: null }
@@ -237,7 +601,7 @@ export class Workbench {
 
   async confirmQuit(): Promise<boolean> {
     await this.ready
-    const live = [...this.sessions].filter(([, session]) => session.running || session.starting)
+    const live = [...this.sessions].filter(([, session]) => session.running || session.starting || session.login || session.authWork)
     if (!live.length) return true
     if (this.window.isDestroyed()) return false
     if (this.window.isMinimized()) this.window.restore()
@@ -261,9 +625,18 @@ export class Workbench {
 
   private async chatState(id: string): Promise<ChatState> {
     const session = this.session(id)
+    // Structured polling never starts/discovers a process, scans files or flushes disk.
+    if (session.adapter) return {
+      running: session.running && !session.stopping && session.mode === 'claude',
+      entries: this.chats.entries(id),
+      adapter: { ...session.adapter, pending: session.adapter.pending.map((request) => ({ ...request })), turn: session.turn ? { ...session.turn } : undefined }
+    }
     await session.screen?.flush()
     if (!session.running) await session.finalizing
-    return { running: session.running && !session.stopping && session.mode === 'tool', entries: this.chats.entries(id) }
+    return {
+      running: session.running && !session.stopping && session.mode === 'tool', entries: this.chats.entries(id),
+      ...(session.turn ? { adapter: { phase: 'idle' as const, pending: [], turn: { ...session.turn } } } : {})
+    }
   }
 
   private registerIpc() {
@@ -277,6 +650,48 @@ export class Workbench {
         return fn(...args)
       })
     }
+    handle(CHAT.detect, () => detectClaude())
+    handle(CHAT.submit, (value, rawText) => this.submitClaude(this.writableTask(value), validateChatText(rawText)))
+    handle(CHAT.decide, (value, requestId, allow) => {
+      const id = this.writableTask(value)
+      if (typeof requestId !== 'string' || !requestId || requestId.length > 512 || typeof allow !== 'boolean') throw new Error('授权操作无效。')
+      const session = this.session(id)
+      const state = session.adapter
+      if (session.mode !== 'claude' || !session.running || session.stopping || !session.claude || !session.turnActive || state?.phase !== 'permission') throw new Error('此任务没有仍有效的授权请求。')
+      const index = state.pending.findIndex((request) => request.id === requestId)
+      if (index < 0) throw new Error('授权请求已结束、已处理或不属于此任务。')
+      // Remove BEFORE calling into the adapter, preventing double-clicks and sync callbacks.
+      state.pending.splice(index, 1)
+      state.phase = state.pending.length ? 'permission' : 'working'
+      state.message = undefined
+      try {
+        session.claude.decide(requestId, allow)
+        this.claudeAction(id, allow ? '发送允许授权' : '发送拒绝授权')
+      } catch {
+        this.failClaudeTurn(session)
+        state.phase = 'error'
+        state.pending = []
+        state.message = '授权响应未能提交；请停止任务后检查，不会自动允许或重试。'
+        throw new Error(state.message)
+      }
+    })
+    handle(CHAT.login, (value) => {
+      const id = this.writableTask(value)
+      return this.trackStart(this.session(id), this.loginClaude(id))
+    })
+    handle(CHAT.cancelLogin, async (value) => {
+      const id = this.writableTask(value, true)
+      const session = this.session(id)
+      if (session.adapter?.phase !== 'login' && session.adapter?.phase !== 'logging-in' && !session.login) throw new Error('此任务没有进行中的登录。')
+      this.busyTasks.add(id)
+      try { await this.stopSession(id) } finally { this.busyTasks.delete(id) }
+    })
+    handle(CHAT.attention, () => [...this.sessions].flatMap<{ id: string; count: number; kind: 'permission' | 'login' }>(([id, session]) => {
+      if (session.stopping || !session.adapter) return []
+      if (session.adapter.phase === 'login') return [{ id, count: 1, kind: 'login' as const }]
+      if (session.running && session.turnActive && session.adapter.phase === 'permission' && session.adapter.pending.length) return [{ id, count: session.adapter.pending.length, kind: 'permission' as const }]
+      return []
+    }))
     handle(CHAT.settings, () => this.chats.settings())
     handle(CHAT.configure, (executable, args) => {
       const program = resolveChatProgram({ executable: executable as string, args: args as string[] })
@@ -294,6 +709,7 @@ export class Workbench {
       const session = this.session(id)
       session.chat = true
       this.activeId = id
+      if (session.login) throw new Error('请先取消此任务进行中的登录。')
       if (session.running && session.mode === 'tool' && !session.stopping) return this.chatState(id)
       if (session.running) throw new Error('此任务还有旧终端进程，请先明确停止，再启动直属工具。')
       await this.launch(id, 100, 30, true)
@@ -328,6 +744,7 @@ export class Workbench {
       } finally { session.sending = false }
     })
     handle(CHAT.search, (q) => this.chats.search(q, new Set(this.store.list().tasks.map((task) => task.id))))
+    handle(CHAT.quickTask, (title) => this.store.quickTask(title))
     handle(CH.list, () => this.store.list())
     handle(CH.addProject, async () => {
       const result = await dialog.showOpenDialog(this.window, { title: '选择或新建普通项目文件夹', buttonLabel: '添加项目', properties: ['openDirectory', 'createDirectory'] })
@@ -338,7 +755,6 @@ export class Workbench {
       const id = this.writableTask(value)
       const [c, r] = dimensions(cols, rows)
       this.activeId = id
-      const task = this.store.getTask(id)
       const session = this.session(id)
       if (session.running) {
         if (session.stopping) throw new Error('终端正在停止，请稍后重试。')
@@ -346,8 +762,9 @@ export class Workbench {
         void session.screen?.resize(c, r).catch(console.warn)
         return this.snapshot(session)
       }
-      if (session.chat) return this.snapshot(session) // Attach-only in chat context, never a shell.
-      return task.terminalState === 'ready' ? this.launch(id, c, r) : this.snapshot(session)
+      // Opening a task or its native pane is always attach-only. Advanced PTY tools
+      // require CHAT.start; a default task must never silently become a shell.
+      return this.snapshot(session)
     })
     handle(CH.input, (value, data) => {
       const id = this.writableTask(value)
@@ -370,19 +787,20 @@ export class Workbench {
       if (session.running && !session.stopping) { session.pty?.resize(c, r); void session.screen?.resize(c, r).catch(console.warn) }
     })
     handle(CH.stop, async (value) => {
-      const id = this.writableTask(value)
+      const id = this.writableTask(value, true)
       this.busyTasks.add(id)
       try { this.store.markStarted(id); await this.stopSession(id) } finally { this.busyTasks.delete(id) }
     })
     handle(CH.restart, async (value, cols, rows) => {
-      const id = this.writableTask(value)
+      const id = this.writableTask(value, true)
       const [c, r] = dimensions(cols, rows)
       this.activeId = id
       this.busyTasks.add(id)
       try {
+        const advanced = this.session(id).mode === 'tool'
         await this.stopSession(id)
         if (isWorkbenchQuitting()) throw new Error('正在退出，未重启终端。')
-        return await this.launch(id, c, r, this.session(id).chat)
+        return advanced ? await this.launch(id, c, r, true) : this.snapshot(this.session(id))
       } finally { this.busyTasks.delete(id) }
     })
     handle(CH.reveal, async (value) => {
@@ -424,10 +842,10 @@ export class Workbench {
     })
     handle(CH.renameTask, (id, title) => this.store.renameTask(id, title))
     handle(CH.removeTask, async (value) => {
-      const id = this.writableTask(value)
+      const id = this.writableTask(value, true)
       this.busyTasks.add(id)
       try {
-        if (this.session(id).running) {
+        if (this.session(id).running || this.session(id).starting || this.session(id).login) {
           const result = await dialog.showMessageBox(this.window, { type: 'warning', title: '移除任务记录？', message: '此任务有活动终端', detail: '确认后会先停止终端，再仅移除工作台记录。工作目录和里面的文件绝不删除。', buttons: ['取消', '停止终端并移除记录'], defaultId: 0, cancelId: 0, noLink: true })
           if (result.response !== 1) return
           await this.stopSession(id)

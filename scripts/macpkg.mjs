@@ -260,8 +260,8 @@ export async function buildMacPkg(o) {
   if (!preview && bundleId !== 'com.deskcode.app') throw new Error('未知安装器标识，已停止。')
   const appName = preview ? 'DeskCodePreview.app' : 'DeskCode.app'
   const previewIntro = {
-    welcome: html('安装 DeskCode 对话预览版', '<p>本预览版和正式版可同时保留。它使用独立的项目列表与对话记录，不读取正式版设置或历史。</p><p>只启动你指定的本机程序，不内置模型 SDK。建议在临时项目中试用。</p>'),
-    conclusion: html('安装完成', '<p>打开“应用程序”里的 DeskCodePreview，添加测试项目。首次使用，请在对话设置中指定已经装好的本机程序。</p>')
+    welcome: html('安装 DeskCode 自动对话预览版', '<p>本预览版与正式版可同时保留，使用独立的项目列表与对话记录，不读取正式版设置或历史。</p><p>自动检测已安装的本机 Claude Code；发送需求后由本机 CLI 处理。DeskCode 不捆绑官方命令、不内置模型 SDK，不代管模型或认证凭据。工具授权由你逐次决定，登录通过本机 CLI 的官方原生流程完成。建议在临时项目中试用。</p>'),
+    conclusion: html('安装完成', '<p>打开“应用程序”里的 DeskCodePreview，从首页新建对话并描述任务；无需先手工配置命令。请先自行安装 Claude Code，缺少时按界面提示安装后重新检测。需要登录或工具授权时，在对话卡片中明确操作；不会自动登录或重发任务。</p>')
   }
   const scriptsForApp = preview ? {
     pre: `#!/bin/bash\nif /usr/bin/pgrep -x DeskCodePreview >/dev/null 2>&1; then echo '请先退出正在运行的预览版，再试一次。' >&2; exit 1; fi\nexit 0\n`,

@@ -64,6 +64,8 @@ function fixture() {
       if (name === './workbenchStore') return { WorkbenchStore: Store, assertId: (id) => id }
       if (name === './artifactTracker') return { ArtifactTracker: Artifacts }
       if (name === './terminalPty') return { openPty: (...args) => pty('shell', args), openProgramPty: (...args) => pty('tool', args) }
+      if (name === './oplog') return { oplog: (...args) => calls.push(['oplog', ...args]) }
+      if (name.startsWith('./claude')) return require(path.join(output, 'main', name + '.js'))
       if (name.startsWith('./chat')) return require(path.join(output, 'main', name + '.js'))
       if (name.startsWith('../shared/')) return require(path.join(output, 'main', name + '.js'))
       return require(name)
@@ -137,21 +139,23 @@ test('chat sends only to live tool; multiline requires actual bracketed paste, p
   } finally { await f.close() }
 })
 
-test('legacy shell APIs remain compatible but chat.send will never send task text into that shell', async () => {
+test('default native APIs are attach-only; advanced tools require explicit chat.start and stay isolated', async () => {
   const f = fixture()
   try {
     const a = f.ids[0]
-    assert.equal((await f.invoke(CORE.open, a, 80, 24)).running, true)
-    assert.equal(f.calls.find(([kind]) => kind === 'spawn')[1], 'shell')
-    await f.invoke(CORE.input, a, 'explicit native core input\r')
-    await assert.rejects(f.invoke(CHAT.send, a, 'chat demand must never go here'), /直属工具未运行/)
-    assert.equal(f.calls.filter(([kind]) => kind === 'write').length, 1)
+    assert.equal((await f.invoke(CORE.open, a, 80, 24)).running, false)
+    assert.equal((await f.invoke(CORE.restart, a, 80, 24)).running, false)
+    assert.equal(f.calls.filter(([kind]) => kind === 'spawn').length, 0)
+    await assert.rejects(f.invoke(CORE.input, a, 'no implicit shell\r'), /未运行/)
+    await assert.rejects(f.invoke(CHAT.send, a, 'no default PTY'), /直属工具未运行/)
     await f.invoke(CHAT.select, a)
-    await assert.rejects(f.invoke(CHAT.start, a), /旧终端/)
-    await f.invoke(CORE.stop, a)
     await f.configure()
+    await f.invoke(CHAT.start, a)
+    assert.equal(f.calls.filter(([kind]) => kind === 'spawn').at(-1)[1], 'tool')
+    await f.invoke(CORE.input, a, 'explicit advanced native input\r')
     await f.invoke(CORE.restart, a, 80, 24)
     assert.equal(f.calls.filter(([kind]) => kind === 'spawn').at(-1)[1], 'tool')
+    assert.equal(f.calls.filter(([kind]) => kind === 'write').length, 1)
   } finally { await f.close() }
 })
 
