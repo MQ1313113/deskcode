@@ -2219,3 +2219,91 @@ table.sheet tbody tr:hover td { background: var(--hover); }
   .notif-act { grid-column: 2 / -1; flex-direction: row; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
   .notif-top small { margin-left: 0; flex-basis: 100%; }
 }
+
+/* 任务工具栏与任务内面板：按扣除项目栏后的容器宽度布局，不改站内信等页面。 */
+.task-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto;
+  container: task-layout / inline-size;
+}
+.task-view > .task-main { grid-area: 1 / 1; min-height: 0; container: task-content / inline-size; }
+.task-view .task-topbar {
+  display: grid; grid-template-columns: minmax(0, 1fr) 30px;
+  grid-template-rows: 30px auto; gap: 2px 8px;
+  height: auto; min-height: 76px; padding: 7px 14px;
+}
+.task-topbar > .top-left { grid-area: 1 / 1; width: 100%; min-width: 0; }
+.task-topbar .task-h { flex: 1 1 auto; min-width: 0; max-width: none; }
+.task-topbar .title-input { flex: 1 1 auto; width: 0; min-width: 0; max-width: 100%; }
+.task-topbar .state-chip { flex: none; white-space: nowrap; }
+.task-topbar .state-chip svg { flex: none; }
+.task-topbar > .task-panel-toggle { grid-area: 1 / 2; width: 30px; height: 30px; }
+.task-topbar > .task-context {
+  grid-area: 2 / 1 / 3 / -1; display: grid; min-width: 0; width: 100%;
+  grid-template-columns: minmax(40px, 1fr) auto minmax(44px, 1fr) 30px; gap: 4px;
+}
+.task-topbar > .task-context.no-git { grid-template-columns: minmax(40px, 1fr) auto 30px; }
+.task-context .chip { min-width: 0; max-width: 100%; padding: 0 6px; }
+.task-context .chip > svg, .task-context .dirty { flex: none; }
+.task-context .task-directory > span, .task-context .task-git > span {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.task-context .task-git { overflow: hidden; }
+.task-context .task-terminal { width: 30px; height: 28px; }
+.task-view .dock-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-view .dock-meta > .sid { flex: none; }
+
+.task-view > .right-panel {
+  grid-area: 1 / 2; width: 360px; max-width: 48cqw; min-width: 0; min-height: 0;
+}
+.task-view > .right-panel.wide { width: 440px; }
+.task-view .right-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) 30px; gap: 6px;
+  height: auto; min-height: 46px; padding: 8px 10px;
+}
+.task-view .right-head > .tabs { min-width: 0; flex-wrap: wrap; gap: 3px 2px; }
+.task-view .right-head .tabs button { flex: none; padding: 0 7px; gap: 4px; white-space: nowrap; }
+.task-view .right-head .tabs .tab-alert { background: var(--err); color: #fff; }
+.task-view .right-head > .task-panel-close { align-self: start; }
+.task-view > .preview:not(.full) {
+  grid-area: 1 / 2; width: var(--preview-width, 640px);
+  min-width: 320px; max-width: calc(100cqw - 320px); min-height: 0;
+}
+.task-view .pv-head > .btn, .task-view .pv-head > .icon-btn, .task-view .pv-head > .kind-badge { flex: none; }
+.task-view .pv-title { flex: 1; }
+
+/* 标题区的右边只有真正位于窗体右缘的面板需要让出 Windows 系统按钮区域。
+   面板页签另起于系统按钮下方，不能把 150px 从五个页签的可用宽度里扣掉。 */
+html[data-platform='win32'] .task-view .task-topbar { padding-right: 14px; }
+html[data-platform='win32'] .task-view:not(:has(> .right-panel, > .preview)) .task-topbar { padding-top: 50px; }
+html[data-platform='win32'] .task-view .right-head { padding-top: 50px; padding-right: 10px; }
+html[data-platform='win32'] .task-view .pv-head { height: 96px; padding-top: 50px; padding-right: 8px; }
+
+@container task-content (min-width: 1000px) {
+  .task-view .task-topbar {
+    min-height: 46px; grid-template-columns: minmax(0, 1fr) minmax(0, 540px) 30px;
+    grid-template-rows: 30px; gap: 8px;
+  }
+  .task-topbar > .task-context { grid-area: 1 / 2; }
+  .task-topbar > .task-panel-toggle { grid-area: 1 / 3; }
+}
+@container task-content (max-width: 440px) {
+  .task-context .task-memory { width: 30px; justify-content: center; padding: 0; }
+  .task-context .task-memory > span { display: none; }
+  .task-view .task-topbar { padding-left: 10px; padding-right: 10px; }
+}
+/* 任务区不足以容纳双列时，下移面板而不覆盖对话或工具栏。
+   该阈值也会随项目栏拖宽生效，即使窗口本身很宽。 */
+@container task-layout (max-width: 760px) {
+  .task-view > .task-main { grid-column: 1 / -1; }
+  .task-view > .right-panel, .task-view > .preview:not(.full) {
+    grid-area: 2 / 1 / 3 / -1; width: 100%; min-width: 0; max-width: none;
+    height: min(42vh, 340px); border-left: 0; border-top: 1px solid var(--border);
+  }
+  .task-view > .preview:not(.full) { height: min(52vh, 440px); }
+  .task-view > .preview:not(.full) .pv-resizer { display: none; }
+  html[data-platform='win32'] .task-view .task-topbar { padding-top: 50px; }
+  html[data-platform='win32'] .task-view .right-head { padding-top: 8px; }
+  html[data-platform='win32'] .task-view > .preview:not(.full) .pv-head { height: 46px; padding-top: 0; }
+}

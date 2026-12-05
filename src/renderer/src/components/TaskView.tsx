@@ -1,9 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, ListChecks, PanelRight, Paperclip, ScrollText, Server, SquareTerminal, FilePen } from 'lucide-react'
-import { collectFileChanges } from '@shared/timeline'
-import { isLive } from '@shared/services'
+import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, PanelRight, SquareTerminal } from 'lucide-react'
 import { api } from '../api'
-import { EMPTY_ITEMS, projectServices, selectActiveTask, useStore } from '../store'
+import { EMPTY_ITEMS, selectActiveTask, useStore } from '../store'
 import { baseName, cx, homeShort, resumeCommand } from '../utils'
 import { clearHighlight, collectRanges, setHighlight, tokensOf } from '../highlight'
 import { LostBanner, PendingCards } from './Cards'
@@ -41,7 +39,6 @@ export function TaskView() {
   const items = useStore((s) => (task ? (s.timelines[task.id] ?? EMPTY_ITEMS) : EMPTY_ITEMS))
   const loading = useStore((s) => (task ? !!s.loadingHistory[task.id] : false))
   const rightOpen = useStore((s) => s.rightOpen)
-  const rightTab = useStore((s) => s.rightTab)
   const toggleRight = useStore((s) => s.toggleRight)
   const git = useStore((s) => (task ? s.git[task.cwd] : null))
   const app = useStore((s) => s.app)
@@ -57,10 +54,6 @@ export function TaskView() {
   const findOpen = useStore((s) => s.findOpen)
   const jump = useStore((s) => s.jump)
   const openPreview = useStore((s) => s.openPreview)
-  const nFiles = useStore((s) => (task ? new Set((s.outputs[task.id] ?? []).map((o) => o.path)).size : 0))
-  const services = useStore((s) => s.services)
-  const svcCrashed = task ? projectServices(services, task.cwd).some((v) => v.run.status === 'crashed') : false
-  const nSvc = task ? projectServices(services, task.cwd).filter((v) => isLive(v.run.status)).length : 0
 
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -117,7 +110,6 @@ export function TaskView() {
   }, [jump, task, loading, items])
 
   if (!task) return null
-  const nChanges = collectFileChanges(items).length
   const running = task.state === 'running' || task.state === 'waiting'
   const last = items[items.length - 1]
   const showWorking = task.state === 'running' && !(last?.kind === 'text' && last.streaming)
@@ -125,7 +117,7 @@ export function TaskView() {
   return (
     <div className="view task-view">
       <div className="task-main">
-        <div className="topbar drag">
+        <div className="topbar task-topbar drag">
           <div className="top-left">
             {editing ? (
               <input
@@ -145,7 +137,7 @@ export function TaskView() {
                 }}
               />
             ) : (
-              <h2 className="task-h" data-tip="双击或按 Enter 重命名任务" role="button" tabIndex={0} onDoubleClick={() => (setTitle(task.title), setEditing(true))} onKeyDown={(e) => {
+              <h2 className="task-h no-drag" title={task.title} data-tip="双击或按 Enter 重命名任务" role="button" tabIndex={0} onDoubleClick={() => (setTitle(task.title), setEditing(true))} onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault()
                   setTitle(task.title)
@@ -155,49 +147,31 @@ export function TaskView() {
                 {task.title}
               </h2>
             )}
-            <span className={cx('state-chip', task.state)}>
+            <span className={cx('state-chip', task.state)} role="status" aria-label={`任务状态：${STATE_LABEL[task.state]}`}>
               {task.state === 'running' && <Spinner size={11} />}
               {STATE_LABEL[task.state]}
             </span>
           </div>
-          <div className="top-right">
-            <button className="chip ghost" onClick={() => void api.projects.reveal(task.cwd)} data-tip="在文件管理器中打开工作文件夹">
-              {task.dirMode === 'worktree' ? <GitFork size={13} /> : <FolderOpen size={13} />} <span title={`工作文件夹：${task.cwd}${task.dirMode === 'worktree' ? '（独立的 Git 副本）' : task.dirMode === 'folder' ? '（这个任务的专属文件夹）' : ''}`}>{baseName(task.cwd)}</span>
+          <div className={cx('top-right task-context', !git && 'no-git')}>
+            <button className="chip ghost task-directory" onClick={() => void api.projects.reveal(task.cwd)} aria-label={`打开工作文件夹：${task.cwd}`} title={`工作文件夹：${task.cwd}${task.dirMode === 'worktree' ? '（独立的 Git 副本）' : task.dirMode === 'folder' ? '（这个任务的专属文件夹）' : ''}`} data-tip={`在文件管理器中打开工作文件夹\n${task.cwd}`}>
+              {task.dirMode === 'worktree' ? <GitFork size={13} /> : <FolderOpen size={13} />} <span>{baseName(task.cwd)}</span>
             </button>
-            <button className="chip ghost" onClick={() => openMemory(task.id)} data-tip="查看、修改或清空 Claude 记忆">
-              <Brain size={13} /> 记忆：{MEM_SHORT[task.memory ?? 'project']}
+            <button className="chip ghost task-memory" onClick={() => openMemory(task.id)} aria-label={`记忆：${MEM_SHORT[task.memory ?? 'project']}`} data-tip={`查看、修改或清空 Claude 记忆（${MEM_SHORT[task.memory ?? 'project']}）`}>
+              <Brain size={13} /> <span>记忆：{MEM_SHORT[task.memory ?? 'project']}</span>
             </button>
             {git && (
-              <span className="chip ghost static" title={`${git.dirty} 个未提交改动`}>
-                <GitBranch size={13} /> {git.branch}
+              <span className="chip ghost static task-git no-drag" tabIndex={0} aria-label={`Git 分支：${git.branch}，${git.dirty} 个未提交改动`} title={`Git 分支：${git.branch}\n${git.dirty} 个未提交改动`} data-tip={`Git 分支：${git.branch}\n${git.dirty} 个未提交改动`}>
+                <GitBranch size={13} /> <span>{git.branch}</span>
                 {git.dirty > 0 && <i className="dirty">{git.dirty}</i>}
               </span>
             )}
-            <button className="icon-btn" data-tip="在终端中继续当前会话" aria-label="在终端中继续当前会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
+            <button className="icon-btn task-terminal" data-tip="在终端中继续当前会话" aria-label="在终端中继续当前会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
               <SquareTerminal size={16} />
             </button>
-            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'services' && 'on')} data-tip={rightOpen && !preview && rightTab === 'services' ? '收起服务面板' : '查看服务输出与启停工具'} aria-label={rightOpen && !preview && rightTab === 'services' ? '收起服务面板' : '打开服务面板'} onClick={() => toggleRight('services')}>
-              <Server size={16} />
-              {(nSvc > 0 || svcCrashed) && <i className={cx('mini-badge', svcCrashed ? 'bad' : 'live')}>{svcCrashed ? '!' : nSvc}</i>}
-            </button>
-            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'changes' && 'on')} data-tip={rightOpen && !preview && rightTab === 'changes' ? '收起文件改动面板' : '查看本任务的文件改动'} aria-label={rightOpen && !preview && rightTab === 'changes' ? '收起文件改动面板' : '打开文件改动面板'} onClick={() => toggleRight('changes')}>
-              <FilePen size={16} />
-              {nChanges > 0 && <i className="mini-badge">{nChanges}</i>}
-            </button>
-            <button className={cx('icon-btn', rightOpen && !preview && rightTab === 'files' && 'on')} data-tip={rightOpen && !preview && rightTab === 'files' ? '收起任务文件列表' : '查看产出、修改或展示过的文件'} aria-label={rightOpen && !preview && rightTab === 'files' ? '收起任务文件列表' : '打开任务文件列表'} onClick={() => toggleRight('files')}>
-              <Paperclip size={16} />
-              {nFiles > 0 && <i className="mini-badge">{nFiles}</i>}
-            </button>
-            <button className="icon-btn" data-tip={rightOpen && !preview && rightTab === 'plan' ? '收起任务进度' : '查看任务清单与完成进度'} aria-label={rightOpen && !preview && rightTab === 'plan' ? '收起任务进度' : '查看任务进度'} onClick={() => toggleRight('plan')}>
-              <ListChecks size={16} />
-            </button>
-            <button className="icon-btn" data-tip={rightOpen && !preview && rightTab === 'activity' ? '收起任务操作记录' : '查看当前任务的操作记录'} aria-label={rightOpen && !preview && rightTab === 'activity' ? '收起任务操作记录' : '查看任务操作记录'} onClick={() => toggleRight('activity')}>
-              <ScrollText size={16} />
-            </button>
-            <button className={cx('icon-btn', (rightOpen || !!preview) && 'on')} data-tip={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} aria-label={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} onClick={() => toggleRight()}>
-              <PanelRight size={16} />
-            </button>
           </div>
+          <button className={cx('icon-btn task-panel-toggle', (rightOpen || !!preview) && 'on')} data-tip={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} aria-label={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} aria-expanded={rightOpen || !!preview} aria-controls="task-side-panel" onClick={() => toggleRight()}>
+            <PanelRight size={16} />
+          </button>
         </div>
 
         <div className="scroll-wrap">

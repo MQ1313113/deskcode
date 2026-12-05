@@ -28,6 +28,7 @@ export function PreviewPane({ taskId, cwd, items }: { taskId: string; cwd: strin
   const [rev, setRev] = useState(0)
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const [w, setW] = useState(() => Number(localStorage.getItem(W_KEY)) || 640)
+  const pane = useRef<HTMLElement>(null)
 
   const list = useMemo(() => {
     const base = p?.list?.length ? p.list : allTaskFiles(items, cwd, home, outputs)
@@ -67,13 +68,18 @@ export function PreviewPane({ taskId, cwd, items }: { taskId: string; cwd: strin
   if (!p) return null
   const startDrag = (e: React.MouseEvent) => {
     e.preventDefault()
-    const max = () => Math.max(380, window.innerWidth - 520)
-    const move = (ev: MouseEvent) => setW(Math.max(380, Math.min(max(), window.innerWidth - ev.clientX)))
+    const widthAt = (x: number) => {
+      const bounds = pane.current?.parentElement?.getBoundingClientRect()
+      if (!bounds) return w
+      return Math.max(320, Math.min(Math.max(320, bounds.width - 320), bounds.right - x))
+    }
+    const move = (ev: MouseEvent) => setW(widthAt(ev.clientX))
     const up = (ev: MouseEvent) => {
       document.removeEventListener('mousemove', move)
       document.removeEventListener('mouseup', up)
       document.body.classList.remove('dragging')
-      const nw = Math.max(380, Math.min(max(), window.innerWidth - ev.clientX))
+      const nw = widthAt(ev.clientX)
+      setW(nw)
       localStorage.setItem(W_KEY, String(nw))
     }
     document.body.classList.add('dragging')
@@ -87,7 +93,7 @@ export function PreviewPane({ taskId, cwd, items }: { taskId: string; cwd: strin
   const name = st?.name ?? p.path.split(/[\\/]/).pop()
   const dir = dirNameOf(p.path)
   return (
-    <aside className={cx('preview', full && 'full')} style={full ? undefined : { width: w }}>
+    <aside id="task-side-panel" ref={pane} className={cx('preview', full && 'full')} aria-label="文件预览" style={full ? undefined : { '--preview-width': `${w}px` } as React.CSSProperties}>
       {!full && <div className="pv-resizer" onMouseDown={startDrag} />}
       <div className="pv-head drag">
         <button className="btn sm ghost" onClick={back} data-tip="关闭预览并返回任务文件列表"><ChevronLeft size={14} /> 文件</button>

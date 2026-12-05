@@ -107,30 +107,34 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
   const toggle = useStore((s) => s.toggleRight)
   const nChanges = useMemo(() => collectFileChanges(items).length, [items])
   const services = useStore((s) => s.services)
-  const nSvc = useMemo(() => projectServices(services, cwd).filter((v) => isLive(v.run.status)).length, [services, cwd])
+  const currentServices = useMemo(() => projectServices(services, cwd), [services, cwd])
+  const nSvc = currentServices.filter((v) => isLive(v.run.status)).length
+  const svcCrashed = currentServices.some((v) => v.run.status === 'crashed')
+  const nFiles = useStore((s) => new Set((s.outputs[taskId] ?? []).map((o) => o.path)).size)
   const tabs: { id: RightTab; label: string; n?: number }[] = [
     { id: 'services', label: '服务', n: nSvc },
     { id: 'changes', label: '改动', n: nChanges },
-    { id: 'files', label: '文件' },
+    { id: 'files', label: '文件', n: nFiles },
     { id: 'plan', label: '进度' },
     { id: 'activity', label: '记录' }
   ]
   return (
-    <aside className={cx('right-panel', tab === 'services' && 'wide')}>
-      <div className="right-head">
-        <div className="tabs">
+    <aside id="task-side-panel" className={cx('right-panel', tab === 'services' && 'wide')} aria-label="任务面板">
+      <div className="right-head drag">
+        <div className="tabs" role="tablist" aria-label="任务面板内容">
           {tabs.map((t) => (
-            <button key={t.id} className={cx(tab === t.id && 'on')} onClick={() => useStore.setState({ rightTab: t.id })}>
+            <button key={t.id} id={`task-tab-${t.id}`} data-panel-tab={t.id} role="tab" aria-selected={tab === t.id} aria-controls="task-panel-content" aria-label={`${t.label}${t.n ? `（${t.n}）` : ''}${t.id === 'services' && svcCrashed ? '，有服务异常退出' : ''}`} className={cx(tab === t.id && 'on')} onClick={() => useStore.setState({ rightTab: t.id })}>
               {t.label}
-              {!!t.n && <i>{t.n}</i>}
+              {!!t.n && <i className="tab-count">{t.n}</i>}
+              {t.id === 'services' && svcCrashed && <i className="tab-alert" aria-label="有服务异常退出" title="有服务异常退出">!</i>}
             </button>
           ))}
         </div>
-        <button className="icon-btn" onClick={() => toggle()} data-tip="收起右侧面板" aria-label="收起右侧面板">
+        <button className="icon-btn task-panel-close" onClick={() => toggle()} data-tip="收起右侧面板" aria-label="收起右侧面板">
           <X size={15} />
         </button>
       </div>
-      <div className={cx('right-body', tab === 'services' && 'fill')}>
+      <div id="task-panel-content" role="tabpanel" aria-labelledby={`task-tab-${tab}`} className={cx('right-body', tab === 'services' && 'fill')}>
         {tab === 'services' && <ServicesTab taskId={taskId} cwd={cwd} />}
         {tab === 'changes' && <Changes items={items} cwd={cwd} />}
         {tab === 'files' && <FilesTab taskId={taskId} items={items} cwd={cwd} />}
