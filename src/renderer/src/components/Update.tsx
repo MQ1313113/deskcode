@@ -83,7 +83,7 @@ export function UpdateDialog() {
     body = (
       <>
         <div className="upd-head">v{info.version} 已下载并校验通过</div>
-        <div className="upd-sub">点击“重启并更新”，会先询问正在运行的任务和服务是否退出；确认后启动更新程序，自动替换文件并重新打开。沿用原 DeskCode 数据目录；更新不会删除任务历史、设置或本机 CLI 配置。</div>
+        <div className="upd-sub">点击“重启并更新”，会先询问正在运行的任务和服务是否退出；确认后启动更新程序，自动替换文件并重新打开。你的任务历史、设置和登录状态都不会受影响。</div>
         {(installError || u.error) && (
           <div className="upd-warn bad" role="alert"><CircleAlert size={14} /> {installError || u.error}</div>
         )}
@@ -227,7 +227,7 @@ export function UpdateSettings() {
       <h4>关于与更新</h4>
       <div className="field row">
         <div>
-          <label>DeskCode · v{u?.current ?? ''} · 正式稳定版</label>
+          <label>当前版本 v{u?.current ?? ''}</label>
           <small className={cx(u?.status === 'error' && !hasNew && 'bad-text')}>
             {line}
             {u?.lastCheck ? ` · 上次检查 ${new Date(u.lastCheck).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : ''}
@@ -252,7 +252,7 @@ export function UpdateSettings() {
       <div className="field row">
         <div>
           <label>自动检查更新</label>
-          <small>启动时和之后每隔几小时检查 GitHub 正式稳定版；不接收预览版</small>
+          <small>启动时和之后每隔几小时检查一次 GitHub 上的新版本</small>
         </div>
         <Toggle on={settings.autoCheckUpdate} label="自动检查更新" tip={settings.autoCheckUpdate ? '已开启：启动时及之后定期检查新版本' : '已关闭：只在你点击检查更新时检查'} onChange={(v) => void save({ autoCheckUpdate: v })} />
       </div>

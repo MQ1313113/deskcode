@@ -114,7 +114,7 @@ export function samePath(a: string, b: string): boolean {
   return /^[A-Za-z]:/.test(a) ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b)
 }
 
-/** 仅供可信应用界面的图片/PDF/媒体预览；不可信 HTML 必须使用主进程 htmlPreviewUrl 的随机根目录能力。 */
+/** 应用内文件协议地址：dcfile://local/<绝对路径> */
 export function fileUrl(p: string, v?: number): string {
   let s = p.replace(/\\/g, '/')
   if (!s.startsWith('/')) s = '/' + s

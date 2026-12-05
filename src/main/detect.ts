@@ -1,7 +1,6 @@
 // 从项目里识别可以作为服务运行的命令：package.json 脚本、docker compose、Makefile、Procfile、Django / FastAPI / Flask、Go
-// 仅做有界静态识别；绝不执行项目脚本、加载模块、读取 shell 配置或自动启动服务。
-import { closeSync, constants, existsSync, lstatSync, openSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, isAbsolute, join, relative } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, join, relative } from 'node:path'
 import { listServices } from './services'
 import { projectKey, type DetectedService, type ServiceReady } from '@shared/services'
 
@@ -9,20 +8,15 @@ const isWin = process.platform === 'win32'
 const SKIP = new Set(['node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', 'target', '.venv', 'venv', '__pycache__', '.cache', 'coverage', 'release', 'vendor', '.idea', '.vscode'])
 
 const read = (p: string) => {
-  let fd: number | undefined
   try {
-    const st = lstatSync(p)
-    if (!st.isFile() || st.isSymbolicLink() || st.size > 512 * 1024) return ''
-    fd = openSync(p, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
-    return readFileSync(fd, 'utf8')
+    return readFileSync(p, 'utf8')
   } catch {
     return ''
-  } finally { if (fd !== undefined) closeSync(fd) }
+  }
 }
 const isFile = (p: string) => {
   try {
-    const st = lstatSync(p)
-    return st.isFile() && !st.isSymbolicLink()
+    return statSync(p).isFile()
   } catch {
     return false
   }
@@ -85,7 +79,7 @@ function fromPackageJson(dir: string, root: string, out: DetectedService[], labe
   const scripts: Record<string, string> = pkg?.scripts ?? {}
   const pm = pmOf(dir, root)
   for (const [name, cmd] of Object.entries(scripts)) {
-    if (!/^[A-Za-z0-9_:.-]{1,128}$/.test(name) || typeof cmd !== 'string' || NOT_SERVICE.test(name) || /^(pre|post)/.test(name)) continue
+    if (typeof cmd !== 'string' || NOT_SERVICE.test(name) || /^(pre|post)/.test(name)) continue
     if (!NAME_RE.test(name) && !SERVER_RE.test(cmd)) continue
     if (/\bbuild\b/.test(cmd) && !SERVER_RE.test(cmd)) continue
     const port = portOfScript(cmd)
@@ -218,8 +212,7 @@ function scanDir(dir: string, root: string, out: DetectedService[], label: strin
 
 export function detectServices(cwd: string): DetectedService[] {
   const out: DetectedService[] = []
-  if (!cwd || !isAbsolute(cwd)) return out
-  try { const st = lstatSync(cwd); if (!st.isDirectory() || st.isSymbolicLink()) return out } catch { return out }
+  if (!cwd || !existsSync(cwd)) return out
   scanDir(cwd, cwd, out, '')
   // 再看一层子目录（前后端分开放的项目很常见：web/、api/、frontend/、backend/、apps/*）
   let names: string[] = []
@@ -229,21 +222,17 @@ export function detectServices(cwd: string): DetectedService[] {
     /* ignore */
   }
   const dirs: string[] = []
-  for (const n of names.slice(0, 200)) {
+  for (const n of names) {
     if (SKIP.has(n) || n.startsWith('.')) continue
     const full = join(cwd, n)
     try {
-      const st = lstatSync(full)
-      if (!st.isDirectory() || st.isSymbolicLink()) continue
+      if (!statSync(full).isDirectory()) continue
     } catch {
       continue
     }
     if (n === 'apps' || n === 'packages' || n === 'services') {
       try {
-        for (const k of readdirSync(full).slice(0, 200)) {
-          const st = lstatSync(join(full, k))
-          if (!k.startsWith('.') && st.isDirectory() && !st.isSymbolicLink()) dirs.push(join(full, k))
-        }
+        for (const k of readdirSync(full)) if (!k.startsWith('.') && statSync(join(full, k)).isDirectory()) dirs.push(join(full, k))
       } catch {
         /* ignore */
       }

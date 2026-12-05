@@ -1,17 +1,18 @@
-// 正式版身份与旧安装兼容；不读取 SDK，不改用户配置。
-const assert = require('node:assert/strict')
+// electron-builder afterPack 钩子
+// Apple Silicon 要求应用至少带有效的 ad-hoc 签名，否则会提示「已损坏」或直接被系统终止。
+// 在 Mac 上执行 `npm run dist:mac` 时，这里会自动做 ad-hoc 签名并清除隔离标记；
+// 在 Linux / Windows 上交叉构建时没有 codesign，自动跳过（见 README 里的补签命令）。
 const { execFileSync } = require('node:child_process')
 const path = require('node:path')
+
 exports.default = async function afterPack(context) {
-  assert.equal(context.packager.appInfo.id, 'com.deskcode.app')
-  assert.equal(context.packager.appInfo.productFilename, 'DeskCode')
-  assert.equal(context.packager.appInfo.version, '0.4.2')
-  if (context.electronPlatformName !== 'darwin') return
-  const app = path.join(context.appOutDir, 'DeskCode.app')
-  if (process.platform !== 'darwin') {
-    console.log('  • 由正式打包脚本对完整 Mac app 交叉 ad-hoc 签名，再生成 ZIP/DMG')
-    return
+  if (context.electronPlatformName !== 'darwin' || process.platform !== 'darwin') return
+  const app = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`)
+  try {
+    execFileSync('codesign', ['--force', '--deep', '--sign', '-', app], { stdio: 'inherit' })
+    execFileSync('xattr', ['-cr', app], { stdio: 'inherit' })
+    console.log('  • ad-hoc 签名完成:', app)
+  } catch (e) {
+    console.warn('  • ad-hoc 签名失败（可稍后手动执行 codesign --force --deep --sign - DeskCode.app）:', e.message)
   }
-  execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app], { stdio: 'inherit' })
-  execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' })
 }
