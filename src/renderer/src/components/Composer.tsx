@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowUp, FileText, Folder, Paperclip, ShieldAlert, Square, X } from 'lucide-react'
+import { ArrowUp, FileText, Folder, Paperclip, Square, X } from 'lucide-react'
 import { MODE_OPTIONS, type FileHit, type FileKind, type ImageAttachment, type PermissionMode } from '@shared/types'
 import { INLINE_IMAGE_MAX, INLINE_MIME, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
 import { baseNameOf, fmtSize, kindOf } from '@shared/files'
 import { api } from '../api'
-import { Select } from './ui'
+import { Modal, Select } from './ui'
 import { KindBadge } from './Files'
 import { ModelSelect } from './ModelSelect'
 import { useStore } from '../store'
@@ -12,9 +12,7 @@ import { cx, fileToAttachment } from '../utils'
 
 type Img = ImageAttachment & { preview: string; path?: string }
 type Att = FileAttachment & { kind: FileKind }
-type Draft = { text: string; images: Img[]; files: Att[] }
-const drafts = new Map<string, Draft>()
-const previousDrafts = new Map<string, Draft>()
+const drafts = new Map<string, { text: string; images: Img[]; files: Att[] }>()
 const MAX_IMAGES = 8
 const MAX_SAVE = 200 * 1024 * 1024 // 没有本机路径、需要先存一份的文件（例如从网页复制的）最大 200 MB
 
@@ -22,9 +20,6 @@ interface Props {
   draftKey: string
   cwd: string
   mode: PermissionMode
-  fullAccessConfirmed?: boolean
-  newTask?: boolean
-  permissionBusy?: boolean
   model: string
   onMode: (m: PermissionMode) => void
   onModel: (m: string) => void
@@ -32,11 +27,11 @@ interface Props {
   big?: boolean
   placeholder?: string
   autoFocus?: boolean
-  onSend: (text: string, images: Img[], files: FileAttachment[], signal: AbortSignal) => Promise<boolean>
+  onSend: (text: string, images: Img[], files: FileAttachment[]) => void
   onStop?: () => void
 }
 
-export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, permissionBusy, model, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
+export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
   const init = drafts.get(draftKey)
   const [text, setText] = useState(init?.text ?? '')
   const [images, setImages] = useState<Img[]>(init?.images ?? [])
@@ -44,10 +39,7 @@ export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, pe
   const [mention, setMention] = useState<{ start: number; q: string } | null>(null)
   const [hits, setHits] = useState<FileHit[]>([])
   const [sel, setSel] = useState(0)
-  const [previous, setPrevious] = useState(previousDrafts.get(draftKey))
-  const [sending, setSending] = useState(false)
-  const sendingRef = useRef(false)
-  const pending = useRef<AbortController | null>(null)
+  const [bypassAsk, setBypassAsk] = useState(false)
   const [drag, setDrag] = useState(false)
   const ta = useRef<HTMLTextAreaElement>(null)
   const root = useRef<HTMLDivElement>(null)
@@ -73,10 +65,7 @@ export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, pe
   // 草稿持久化（切换任务不丢失）
   const latest = useRef({ text, images, files })
   latest.current = { text, images, files }
-  useEffect(() => () => {
-    drafts.set(draftKey, latest.current)
-    pending.current?.abort()
-  }, [draftKey])
+  useEffect(() => () => void drafts.set(draftKey, latest.current), [draftKey])
 
   useLayoutEffect(() => {
     const el = ta.current
@@ -211,55 +200,15 @@ export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, pe
   }
 
   const canSend = !!(text.trim() || images.length || files.length)
-  const send = async () => {
-    const draft = latest.current
-    if (permissionBusy || sendingRef.current || !(draft.text.trim() || draft.images.length || draft.files.length)) return
-    if (mode === 'bypassPermissions' && fullAccessConfirmed !== true) {
-      onMode('bypassPermissions')
-      return
-    }
-    sendingRef.current = true
-    setSending(true)
-    pending.current?.abort()
-    const controller = new AbortController()
-    pending.current = controller
-    previousDrafts.set(draftKey, draft)
-    setPrevious(draft)
-    const out: FileAttachment[] = [...draft.files.map(({ kind: _k, ...f }) => f), ...draft.images.filter((i) => i.path).map((i) => ({ path: i.path!, name: i.name || baseNameOf(i.path!), inline: true }))]
-    // 同步更新 ref，防止重渲染前的快速双击、卸载清理存回已清空的草稿。
-    latest.current = { text: '', images: [], files: [] }
+  const send = () => {
+    if (!canSend) return
+    const out: FileAttachment[] = [...files.map(({ kind: _k, ...f }) => f), ...images.filter((i) => i.path).map((i) => ({ path: i.path!, name: i.name || baseNameOf(i.path!), inline: true }))]
+    onSend(text.trim(), images, out)
     setText('')
     setImages([])
     setFiles([])
     setMention(null)
     drafts.delete(draftKey)
-    try {
-      await onSend(draft.text.trim(), draft.images, out, controller.signal)
-    } catch {
-      toast('发送失败，可取回上条草稿；未自动重发')
-    } finally {
-      sendingRef.current = false
-      setSending(false)
-    }
-  }
-
-  const recover = () => {
-    if (!previous) return
-    // 取消尚未派发的续发；不撤回已发消息，也不自动发送取回内容。
-    pending.current?.abort()
-    const current = latest.current
-    const keep = current.text || current.images.length || current.files.length ? current : undefined
-    if (keep) previousDrafts.set(draftKey, keep)
-    else previousDrafts.delete(draftKey)
-    setPrevious(keep)
-    latest.current = previous
-    drafts.set(draftKey, previous)
-    setText(previous.text)
-    setImages(previous.images)
-    setFiles(previous.files)
-    setMention(null)
-    if (keep) toast('已取回上条草稿；当前草稿也已保留，可再次点按切换')
-    ta.current?.focus()
   }
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -285,8 +234,7 @@ export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, pe
     }
   }
 
-  const modeItems = MODE_OPTIONS.map((m) => ({ value: m.value, label: m.label, hint: m.hint, danger: m.danger, disabled: permissionBusy }))
-  const fullAccess = mode === 'bypassPermissions' && fullAccessConfirmed === true
+  const modeItems = MODE_OPTIONS.map((m) => ({ value: m.value, label: m.label, hint: m.hint, danger: m.danger }))
   const isMac = platform === 'darwin'
 
   return (
@@ -350,17 +298,6 @@ export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, pe
           ))}
         </div>
       )}
-      {mode === 'bypassPermissions' && (
-        <div className="composer-access" role="status">
-          <ShieldAlert size={15} aria-hidden="true" />
-          <div>
-            <b>{fullAccess ? (newTask ? '已确认：仅此新任务完全允许' : '完全允许已开启：仅当前任务') : '完全允许尚未确认，发送前需确认'}</b>
-            <span>{fullAccess ? `编辑、删除文件和运行命令不再逐次询问；${newTask ? '创建后重启仍保留' : '重启仍保留'}` : '未获确认，不会以完全允许发送'} · 非 OS 沙箱 · 不影响其他任务及全局默认</span>
-          </div>
-          <button type="button" className="link-btn" disabled={permissionBusy} onClick={() => onMode('default')}>切回每次询问</button>
-        </div>
-      )}
-      {permissionBusy && <div className="composer-mode-pending" role="status">正在保存任务权限… 生效前仍以当前权限为准，请稍后发送。</div>}
       <textarea
         ref={ta}
         rows={big ? 3 : 1}
@@ -395,28 +332,53 @@ export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, pe
           <Select
             up
             value={mode}
-            tip={`选择 Claude 的操作权限；当前${MODE_OPTIONS.find((m) => m.value === mode)?.label ?? mode}${mode === 'bypassPermissions' ? (fullAccess ? '，编辑、删除文件和运行命令不再逐次询问' : '，尚未确认，不会以完全允许发送') : ''}`}
+            tip={`选择 Claude 的操作权限；当前${MODE_OPTIONS.find((m) => m.value === mode)?.label ?? mode}${mode === 'bypassPermissions' ? '，修改文件和运行命令不再询问' : ''}`}
             items={modeItems}
             width={250}
-            onChange={(v) => onMode(v as PermissionMode)}
-            render={(c) => <>{mode === 'bypassPermissions' && <ShieldAlert size={13} />}{c?.label}{mode === 'bypassPermissions' && !fullAccess ? ' · 未确认' : ''}</>}
+            onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
+            render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{c?.label}</>}
           />
           <ModelSelect up value={model} onChange={onModel} cwd={cwd} />
         </div>
         <div className="composer-right">
-          {previous && <button type="button" className="link-btn" onClick={recover} data-tip="取回原文本和附件；取消尚未派发的信任续发，不会自动发送或撤回已发消息">取回上条草稿</button>}
           <span className="kbd-hint">{isMac ? '⏎ 发送 · ⇧⏎ 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
           {running && !canSend ? (
             <button className="send stop" onClick={onStop} data-tip="停止当前任务的运行，保留对话记录" aria-label="停止当前任务">
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button className="send" disabled={!canSend || sending || permissionBusy} onClick={() => void send()} data-tip={permissionBusy ? '正在保存权限，请稍后发送' : sending ? '正在派发；仍可输入或取回草稿' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
+            <button className="send" disabled={!canSend} onClick={send} data-tip={!canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
               <ArrowUp size={17} />
             </button>
           )}
         </div>
       </div>
+      {bypassAsk && (
+        <Modal
+          title="启用「完全放行」？"
+          width={440}
+          onClose={() => setBypassAsk(false)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setBypassAsk(false)}>
+                取消
+              </button>
+              <button
+                className="btn danger solid"
+                data-tip="允许 Claude 不经询问修改、删除文件并运行任意命令"
+                onClick={() => {
+                  setBypassAsk(false)
+                  onMode('bypassPermissions')
+                }}
+              >
+                我了解风险，启用
+              </button>
+            </>
+          }
+        >
+          <p className="warn-text">在此模式下，Claude 可以不经询问直接修改、删除文件，并运行任意命令。建议仅在已用 Git 管理、可随时回滚的项目里使用。</p>
+        </Modal>
+      )}
     </div>
   )
 }

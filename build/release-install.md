@@ -1,44 +1,45 @@
-# DeskCode 0.4.3 安装与更新
+---
 
-> 本说明随 0.4.3 本地发布候选准备，不表示远端已发布。正式发布后从原客户端更新，或使用已核对来源和 SHA-256 的本版交付文件。0.4.2 原说明保留于仓库 `docs/releases/0.4.2-install.md` 历史档案。
+## 下载哪个文件
 
-## 从原客户端更新
-
-使用 `0.3.7` 或 `0.4.2` 时不用先卸载、清理数据，也不用先安装 `0.4.0`。打开原 **DeskCode**，点左下角版本号 →「检查更新」，确认目标为 **v0.4.3**。点「下载并更新」，等下载和校验完成，保存工作，再点「重启并更新」。后台自动下载也仍由你决定何时重启；重启会结束正在运行的任务。完成后左下角应显示 **v0.4.3**。
-
-Mac 从「应用程序」里的 `DeskCode.app` 启动，不从 DMG 内运行；安装位置必须可写。Windows x64 个人安装版使用安装器，免安装版使用 ZIP，不自动转换形态。系统级安装、权限不足或安装登记不一致时，请按客户端安全提示从[正式发布列表](https://github.com/MQ1313113/deskcode/releases)选择已正式发布的版本手动处理，不删除个人数据。
-
-## 首次或手动安装
-
-| 设备与形态 | 本版附件 | 使用方法 |
+| 你的电脑 | 推荐下载 | 怎么装 |
 | --- | --- | --- |
-| M 系列 Mac | `DeskCode-0.4.3-mac-arm64.dmg` | 打开后把 `DeskCode.app` 拖入「应用程序」 |
-| Mac 应用内更新 | `DeskCode-0.4.3-mac-arm64.zip` | 原客户端自动选择，根目录为 `DeskCode.app` |
-| Windows x64 个人安装版 | `DeskCode-0.4.3-win-x64-setup.exe` | 按原安装位置覆盖安装 |
-| Windows x64 免安装版 | `DeskCode-0.4.3-win-x64.zip` | 手动使用时完整解压到空目录，打开其中 `DeskCode.exe` |
+| Mac（M 系列芯片） | `DeskCode-{{VERSION}}-mac-arm64.dmg` | 双击打开，把 DeskCode 拖到 Applications |
+| Mac（喜欢安装向导） | `DeskCode-{{VERSION}}-mac-arm64.pkg` | 双击 → 继续 → 安装，装好自动打开 |
+| Windows 10 / 11（64 位） | `DeskCode-{{VERSION}}-win-x64-setup.exe` | 双击即装，不需要管理员权限 |
 
-未提供 Intel Mac 安装包或本版 PKG。Mac 使用 ad-hoc 签名，未获得 Apple Developer ID 签名或公证；Windows 安装器没有商业代码签名。系统可能提示未知发布者，请核实来源和校验值，不关闭全局安全保护。本文不声称本版已经完成用户 Mac 或原生 Windows 端到端安装。
+`.zip` 是给应用内更新用的，一般不用下载。`SHA256SUMS.txt` 可以用来核对文件是否完整。
 
-## 校验文件
+## Mac 最省事：一行命令安装（不会出现任何“无法验证”提示）
 
-`SHA256SUMS` 与 `SHA256SUMS.txt` 内容相同，均列出四个包的 SHA-256，保留两个名称和标准两空格格式，不替换成预览版名称或另一套 `latest.yml`。
+打开「终端」（启动台 → 其他 → 终端），粘贴下面这行，回车：
 
-手动下载后，在同目录使用对应命令核对：
-
-```sh
-# macOS：与清单中的对应条目比较
-shasum -a 256 DeskCode-0.4.3-mac-arm64.dmg
-# Linux 或已有 sha256sum 的终端
-sha256sum -c SHA256SUMS.txt
+```bash
+curl -fsSL https://raw.githubusercontent.com/{{REPO}}/main/scripts/install-mac.sh | bash
 ```
 
-```powershell
-# Windows PowerShell：与清单中的对应条目比较
-Get-FileHash .\DeskCode-0.4.3-win-x64-setup.exe -Algorithm SHA256
-```
+它会自动下载最新版、用 GitHub 官方的 SHA-256 校验、安装到「应用程序」并打开。网络不好时会自动断点续传，直连太慢会自动换加速线路。已经装过的再执行一次就是升级，任务记录和设置都会保留。
 
-## 数据与权限
+## Mac 用 DMG / PKG 安装：第一次打开要放行一次
 
-正式版继续使用原 `DeskCode` 数据目录；`DeskCodeClassicPreview` 的独立数据不会自动合并。升级不搬移项目文件、不扫描未登记的终端聊天。旧聊天是否可恢复依赖本机仍保存与该任务匹配的记录；未落盘的消息无法补回。已有目录首次继续工作可能需重新确认信任。
+![Mac 首次安装图解](https://raw.githubusercontent.com/{{REPO}}/main/docs/images/mac-install-guide.png)
 
-新「完全允许（当前任务）」必须显式确认，升级不会给旧任务自动开启。它不是操作系统沙箱，命令仍使用当前账户权限。开启、取消和切回方法见《新功能与使用提示》。不内置 CLI、不代登录、不改变 CC Switch 配置。
+DeskCode 是免费开源软件，没有购买 Apple 开发者证书（每年 99 美元）做公证，所以第一次打开时 macOS 会提示 **“Apple 无法验证……是否包含恶意软件”**。这不代表文件损坏或有病毒，按下面做一次就好：
+
+1. 在提示框里点 **「完成」**（不要点“移到废纸篓”）。
+2. 打开 **系统设置 → 隐私与安全性**，滚动到页面最下面。
+3. 在“已阻止打开 DeskCode”旁边点 **「仍要打开」**，再点「打开」并输入开机密码。
+
+之后双击就能直接打开，应用内更新也不会再提示。用 `.pkg` 时被拦下的是安装程序本身，同样按这 3 步放行 `.pkg`，装好后 DeskCode 会自动打开、不会再提示。
+
+> macOS 14 及更早的系统也可以在访达里 **按住 Control 点按** DeskCode → 打开 → 打开。macOS 15（Sequoia）起苹果取消了这个办法，只能用上面的“系统设置”方式。
+
+## Windows
+
+双击 `-setup.exe`。如果出现“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**（同样是因为没有购买代码签名证书，只会出现一次）。首次打开的「环境检测」会帮你装好 Git 和 Claude Code。
+
+从 0.3.5 或更早版本升级时，如果反复弹出标题带 `find` 的黑窗口：先保存工作并重启 Windows，不要先启动旧版 DeskCode。直接用上表的 Windows 安装程序覆盖安装即可，不用卸载。免安装版用户可以把 Windows 压缩包解压到一个新的空文件夹，再打开其中的 `DeskCode.exe`。在左下角核对版本号；不要删除任务或应用数据目录。
+
+## 已经装了旧版本
+
+点 DeskCode 左下角的版本号 →「检查更新」即可。如果应用内下载一直失败，直接下载上面的 `.dmg` / `-setup.exe` 覆盖安装（或在 Mac 上执行那行命令），任务记录和设置都会保留。

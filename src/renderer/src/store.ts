@@ -73,13 +73,10 @@ export interface ProjectDialogState {
 
 export interface StartParams {
   cwd: string
-  /** 固定草稿身份；信任续发、失败重试不能借用另一个草稿的授权。 */
-  draftId?: string
   text: string
   images: (ImageAttachment & { preview?: string })[]
   files: FileAttachment[]
   mode: PermissionMode
-  fullAccessConfirmed?: boolean
   model: string
   /** 这次新建任务时选的工作文件夹方式 / 记忆方式（没选 = 用项目里设好的默认） */
   setup?: TaskSetup
@@ -112,12 +109,10 @@ interface State {
   projectDialog: ProjectDialogState | null
   git: Record<string, { branch: string; dirty: number } | null>
 
-  draft: { id: string; cwd: string; mode: PermissionMode; fullAccessConfirmed?: boolean; model: string; dir?: DirMode; memory?: MemoryMode }
-  modeChanging: Record<string, boolean>
-  fullAccessPrompt: { key: number; cwd: string; title: string; isDraft: boolean; onOk: () => Promise<void> } | null
+  draft: { cwd: string; mode: PermissionMode; model: string; dir?: DirMode; memory?: MemoryMode }
   rightOpen: boolean
   rightTab: RightTab
-  trustPrompt: { key: number; cwd: string; onOk: () => Promise<void> } | null
+  trustPrompt: { cwd: string; onOk: () => void } | null
   toastMsg: string | null
   commands: SlashCommandInfo[]
 
@@ -173,19 +168,18 @@ interface State {
   openTask(id: string): Promise<void>
   openNew(cwd?: string): void
   setView(v: View): void
-  startTask(p: StartParams, signal?: AbortSignal): Promise<boolean>
-  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[], taskId?: string, signal?: AbortSignal): Promise<boolean>
+  startTask(p: StartParams): Promise<void>
+  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[]): Promise<void>
   loadModels(cwd?: string, force?: boolean): Promise<void>
   interrupt(): Promise<void>
   respondPerm(requestId: string, d: PermissionDecision): Promise<void>
-  setMode(mode: PermissionMode, taskId?: string): Promise<void>
-  setDraftMode(mode: PermissionMode): void
+  setMode(mode: PermissionMode): Promise<void>
   setModel(model: string): Promise<void>
   saveSettings(p: SettingsPatch): Promise<void>
   checkEnv(): Promise<EnvReport>
   runAutoFix(): Promise<void>
   toast(msg: string): void
-  patchDraft(p: Partial<Omit<State['draft'], 'id' | 'fullAccessConfirmed'>>): void
+  patchDraft(p: Partial<State['draft']>): void
   toggleRight(tab?: RightTab): void
   markNotifRead(id: string): Promise<void>
   clearEnvLogs(): void
@@ -210,62 +204,6 @@ let orgTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
 let jumpSeq = 0
-// 在第一次 await 之前上锁；组件重挂载或连续点击也不能重复派发。
-const dispatching = new Set<string>()
-let contextSeq = 0
-let promptSeq = 0
-
-function safeDefault(mode: PermissionMode): PermissionMode {
-  return mode === 'bypassPermissions' ? 'default' : mode
-}
-
-function newDraft(cwd: string, settings: Settings): State['draft'] {
-  return { id: crypto.randomUUID(), cwd, mode: safeDefault(settings.defaultPermissionMode), model: settings.defaultModel }
-}
-
-function offerTrust(cwd: string, proceed: () => Promise<boolean>, valid: () => boolean) {
-  let used = false
-  const prompt: NonNullable<State['trustPrompt']> = { key: ++promptSeq, cwd, onOk: async () => {
-    if (used || useStore.getState().trustPrompt !== prompt || !valid()) return
-    // 信任失败不关闭提示、不消费续发；重试仍使用这次派发捕获的目标和草稿。
-    if (!await api.projects.trust(cwd)) throw new Error('信任未成功，请重试；任务尚未发送')
-    if (useStore.getState().trustPrompt !== prompt || !valid()) return
-    used = true
-    useStore.setState({ trustPrompt: null })
-    void useStore.getState().refreshProjects().catch(() => undefined)
-    await proceed()
-  } }
-  useStore.setState({ trustPrompt: prompt })
-}
-
-async function applyTaskMode(id: string, mode: PermissionMode, fullAccessConfirmed = false): Promise<boolean> {
-  const s = useStore.getState()
-  if (s.modeChanging[id] || !s.tasks.some(t => t.id === id)) return false
-  useStore.setState(s => ({ modeChanging: { ...s.modeChanging, [id]: true } }))
-  try {
-    const r = await api.tasks.setMode(id, mode, fullAccessConfirmed)
-    if (r && !r.ok) throw new Error(r.error || '权限切换被拒绝')
-    // 不乐观写入权限或确认标记：以主进程返回的持久任务元数据为准。
-    const tasks = await api.tasks.list()
-    useStore.setState({ tasks })
-    const actual = tasks.find(t => t.id === id)
-    if (!actual || actual.permissionMode !== mode || (mode === 'bypassPermissions' && actual.fullAccessConfirmed !== true)) {
-      throw new Error('权限设置未生效，请重试')
-    }
-    return true
-  } catch (e) {
-    useStore.getState().toast(`权限切换失败：${errMsg(e)}；以当前显示的任务权限为准`)
-    return false
-  } finally {
-    useStore.setState(s => ({ modeChanging: { ...s.modeChanging, [id]: false } }))
-  }
-}
-
-function revokeDraftAccess(id: string) {
-  useStore.setState(s => s.draft.id === id && s.draft.mode === 'bypassPermissions'
-    ? { draft: { ...s.draft, mode: safeDefault(s.settings.defaultPermissionMode), fullAccessConfirmed: undefined } }
-    : {})
-}
 
 function builderFor(id: string): TimelineBuilder {
   let b = builders.get(id)
@@ -321,9 +259,7 @@ export const useStore = create<State>((set, get) => ({
   projectDialog: null,
   git: {},
 
-  draft: newDraft('', DEFAULT_SETTINGS),
-  modeChanging: {},
-  fullAccessPrompt: null,
+  draft: { cwd: '', mode: 'default', model: '' },
   rightOpen: false,
   rightTab: 'changes',
   trustPrompt: null,
@@ -357,12 +293,17 @@ export const useStore = create<State>((set, get) => ({
     inited = true
     const [app, settings] = await Promise.all([api.app.info(), api.settings.get()])
     document.documentElement.dataset.platform = app.platform
-    set({ app, settings, draft: newDraft('', settings) })
+    set({ app, settings, draft: { cwd: '', mode: settings.defaultPermissionMode, model: settings.defaultModel } })
 
     // ---- 事件接线 ----
     api.on('task:event', ({ taskId, msg }) => {
       const b = builderFor(taskId)
-      if (b.apply(msg)) scheduleFlush(taskId)
+      let changed = false
+      if (msg?.type === 'deskcode_error') {
+        b.addNotice('error', `任务异常中断：${msg.error}`)
+        changed = true
+      } else changed = b.apply(msg)
+      if (changed) scheduleFlush(taskId)
     })
     api.on('task:state', ({ taskId, state, pendingCount }) => {
       const exists = get().tasks.some((t) => t.id === taskId)
@@ -470,11 +411,11 @@ export const useStore = create<State>((set, get) => ({
     set({ ready: true })
     void get().loadModels(get().draft.cwd)
 
-    // 已装好 CLI 时直接使用经典首页；只有缺失必需环境才打开向导。
+    // 首次启动或环境不完整时打开向导
     void get()
       .checkEnv()
       .then((r) => {
-        if (!r.ready) set({ envOpen: true })
+        if (!get().settings.setupDone || !r.ready) set({ envOpen: true })
       })
   },
 
@@ -525,7 +466,7 @@ export const useStore = create<State>((set, get) => ({
       return null
     }
     await get().refreshProjects()
-    get().patchDraft({ cwd: r.path })
+    set((s) => ({ draft: { ...s.draft, cwd: r.path! } }))
     const shown = get().proj.names[r.path] || baseName(r.path)
     get().toast(r.already ? `「${shown}」已在项目列表中` : `已添加项目「${shown}」`)
     return r.path
@@ -541,7 +482,7 @@ export const useStore = create<State>((set, get) => ({
     const s = get()
     const active = s.tasks.find((t) => t.id === s.activeId)
     if (s.view === 'task' && active?.cwd === path) s.openNew(s.projects[0]?.path ?? '')
-    else if (s.draft.cwd === path) get().patchDraft({ cwd: s.projects[0]?.path ?? '' })
+    else if (s.draft.cwd === path) set((st) => ({ draft: { ...st.draft, cwd: st.projects[0]?.path ?? '' } }))
   },
   async renameProject(path, name) {
     await api.projects.rename(path, name)
@@ -581,8 +522,6 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async openTask(id) {
-    if (get().view !== 'task' || get().activeId !== id) contextSeq++
-    set({ fullAccessPrompt: null, trustPrompt: null })
     set((s) => ({ view: 'task', activeId: id, findOpen: s.activeId === id ? s.findOpen : false, ...(s.preview && s.preview.taskId !== id ? { preview: null, previewFull: false } : {}) }))
     void api.ui.setActiveTask(id)
     const t = get().tasks.find((x) => x.id === id)
@@ -608,138 +547,84 @@ export const useStore = create<State>((set, get) => ({
   },
 
   openNew(cwd) {
-    contextSeq++
     void api.ui.setActiveTask(null)
     // 目录沿用上次；权限模式 / 模型每次回到默认值，避免「完全放行」之类的高风险选择被带到下一个任务
-    set((s) => ({ view: 'new', activeId: null, fullAccessPrompt: null, trustPrompt: null, draft: newDraft(cwd ?? s.draft.cwd, s.settings) }))
+    set((s) => ({ view: 'new', activeId: null, draft: { cwd: cwd ?? s.draft.cwd, mode: s.settings.defaultPermissionMode, model: s.settings.defaultModel } }))
   },
 
   setView(v) {
-    if (get().view !== v) contextSeq++
     if (v !== 'task') void api.ui.setActiveTask(null)
-    set({ view: v, fullAccessPrompt: null, trustPrompt: null })
+    set({ view: v })
   },
 
-  async startTask(p, signal) {
-    if (dispatching.has('__new') || signal?.aborted) return false
-    const draftId = p.draftId ?? get().draft.id
-    const context = contextSeq
-    const confirmed = p.mode === 'bypassPermissions' && p.fullAccessConfirmed === true
-    if (p.mode === 'bypassPermissions' && (!confirmed || get().draft.id !== draftId || get().draft.fullAccessConfirmed !== true)) {
-      get().toast('请先明确确认「完全允许（当前任务）」；任务尚未发送')
-      return false
+  async startTask(p) {
+    if (!p.cwd) return get().toast('请先选择工作目录')
+    if (!(await api.projects.isTrusted(p.cwd))) {
+      set({ trustPrompt: { cwd: p.cwd, onOk: () => void get().startTask(p) } })
+      return
     }
-    dispatching.add('__new')
-    let cwd = p.cwd
-    const valid = () => !signal?.aborted && contextSeq === context && get().view === 'new'
-      && get().draft.id === draftId && get().draft.cwd === cwd && get().draft.mode === p.mode
-      && (p.mode !== 'bypassPermissions' || get().draft.fullAccessConfirmed === true)
-    try {
-      if (!valid()) return false
-      if (!cwd) {
-        const workspace = await api.app.quickWorkspace()
-        if (!valid()) return false
-        cwd = workspace
-        p = { ...p, cwd, setup: { ...p.setup, dir: 'folder', memory: 'task' } }
-        set(s => ({ draft: { ...s.draft, cwd } }))
-      }
-      const trusted = await api.projects.isTrusted(cwd)
-      if (!valid()) return false
-      if (!trusted) {
-        offerTrust(cwd, () => get().startTask({ ...p, draftId }, signal), valid)
-        return false
-      }
-      const id = draftId
-      const b = builderFor(id)
-      b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
-      // 创建成功再离开首页；失败时原输入器和取回按钮仍可使用。
-      const r = await api.tasks.create({ id, cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, fullAccessConfirmed: confirmed || undefined, model: p.model, setup: p.setup })
-      if (!r.ok) {
-        builders.delete(id)
-        if (r.error === 'UNTRUSTED' && valid()) {
-          offerTrust(cwd, () => get().startTask({ ...p, draftId }, signal), valid)
-          return false
-        }
-        revokeDraftAccess(draftId)
-        get().toast(`${r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error}；可取回上条草稿，未自动重发`)
-        return false
-      }
-      if (r.warning) {
-        b.addNotice('warn', r.warning)
-        get().toast(r.warning)
-      }
-      loaded.add(id)
+    const id = crypto.randomUUID()
+    const b = new TimelineBuilder()
+    b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
+    builders.set(id, b)
+    loaded.add(id)
+    scheduleFlush(id)
+    const now = Date.now()
+    const item: TaskListItem = {
+      id,
+      cwd: p.cwd,
+      group: p.cwd,
+      home: p.cwd,
+      title: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || p.files.filter((f) => !f.inline).map((f) => f.name).slice(0, 3).join('、').slice(0, 60) || (p.images.length ? '图片任务' : '新任务'),
+      pinned: false,
+      archived: false,
+      createdAt: now,
+      updatedAt: now,
+      permissionMode: p.mode,
+      model: p.model,
+      source: 'desk',
+      unread: false,
+      state: 'running',
+      pendingCount: 0
+    }
+    set((s) => ({ tasks: [item, ...s.tasks], view: 'task', activeId: id }))
+    void api.ui.setActiveTask(id)
+    void get().refreshGit(p.cwd)
+    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, setup: p.setup })
+    if (r.ok && r.warning) {
+      b.addNotice('warn', r.warning)
       scheduleFlush(id)
-      const show = valid()
-      set((s) => ({ tasks: [r.task, ...s.tasks.filter(t => t.id !== id)],
-        ...(s.draft.id === draftId ? { draft: newDraft(s.draft.cwd, s.settings) } : {}),
-        ...(show ? { view: 'task' as const, activeId: id, fullAccessPrompt: null, trustPrompt: null } : {}) }))
-      if (get().activeId === id && get().view === 'task') void api.ui.setActiveTask(id)
-      void get().refreshGit(cwd)
-      void get().refreshTasks()
-      void get().refreshProjects()
-      return true
-    } catch (e) {
-      builders.delete(draftId)
-      revokeDraftAccess(draftId)
-      get().toast(`${errMsg(e)}；可取回上条草稿，未自动重发`)
-      return false
-    } finally {
-      dispatching.delete('__new')
+      get().toast(r.warning)
     }
-  },
-
-  async sendMessage(text, images, files = [], taskId, signal) {
-    const id = taskId ?? get().activeId
-    if (!id || dispatching.has(id) || signal?.aborted) return false
-    const t = get().tasks.find((x) => x.id === id)
-    if (!t) return false
-    if (get().modeChanging[id]) {
-      get().toast('正在保存任务权限，请稍后发送')
-      return false
-    }
-    if (t.permissionMode === 'bypassPermissions' && t.fullAccessConfirmed !== true) {
-      await get().setMode('bypassPermissions', id)
-      get().toast('此任务的完全允许尚未确认；确认后可取回草稿再发送')
-      return false
-    }
-    const context = contextSeq
-    const valid = () => !signal?.aborted && contextSeq === context && get().view === 'task' && get().activeId === id
-      && !get().modeChanging[id] && get().tasks.some(x => x.id === id && x.permissionMode === t.permissionMode && x.fullAccessConfirmed === t.fullAccessConfirmed)
-    dispatching.add(id)
-    try {
-      if (!valid()) return false
-      // 固定发送目标；等待运行目录/信任期间切换任务不能错发。
-      const dir = await api.tasks.runDir(id)
-      if (!valid()) return false
-      if (!dir) throw new Error('工作文件夹不可用')
-      const trusted = await api.projects.isTrusted(dir)
-      if (!valid()) return false
-      if (!trusted) {
-        offerTrust(dir, () => get().sendMessage(text, images, files, id, signal), valid)
-        return false
-      }
-      const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
-      if (!r.ok) {
-        if (r.error === 'UNTRUSTED' && valid()) {
-          offerTrust(dir, () => get().sendMessage(text, images, files, id, signal), valid)
-          return false
-        }
-        throw new Error(r.error ?? '发送失败')
-      }
-      const b = builderFor(id)
-      b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
-      scheduleFlush(id)
-      patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
-      return true
-    } catch (e) {
-      builderFor(id).addNotice('error', `${errMsg(e)}；可取回上条草稿，未自动重发`)
+    if (!r.ok) {
+      b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
       scheduleFlush(id)
       patchTask(id, { state: 'error' })
-      get().toast('发送失败，可取回上条草稿；未自动重发')
-      return false
-    } finally {
-      dispatching.delete(id)
+    }
+    void get().refreshTasks()
+    void get().refreshProjects()
+  },
+
+  async sendMessage(text, images, files = []) {
+    const id = get().activeId
+    if (!id) return
+    const t = get().tasks.find((x) => x.id === id)
+    if (!t) return
+    // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续
+    const dir = await api.tasks.runDir(id).catch(() => t.cwd)
+    if (dir && !(await api.projects.isTrusted(dir))) {
+      set({ trustPrompt: { cwd: dir, onOk: () => void get().sendMessage(text, images, files) } })
+      return
+    }
+    const b = builderFor(id)
+    b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
+    scheduleFlush(id)
+    patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
+    const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
+    if (!r.ok) {
+      b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败'))
+      scheduleFlush(id)
+      patchTask(id, { state: 'error' })
     }
   },
 
@@ -770,38 +655,11 @@ export const useStore = create<State>((set, get) => ({
     await api.perm.respond(requestId, d)
   },
 
-  async setMode(mode, taskId) {
-    const id = taskId ?? get().activeId
-    const t = get().tasks.find(t => t.id === id)
-    if (!id || !t || get().view !== 'task' || get().activeId !== id || get().modeChanging[id]) return
-    if (mode === 'bypassPermissions' && !(t.permissionMode === mode && t.fullAccessConfirmed === true)) {
-      const context = contextSeq
-      const prompt: NonNullable<State['fullAccessPrompt']> = { key: ++promptSeq, cwd: t.cwd, title: t.title, isDraft: false, onOk: async () => {
-        if (get().fullAccessPrompt !== prompt || contextSeq !== context || get().view !== 'task' || get().activeId !== id) return
-        set({ fullAccessPrompt: null, trustPrompt: null })
-        await applyTaskMode(id, mode, true)
-      } }
-      set({ fullAccessPrompt: prompt })
-      return
-    }
-    set({ fullAccessPrompt: null, trustPrompt: null })
-    if (t.permissionMode !== mode) await applyTaskMode(id, mode)
-  },
-
-  setDraftMode(mode) {
-    if (get().view !== 'new') return
-    const draft = get().draft
-    if (mode !== 'bypassPermissions') {
-      get().patchDraft({ mode })
-      return
-    }
-    if (draft.mode === mode && draft.fullAccessConfirmed === true) return
-    const context = contextSeq
-    const prompt: NonNullable<State['fullAccessPrompt']> = { key: ++promptSeq, cwd: draft.cwd, title: '当前新任务草稿', isDraft: true, onOk: async () => {
-      if (get().fullAccessPrompt !== prompt || contextSeq !== context || get().view !== 'new' || get().draft.id !== draft.id || get().draft.cwd !== draft.cwd) return
-      set(s => ({ fullAccessPrompt: null, trustPrompt: null, draft: { ...s.draft, mode, fullAccessConfirmed: true } }))
-    } }
-    set({ fullAccessPrompt: prompt })
+  async setMode(mode) {
+    const id = get().activeId
+    if (!id) return
+    patchTask(id, { permissionMode: mode })
+    await api.tasks.setMode(id, mode)
   },
 
   async setModel(model) {
@@ -864,19 +722,8 @@ export const useStore = create<State>((set, get) => ({
   },
 
   patchDraft(p) {
-    // 授权只能经确认写入。换项目或降级都取消待确认/信任续发，不把 A 的授权带到 B。
-    if (p.mode === 'bypassPermissions') {
-      const { mode: _mode, ...rest } = p
-      if (Object.keys(rest).length) get().patchDraft(rest)
-      get().setDraftMode('bypassPermissions')
-      return
-    }
-    const changedCwd = p.cwd !== undefined && p.cwd !== get().draft.cwd
-    if (changedCwd || p.mode !== undefined) contextSeq++
-    set((s) => ({ draft: { ...s.draft, ...p,
-      ...(changedCwd ? { dir: undefined, memory: undefined, mode: p.mode ?? safeDefault(s.settings.defaultPermissionMode) } : {}),
-      ...(changedCwd || p.mode !== undefined ? { fullAccessConfirmed: undefined } : {}) },
-      ...(changedCwd || p.mode !== undefined ? { fullAccessPrompt: null, trustPrompt: null } : {}) }))
+    // 换了项目：工作文件夹、记忆方式的临时选择作废（回到新项目里设好的默认）
+    set((s) => ({ draft: { ...s.draft, ...(p.cwd !== undefined && p.cwd !== s.draft.cwd ? { dir: undefined, memory: undefined } : {}), ...p } }))
   },
 
   toggleRight(tab) {

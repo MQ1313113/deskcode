@@ -3,12 +3,11 @@ import { AlertTriangle, Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight
 import type { TaskListItem } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
-import { baseName, copyText, cx, homeShort, relTime } from '../utils'
+import { baseName, cdCommand, copyText, cx, homeShort, relTime, resumeCommand } from '../utils'
 import { ContextMenu, Modal, Spinner, type CtxItem } from './ui'
 import { VersionChip } from './Update'
 import { modKey } from './SearchPalette'
 import { OrganizeBanner } from './TaskSetup'
-import { ClassicDirectoryImport } from './ClassicDirectoryImport'
 
 type Filter = 'all' | 'active' | 'todo'
 /** 拖动任务时 dataTransfer 里的类型（和拖入文件区分开） */
@@ -128,7 +127,6 @@ export function Sidebar() {
   const [rmProj, setRmProj] = useState<string | null>(null)
   const [noteFor, setNoteFor] = useState<string | null>(null)
   const [archAll, setArchAll] = useState<string | null>(null)
-  const [importOpen, setImportOpen] = useState(false)
   const openProjectDialog = useStore((s) => s.openProjectDialog)
   const projName = (cwd: string) => proj.names[cwd] || baseName(cwd)
   const refresh = useStore((s) => s.refreshTasks)
@@ -456,7 +454,8 @@ export function Sidebar() {
       moveItem,
       ...outItem,
       { value: 'd1', label: '', divider: true },
-      { value: 'term', label: '复制终端续聊命令', icon: <SquareTerminal size={14} />, onClick: () => void api.tasks.copyResume(t.id).then(r => useStore.getState().toast(`已复制续聊命令，请在这个目录的终端粘贴：${r.cwd}`)).catch(() => useStore.getState().toast('此任务还没有可续聊的本机会话。')) },
+      { value: 'term', label: '在终端中继续', icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.id)) },
+      { value: 'copy', label: '复制终端恢复命令', icon: <Copy size={14} />, onClick: () => (copyText(resumeCommand(app.platform, t.cwd, t.id)), toast('已复制')) },
       { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示所在文件夹' : '在资源管理器中显示所在文件夹', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(t.cwd) },
       { value: 'd2', label: '', divider: true },
       { value: 'del', label: '删除任务…', icon: <Trash2 size={14} />, danger: true, onClick: () => setDelTasks([t]) }
@@ -479,7 +478,8 @@ export function Sidebar() {
       ...(missing
         ? []
         : [
-            { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示' : '在资源管理器中显示', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(cwd) }
+            { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示' : '在资源管理器中显示', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(cwd) },
+            { value: 'term', label: '在终端中打开', icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(cdCommand(app.platform, cwd)) }
           ]),
       { value: 'copy', label: '复制路径', icon: <Copy size={14} />, onClick: () => (copyText(cwd), toast('已复制路径')) },
       { value: 'd2', label: '', divider: true },
@@ -598,7 +598,6 @@ export function Sidebar() {
         {(groups.length > 0 || !empty) && (
           <div className="section-head">
             <span>项目</span>
-            <button className="classic-import-entry" data-tip="只导入已有项目与任务目录，不读取旧聊天" onClick={() => setImportOpen(true)}>导入目录…</button>
             <button className="icon-btn sm" data-tip={`新建项目文件夹或添加已有文件夹（${modKey()}Shift+N）`} aria-label="新建或添加项目" onClick={() => openProjectDialog()}>
               <FolderPlus size={14} />
             </button>
@@ -750,12 +749,11 @@ export function Sidebar() {
         })}
         {empty && (
           <div className="side-empty">
-            还没有项目。新建一个项目文件夹，或把电脑上已有的目录加为项目；也可以只导入目录，不读取旧聊天。
+            还没有项目。新建一个项目文件夹，或把电脑上已有的文件夹加为项目；在终端里用过的 Claude 会话也会自动出现在这里。
             <div className="side-empty-actions">
               <button className="btn primary solid" onClick={() => openProjectDialog('new')}><FolderPlus size={14} /> 新建项目</button>
               <button className="btn" onClick={() => openProjectDialog('existing')}><FolderOpen size={14} /> 使用已有文件夹</button>
             </div>
-            <button className="classic-import-entry" onClick={() => setImportOpen(true)}>从已有目录导入…</button>
           </div>
         )}
         {!empty && !pinned.length && !groups.length && !archived.length && <div className="side-empty">没有符合条件的任务</div>}
@@ -794,7 +792,6 @@ export function Sidebar() {
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.move ? moveOnlyItems(menu.ts) : menuItems(menu.ts)} onClose={() => setMenu(null)} />}
       {pmenu && <ContextMenu x={pmenu.x} y={pmenu.y} items={projMenuItems(pmenu.cwd)} onClose={() => setPmenu(null)} />}
       {noteFor && <ProjectNote cwd={noteFor} name={projName(noteFor)} onClose={() => setNoteFor(null)} />}
-      {importOpen && <ClassicDirectoryImport onClose={() => setImportOpen(false)} onImported={async () => { await Promise.all([useStore.getState().refreshTasks(), useStore.getState().refreshProjects()]) }} />}
       {archAll && (
         <Modal
           title={`归档「${projName(archAll)}」的全部任务`}

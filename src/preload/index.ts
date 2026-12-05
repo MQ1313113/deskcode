@@ -10,7 +10,6 @@ const on = (ch: string, cb: (payload: any) => void) => {
 
 const api = {
   app: {
-    quickWorkspace: () => invoke('app:quickWorkspace'),
     info: () => invoke('app:info'),
     openExternal: (url: string) => invoke('app:openExternal', url)
   },
@@ -44,12 +43,11 @@ const api = {
     interrupt: (id: string) => invoke('tasks:interrupt', id),
     setMemory: (id: string, mode: string) => invoke('tasks:setMemory', id, mode),
     history: (id: string) => invoke('tasks:history', id),
-    setMode: (id: string, m: string, fullAccessConfirmed?: boolean) => invoke('tasks:setMode', id, m, fullAccessConfirmed),
+    setMode: (id: string, m: string) => invoke('tasks:setMode', id, m),
     setModel: (id: string, m: string) => invoke('tasks:setModel', id, m),
     rename: (id: string, t: string) => invoke('tasks:rename', id, t),
     patch: (id: string | string[], p: any) => invoke('tasks:patch', id, p),
     move: (id: string | string[], project: string) => invoke('tasks:move', id, project),
-    copyResume: (id: string) => invoke('tasks:copyResume', id),
     runDir: (id: string) => invoke('tasks:runDir', id),
     delete: (id: string | string[]) => invoke('tasks:delete', id),
     pending: () => invoke('tasks:pending'),
@@ -77,11 +75,6 @@ const api = {
     apply: (o: unknown) => invoke('organize:apply', o),
     undo: (id: string) => invoke('organize:undo', id),
     dismiss: (sig: string) => invoke('organize:dismiss', sig)
-  },
-  classicDirectoryImport: {
-    pick: () => invoke('classicDirectoryImport:pick'),
-    confirm: (token: string, picks: unknown) => invoke('classicDirectoryImport:confirm', token, picks),
-    cancel: (token: string) => invoke('classicDirectoryImport:cancel', token)
   },
   projects: {
     recent: () => invoke('projects:recent'),

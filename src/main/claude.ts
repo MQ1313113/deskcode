@@ -1,229 +1,296 @@
-import { spawn } from 'node:child_process'
-import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { decryptSecret, getSettings } from './store'
 
 const isWin = process.platform === 'win32'
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/
-const BLOCKED_ENV = /^(?:NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|ZDOTDIR|LD_PRELOAD|LD_AUDIT|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|ELECTRON_RUN_AS_NODE)$/i
-const RUNTIMES = /^(?:sh|bash|zsh|fish|dash|ash|ksh|cmd|powershell|pwsh|env|npm|npx|pnpm|yarn|node|nodejs|python\d*|ruby|perl|sudo|su|doas|ssh|wsl|osascript)(?:\.(?:exe|com|cmd|bat))?$/i
-const canonical = (p: string) => { try { return realpathSync(p) } catch { return p } }
-function inside(file: string, directory: string): boolean { const rel = relative(directory, file); return !rel || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)) }
-function projectLocal(file: string, directory: string): boolean {
-  if (directory === dirname(directory) || directory === canonical(homedir())) return file === directory || dirname(file) === directory
-  return inside(file, directory)
-}
-const neutralCwd = () => { try { return statSync(homedir()).isDirectory() ? homedir() : dirname(process.execPath) } catch { return dirname(process.execPath) } }
-function nvmBins(home: string, env: Record<string, string>): string[] {
-  const roots = [join(home, '.nvm', 'versions', 'node')]
-  if (env.NVM_DIR && isAbsolute(env.NVM_DIR) && !CONTROL.test(env.NVM_DIR)) roots.push(join(env.NVM_DIR, 'versions', 'node'))
-  const bins: string[] = []
-  for (const root of [...new Set(roots)]) {
-    try { for (const version of readdirSync(root).filter((v) => /^v\d+\.\d+\.\d+$/.test(v)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).slice(0, 16)) bins.push(join(root, version, 'bin')) } catch { /* no NVM installation */ }
+const isMac = process.platform === 'darwin'
+
+// ---------- 登录 shell 环境（Finder 启动的 GUI 应用拿不到终端里的 PATH / 代理 / API Key） ----------
+let shellEnvCache: Record<string, string> | null = null
+
+export async function loadShellEnv(force = false): Promise<Record<string, string>> {
+  if (shellEnvCache && !force) return shellEnvCache
+  const base: Record<string, string> = {}
+  for (const [k, v] of Object.entries(process.env)) if (typeof v === 'string') base[k] = v
+
+  if (!isWin) {
+    const shell = process.env.SHELL || (isMac ? '/bin/zsh' : '/bin/bash')
+    const marker = '__DESKCODE_ENV_BEGIN__'
+    try {
+      const out = await new Promise<string>((resolve, reject) => {
+        execFile(shell, ['-ilc', `echo ${marker}; env`], { timeout: 6000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, TERM: 'dumb' } }, (err, stdout) => {
+          if (err && !stdout) reject(err)
+          else resolve(stdout)
+        })
+      })
+      const idx = out.indexOf(marker)
+      if (idx >= 0) {
+        for (const line of out.slice(idx + marker.length).split('\n')) {
+          const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+          if (m && !['_', 'SHLVL', 'PWD', 'OLDPWD', 'TERM', 'ELECTRON_RUN_AS_NODE'].includes(m[1])) base[m[1]] = m[2]
+        }
+      }
+    } catch (e) {
+      console.warn('[shellenv] 读取登录 shell 环境失败，使用默认 PATH', e)
+    }
+    // 兜底：补齐常见目录
+    const extra = [join(homedir(), '.local', 'bin'), join(homedir(), '.claude', 'local'), '/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
+    const cur = (base.PATH || '').split(delimiter).filter(Boolean)
+    for (const e of extra) if (!cur.includes(e)) cur.push(e)
+    base.PATH = cur.join(delimiter)
+  } else {
+    const extra = [join(homedir(), '.local', 'bin'), join(process.env.APPDATA || '', 'npm'), 'C:\\Program Files\\Git\\cmd', 'C:\\Program Files\\Git\\bin']
+    const key = Object.keys(base).find((k) => k.toLowerCase() === 'path') || 'Path'
+    const cur = (base[key] || '').split(delimiter).filter(Boolean)
+    for (const e of extra) if (e && !cur.includes(e)) cur.push(e)
+    base[key] = cur.join(delimiter)
   }
-  return bins
+  shellEnvCache = base
+  return base
 }
-/** Historical name retained for 0.3.7 callers. Never invokes a shell or reads shell startup files. */
-export async function loadShellEnv(_force = false): Promise<Record<string, string>> {
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) if (typeof value === 'string' && !BLOCKED_ENV.test(key)) env[key] = value
-  const home = homedir()
-  const key = isWin ? Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'Path' : 'PATH'
-  const extra = isWin
-    ? [join(home, '.local', 'bin'), join(home, '.volta', 'bin'), ...(env.APPDATA && isAbsolute(env.APPDATA) ? [join(env.APPDATA, 'npm')] : []), ...(env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA) ? [join(env.LOCALAPPDATA, 'Programs', 'claude')] : []), 'C:\\Program Files\\Git\\cmd', 'C:\\Program Files\\Git\\bin']
-    : [...nvmBins(home, env), join(home, '.volta', 'bin'), join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), join(home, '.claude', 'local'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
-  env[key] = safePath([...(env[key] || '').split(delimiter), ...extra]).join(delimiter)
-  return env
+
+export function invalidateShellEnv() {
+  shellEnvCache = null
 }
-function safePath(paths: string[], cwd?: string): string[] {
-  const excluded = [canonical(process.cwd()), ...(cwd ? [canonical(cwd)] : [])]
-  const seen = new Set<string>()
-  return paths.filter((p) => {
-    if (!p || !isAbsolute(p) || CONTROL.test(p)) return false
-    const real = canonical(p)
-    // Exclude project-local PATH entries, including node_modules/.bin and symlink aliases.
-    if (excluded.some((dir) => projectLocal(real, dir)) || seen.has(real)) return false
-    seen.add(real); return true
-  }).slice(0, 96)
-}
-export function invalidateShellEnv(): void { /* no shell or stale credential/environment cache */ }
-/** Only explicit settings in this isolated app and inherited CLI configuration are passed through. */
-export async function buildSpawnEnv(cwd?: string, program?: string): Promise<Record<string, string>> {
+
+/** 组合启动 claude 时使用的环境变量：登录 shell 环境 + 客户端设置 */
+export async function buildSpawnEnv(): Promise<Record<string, string>> {
   const env = { ...(await loadShellEnv()) }
   const s = getSettings()
   if (s.apiBaseUrl) env.ANTHROPIC_BASE_URL = s.apiBaseUrl
   const secret = decryptSecret(s.apiKeyEnc)
   if (secret) {
-    delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN
-    env[s.apiKeyKind === 'authToken' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'] = secret
+    if (s.apiKeyKind === 'authToken') env.ANTHROPIC_AUTH_TOKEN = secret
+    else env.ANTHROPIC_API_KEY = secret
   }
-  if (s.proxy) for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) env[key] = s.proxy
-  for (const line of (s.extraEnv || '').split('\n')) {
-    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line)
-    if (match && !line.trim().startsWith('#') && !BLOCKED_ENV.test(match[1])) env[match[1]] = match[2]
+  if (s.proxy) {
+    env.HTTPS_PROXY = s.proxy
+    env.HTTP_PROXY = s.proxy
+    env.https_proxy = s.proxy
+    env.http_proxy = s.proxy
   }
-  const key = Object.keys(env).find((k) => k.toLowerCase() === 'path') || (isWin ? 'Path' : 'PATH')
-  // Preserve the Node paired with an NVM-installed CLI rather than finding an unrelated project Node.
-  const nvm = nvmBins(homedir(), env)
-  const matching = program ? nvm.find((bin) => inside(canonical(program), dirname(bin))) : undefined
-  env[key] = safePath([...(matching ? [matching] : []), ...(env[key] || '').split(delimiter)], cwd).join(delimiter)
-  for (const name of Object.keys(env)) if (BLOCKED_ENV.test(name)) delete env[name]
-  if (isWin && !env.CLAUDE_CODE_GIT_BASH_PATH) { const bash = findGitBash(); if (bash) env.CLAUDE_CODE_GIT_BASH_PATH = bash }
+  for (const line of s.extraEnv.split('\n')) {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line)
+    if (m && !line.trim().startsWith('#')) env[m[1]] = m[2]
+  }
+  // Windows：找到 Git Bash 则告知 Claude Code
+  if (isWin && !env.CLAUDE_CODE_GIT_BASH_PATH) {
+    const gb = findGitBash()
+    if (gb) env.CLAUDE_CODE_GIT_BASH_PATH = gb
+  }
+  env.CLAUDE_AGENT_SDK_CLIENT_APP = 'deskcode/0.1.0'
+  delete env.ELECTRON_RUN_AS_NODE
   return env
 }
+
 export function findGitBash(): string | null {
-  const candidates = ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files (x86)\\Git\\bin\\bash.exe']
-  if (process.env.LOCALAPPDATA && isAbsolute(process.env.LOCALAPPDATA)) candidates.push(join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'bin', 'bash.exe'))
-  return candidates.find(isFile) ?? null
+  const cands = [
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+    join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'bin', 'bash.exe')
+  ]
+  return cands.find((c) => existsSync(c)) ?? null
 }
-export function run(cmd: string, args: string[], opts: { env?: Record<string, string>; timeout?: number; cwd?: string; maxOutput?: number } = {}): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
+
+// ---------- 执行外部命令 ----------
+export function run(cmd: string, args: string[], opts: { env?: Record<string, string>; timeout?: number; cwd?: string } = {}): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
   return new Promise((resolve) => {
-    let stdout = ''; let stderr = ''; let size = 0; let done = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let child: ReturnType<typeof spawn>
-    const finish = (code: number | null, error?: string) => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve({ code, stdout, stderr, ...(error ? { error } : {}) }) }
-    const abort = (error: string) => {
-      try { if (!isWin && child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL') } catch { try { child.kill('SIGKILL') } catch { /* exited */ } }
-      finish(null, error)
-    }
-    try { child = spawn(cmd, args, { env: opts.env, cwd: opts.cwd ?? neutralCwd(), windowsHide: true, shell: false, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] }) }
-    catch { finish(null, 'spawn_failed'); return }
-    const feed = (stream: 'stdout' | 'stderr') => (chunk: Buffer) => {
+    let stdout = ''
+    let stderr = ''
+    let done = false
+    const finish = (r: { code: number | null; error?: string }) => {
       if (done) return
-      size += chunk.length
-      if (size > (opts.maxOutput ?? 2 * 1024 * 1024)) { abort('output_limit'); return }
-      if (stream === 'stdout') stdout += chunk.toString(); else stderr += chunk.toString()
+      done = true
+      clearTimeout(timer)
+      resolve({ ...r, stdout, stderr })
     }
-    child.stdout?.on('data', feed('stdout')); child.stderr?.on('data', feed('stderr'))
-    child.once('error', () => finish(null, 'spawn_failed'))
-    child.once('close', (code, signal) => finish(signal ? null : code, signal ? 'terminated' : undefined))
-    timer = setTimeout(() => abort('timeout'), opts.timeout ?? 15000)
+    let child
+    try {
+      child = spawn(cmd, args, { env: opts.env, cwd: opts.cwd, windowsHide: true, shell: false })
+    } catch (e: any) {
+      return resolve({ code: null, stdout: '', stderr: '', error: String(e?.message ?? e) })
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
+      finish({ code: null, error: 'timeout' })
+    }, opts.timeout ?? 15000)
+    child.stdout?.on('data', (d) => (stdout += d.toString()))
+    child.stderr?.on('data', (d) => (stderr += d.toString()))
+    child.on('error', (e) => finish({ code: null, error: e.message }))
+    child.on('close', (code) => finish({ code }))
   })
 }
-export interface ClaudeLocation { path: string; version: string; source: 'custom' | 'system' }
-function isFile(path: string): boolean { try { return statSync(path).isFile() } catch { return false } }
-function smallText(path: string, max: number): string {
-  const st = lstatSync(path)
-  if (!st.isFile() || st.isSymbolicLink() || st.size > max) throw new Error('Unsafe installation metadata')
-  return readFileSync(path, 'utf8')
+
+// ---------- 定位 claude ----------
+export interface ClaudeLocation {
+  path: string
+  version: string
+  source: 'custom' | 'system' | 'bundled'
 }
-/** Exact modern npm cmd-shim template. Read as metadata, NEVER execute cmd.exe/.cmd/.bat. */
-export function officialNpmShimTarget(source: string): string | null {
-  const text = source.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim()
-  const template = /^@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT \/b\n:start\nSETLOCAL\nCALL :find_dp0\n\nIF EXIST "%dp0%\\node\.exe" \(\n  SET "_prog=%dp0%\\node\.exe"\n\) ELSE \(\n  SET "_prog=node"\n  SET PATHEXT=%PATHEXT:;\.JS;=;%\n\)\n\nendLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & "%_prog%" {1,2}"%dp0%\\(node_modules\\@anthropic-ai\\claude-code\\[^"%\n]+\.(?:js|cjs|mjs))" %\*$/i
-  const match = template.exec(text)
-  return match && !/(?:^|\\)\.\.(?:\\|$)|[&|<>^!\u0000-\u001f]/.test(match[1]) ? match[1] : null
+
+function isFile(p: string): boolean {
+  try {
+    return statSync(p).isFile()
+  } catch {
+    return false
+  }
 }
-function npmEntry(shim: string): string | null {
-  if (!isWin || !/\.cmd$/i.test(shim)) return null
-  const target = officialNpmShimTarget(smallText(shim, 16 * 1024))
-  if (!target) return null
-  const root = join(dirname(shim), 'node_modules', '@anthropic-ai', 'claude-code')
-  const entry = realpathSync(join(dirname(shim), ...target.split('\\')))
-  const manifest = JSON.parse(smallText(join(root, 'package.json'), 256 * 1024))
-  const declared = typeof manifest.bin === 'string' ? manifest.bin : manifest.bin?.claude
-  if (manifest.name !== '@anthropic-ai/claude-code' || typeof declared !== 'string' || !inside(entry, realpathSync(root)) || realpathSync(join(root, declared)) !== entry) return null
-  return entry
-}
-function officialNodeEntry(file: string): boolean {
-  let directory = dirname(file)
-  for (let depth = 0; depth < 8; depth++) {
-    if (basename(directory) === 'claude-code' && basename(dirname(directory)) === '@anthropic-ai') {
-      try {
-        const manifest = JSON.parse(smallText(join(directory, 'package.json'), 256 * 1024))
-        const declared = typeof manifest.bin === 'string' ? manifest.bin : manifest.bin?.claude
-        return manifest.name === '@anthropic-ai/claude-code' && typeof declared === 'string' && !isAbsolute(declared) && !declared.split(/[\\/]/).includes('..') && realpathSync(join(directory, declared)) === file
-      } catch { return false }
+
+function whichInPath(name: string, pathVar: string): string[] {
+  const exts = isWin ? ['.exe', '.cmd', '.bat', ''] : ['']
+  const out: string[] = []
+  for (const dir of pathVar.split(delimiter)) {
+    if (!dir) continue
+    for (const ext of exts) {
+      const p = join(dir, name + ext)
+      if (isFile(p)) out.push(p)
     }
-    const parent = dirname(directory); if (parent === directory) break; directory = parent
+  }
+  return out
+}
+
+/** Windows 下 npm 安装会得到 claude.cmd 包装脚本，尝试解析到真实可执行文件 */
+function resolveNpmShim(p: string): string | null {
+  if (!isWin || !/\.(cmd|bat)$/i.test(p)) return null
+  try {
+    const dir = join(p, '..')
+    const pkg = join(dir, 'node_modules', '@anthropic-ai', 'claude-code')
+    for (const rel of [join('bin', 'claude.exe'), 'cli.js']) {
+      const c = join(pkg, rel)
+      if (existsSync(c)) return c
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+function bundledCandidates(): string[] {
+  const out: string[] = []
+  const names = [`${process.platform}-${process.arch}`]
+  if (process.platform === 'linux') names.push(`linux-${process.arch}-musl`)
+  const exe = isWin ? 'claude.exe' : 'claude'
+  const roots = [join(process.cwd(), 'node_modules', '@anthropic-ai'), join(__dirname, '..', '..', 'node_modules', '@anthropic-ai'), join(process.resourcesPath || '', 'app.asar.unpacked', 'node_modules', '@anthropic-ai')]
+  for (const r of roots) for (const n of names) out.push(join(r, `claude-agent-sdk-${n}`, exe))
+  return out
+}
+
+export async function probeVersion(path: string, env?: Record<string, string>): Promise<string | null> {
+  const isJs = /\.(js|mjs|cjs)$/i.test(path)
+  const r = isJs ? await run(process.execPath, [path, '--version'], { env: { ...(env ?? process.env), ELECTRON_RUN_AS_NODE: '1' } as any, timeout: 20000 }) : await run(path, ['--version'], { env, timeout: 20000 })
+  const m = /(\d+\.\d+\.\d+)/.exec(r.stdout || r.stderr || '')
+  return m ? m[1] : null
+}
+
+let locCache: { loc: ClaudeLocation | null; at: number } | null = null
+
+export function invalidateClaudeCache() {
+  locCache = null
+}
+
+export async function findClaude(force = false): Promise<ClaudeLocation | null> {
+  if (!force && locCache && Date.now() - locCache.at < 60_000) return locCache.loc
+  const env = await loadShellEnv()
+  const pathVar = env.PATH || env.Path || ''
+  const s = getSettings()
+  const cands: { p: string; source: ClaudeLocation['source'] }[] = []
+  if (s.claudePath) cands.push({ p: s.claudePath, source: 'custom' })
+  for (const p of whichInPath('claude', pathVar)) cands.push({ p, source: 'system' })
+  const home = homedir()
+  const known = isWin
+    ? [join(home, '.local', 'bin', 'claude.exe'), join(process.env.LOCALAPPDATA || '', 'Programs', 'claude', 'claude.exe'), join(process.env.APPDATA || '', 'npm', 'claude.cmd')]
+    : [join(home, '.local', 'bin', 'claude'), join(home, '.claude', 'local', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude']
+  for (const p of known) if (isFile(p)) cands.push({ p, source: 'system' })
+  for (const p of bundledCandidates()) if (isFile(p)) cands.push({ p, source: 'bundled' })
+
+  const seen = new Set<string>()
+  for (const c of cands) {
+    let p = c.p
+    const shim = resolveNpmShim(p)
+    if (shim) p = shim
+    if (seen.has(p)) continue
+    seen.add(p)
+    const version = await probeVersion(p, env)
+    if (version) {
+      const loc = { path: p, version, source: c.source }
+      locCache = { loc, at: Date.now() }
+      return loc
+    }
+  }
+  locCache = { loc: null, at: Date.now() }
+  return null
+}
+
+// ---------- 认证状态 ----------
+export interface AuthStatus {
+  loggedIn: boolean
+  method: string // oauth / api_key / auth_token / third_party / none
+  detail: string
+  raw?: any
+}
+
+export async function getAuthStatus(claudePath: string): Promise<AuthStatus> {
+  const env = await buildSpawnEnv()
+  const hasCustom = !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN)
+  const third = env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX || env.CLAUDE_CODE_USE_FOUNDRY
+  const isJs = /\.(js|mjs|cjs)$/i.test(claudePath)
+  const r = isJs ? await run(process.execPath, [claudePath, 'auth', 'status'], { env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 20000 }) : await run(claudePath, ['auth', 'status'], { env, timeout: 20000 })
+  let raw: any = null
+  try {
+    raw = JSON.parse(r.stdout)
+  } catch {
+    /* 老版本没有 JSON 输出 */
+  }
+  if (raw?.loggedIn) return { loggedIn: true, method: raw.authMethod ?? 'oauth', detail: describeAuth(raw), raw }
+  if (hasCustom) return { loggedIn: true, method: env.ANTHROPIC_AUTH_TOKEN ? 'auth_token' : 'api_key', detail: env.ANTHROPIC_BASE_URL ? `使用 API 密钥 · 网关 ${env.ANTHROPIC_BASE_URL}` : '使用 API 密钥', raw }
+  if (third) return { loggedIn: true, method: 'third_party', detail: '使用云厂商模型服务（Bedrock / Vertex / Foundry）', raw }
+  // 兜底：读取 ~/.claude/settings.json 里的 env
+  try {
+    const sf = join(homedir(), '.claude', 'settings.json')
+    if (existsSync(sf)) {
+      const j = JSON.parse(readFileSync(sf, 'utf8'))
+      const e = j?.env ?? {}
+      if (e.ANTHROPIC_API_KEY || e.ANTHROPIC_AUTH_TOKEN) return { loggedIn: true, method: 'settings', detail: e.ANTHROPIC_BASE_URL ? `settings.json 中的密钥 · 网关 ${e.ANTHROPIC_BASE_URL}` : 'settings.json 中的密钥', raw }
+      if (j?.apiKeyHelper) return { loggedIn: true, method: 'helper', detail: '使用 apiKeyHelper', raw }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { loggedIn: false, method: raw?.authMethod ?? 'none', detail: '尚未登录', raw }
+}
+
+function describeAuth(raw: any): string {
+  const parts: string[] = []
+  if (raw.authMethod) parts.push(String(raw.authMethod))
+  if (raw.email) parts.push(raw.email)
+  if (raw.subscriptionType) parts.push(raw.subscriptionType)
+  if (raw.orgName) parts.push(raw.orgName)
+  return parts.length ? `已登录 · ${parts.join(' · ')}` : '已登录'
+}
+
+/** ~/.claude.json 中记录的「已信任」目录（终端里点过 Yes, I trust this folder） */
+export function trustedByClaudeCode(dir: string): boolean {
+  try {
+    const f = join(homedir(), '.claude.json')
+    if (!existsSync(f)) return false
+    const j = JSON.parse(readFileSync(f, 'utf8'))
+    const projects = j?.projects ?? {}
+    // 目录自身或任意父目录被信任均可
+    let cur = dir
+    for (let i = 0; i < 64; i++) {
+      if (projects[cur]?.hasTrustDialogAccepted) return true
+      const parent = join(cur, '..')
+      if (parent === cur) break
+      cur = parent
+    }
+  } catch {
+    /* ignore */
   }
   return false
 }
-/** Resolve only a real executable or Node CLI entry; no aliases, functions, shell wrappers or SDK bundles. */
-export function resolveClaudeCandidate(candidate: string, explicit = false, taskCwd?: string): string | null {
-  if (!isAbsolute(candidate) || CONTROL.test(candidate) || /\.(?:bat|ps1|sh)$/i.test(candidate)) return null
-  try {
-    let file = realpathSync(candidate)
-    if (/\.cmd$/i.test(file)) { const entry = npmEntry(file); if (!entry) return null; file = entry }
-    if (!isFile(file) || RUNTIMES.test(basename(file)) || /(?:^|[/\\])claude-agent-sdk(?:-|[/\\])/.test(file)) return null
-    if (!explicit && projectLocal(file, canonical(process.cwd()))) return null
-    if (!explicit && taskCwd && projectLocal(file, canonical(taskCwd))) return null
-    accessSync(file, isWin || /\.(?:js|cjs|mjs)$/i.test(file) ? constants.R_OK : constants.X_OK)
-    const fd = openSync(file, 'r')
-    let first = ''; let magic = ''
-    try { const head = Buffer.alloc(512); const length = readSync(fd, head, 0, head.length, 0); first = head.subarray(0, length).toString('utf8').split(/\r?\n/, 1)[0]; magic = head.subarray(0, 4).toString('hex') } finally { closeSync(fd) }
-    if (/^#!.*\b(?:sh|bash|zsh|fish|dash|ash|ksh|pwsh)(?:\s|$)/i.test(first)) return null
-    if (/^#!/.test(first) && !/\bnode(?:js)?(?:\s|$)/.test(first)) return null
-    const nodeEntry = /\.(?:js|cjs|mjs)$/i.test(file) || /^#!.*\bnode(?:js)?(?:\s|$)/.test(first)
-    const native = /^(?:7f454c46|cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|bebafeca|cafebabf|bfbafeca)/.test(magic) || /^4d5a/.test(magic)
-    if (!nodeEntry && !native) return null // execvp can otherwise fall back to /bin/sh even with shell:false.
-    if (nodeEntry && !explicit && !officialNodeEntry(file)) return null
-    return file
-  } catch { return null }
-}
-export function isClaudeVersion(output: string): boolean { return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)? \(Claude Code\)(?:\r?\n)?$/.test(output) }
-export async function probeVersion(path: string, env?: Record<string, string>, timeout = 6000): Promise<string | null> {
-  const candidate = resolveClaudeCandidate(path, true)
-  if (!candidate) return null
-  const childEnv = { ...(env ?? await loadShellEnv()) }
-  for (const key of Object.keys(childEnv)) if (BLOCKED_ENV.test(key)) delete childEnv[key]
-  const pathKey = Object.keys(childEnv).find((k) => k.toLowerCase() === 'path') || 'PATH'
-  const matching = nvmBins(homedir(), childEnv).find((bin) => inside(candidate, dirname(bin)))
-  childEnv[pathKey] = safePath([...(matching ? [matching] : []), ...(childEnv[pathKey] || '').split(delimiter)]).join(delimiter)
-  const isJs = /\.(?:js|mjs|cjs)$/i.test(candidate)
-  const result = isJs
-    ? await run(process.execPath, [candidate, '--version'], { env: { ...childEnv, ELECTRON_RUN_AS_NODE: '1' }, cwd: dirname(candidate), timeout, maxOutput: 4096 })
-    : await run(candidate, ['--version'], { env: childEnv, cwd: dirname(candidate), timeout, maxOutput: 4096 })
-  return result.code === 0 && !result.error && isClaudeVersion(result.stdout) ? result.stdout.match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/)![1] : null
-}
-let locCache: { loc: ClaudeLocation; until: number; custom: string } | undefined
-let pending: Promise<ClaudeLocation | null> | undefined
-let generation = 0
-export function invalidateClaudeCache(): void { generation++; locCache = undefined; pending = undefined }
-export async function findClaude(force = false, taskCwd?: string): Promise<ClaudeLocation | null> {
-  if (force) invalidateClaudeCache()
-  const custom = getSettings().claudePath || ''
-  if (locCache && locCache.until > Date.now() && locCache.custom === custom && isFile(locCache.loc.path) && (custom || !taskCwd || !projectLocal(locCache.loc.path, canonical(taskCwd)))) return { ...locCache.loc }
-  // Cwd-scoped discovery must never reuse an in-flight result for another project's scope.
-  if (pending && !taskCwd) return pending
-  const epoch = generation
-  const work = (async () => {
-    const env = await loadShellEnv()
-    const key = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH'
-    const candidates: { path: string; source: ClaudeLocation['source'] }[] = []
-    // An explicit path is authoritative; invalid paths never silently fall back to another account/installation.
-    if (custom) candidates.push({ path: custom, source: 'custom' })
-    else for (const directory of safePath((env[key] || '').split(delimiter), taskCwd)) for (const name of isWin ? ['claude.exe', 'claude.cmd', 'claude'] : ['claude']) candidates.push({ path: join(directory, name), source: 'system' })
-    const seen = new Set<string>(); const deadline = Date.now() + 16_000
-    for (const candidate of candidates) {
-      if (Date.now() >= deadline) break
-      const path = resolveClaudeCandidate(candidate.path, candidate.source === 'custom', taskCwd)
-      if (!path || seen.has(path)) continue
-      seen.add(path)
-      const version = await probeVersion(path, env, Math.max(1, Math.min(6000, deadline - Date.now())))
-      if (version) {
-        const loc: ClaudeLocation = { path, version, source: candidate.source }
-        if (epoch === generation) locCache = { loc, until: Date.now() + 30_000, custom }
-        return { ...loc }
-      }
-    }
-    return null // No negative cache: installing a real CLI then retrying works immediately.
-  })()
-  if (!taskCwd) pending = work
-  void work.then(() => { if (pending === work) pending = undefined }, () => { if (pending === work) pending = undefined })
-  return work
-}
-export interface AuthStatus { loggedIn: boolean; method: string; detail: string; verified?: boolean; raw?: any }
-/** Informational only: the installed CLI owns official OAuth AND CC Switch/provider configuration. */
-export async function getAuthStatus(_claudePath: string): Promise<AuthStatus> {
-  const env = await buildSpawnEnv()
-  const base = env.ANTHROPIC_BASE_URL
-  let customProvider = false
-  if (base) { try { customProvider = new URL(base).hostname !== 'api.anthropic.com' } catch { customProvider = true } }
-  if (customProvider || env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX || env.CLAUDE_CODE_USE_FOUNDRY) return { loggedIn: false, verified: false, method: 'third_party', detail: '检测到显式网关 / 云供应商配置（可能由 CC Switch 管理）；账号状态未知，未验证凭据，不要求本应用额外登录。' }
-  if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN) return { loggedIn: false, verified: false, method: env.ANTHROPIC_AUTH_TOKEN ? 'auth_token' : 'api_key', detail: '已向本机 CLI 传递显式环境凭据；账号状态未知，不读取官方账号文件，不验证凭据或额外登录。' }
-  return { loggedIn: false, verified: false, method: 'cli_managed', detail: '账号状态未知，未执行登录检查。账号与供应商由本机 Claude Code 自行处理（包括 CC Switch 用户级配置）；本应用不读取凭据，也不预先要求登录。' }
-}
-/** Trust is local to this app. Never read ~/.claude.json or borrow trust from a terminal session. */
-export function trustedByClaudeCode(_dir: string): boolean { return false }

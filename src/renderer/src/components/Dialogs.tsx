@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, CheckCircle2, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, Wand2, BellRing } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, SquareTerminal, Wand2, BellRing } from 'lucide-react'
 import { MODE_OPTIONS, type EnvCheckItem, type PermissionMode } from '@shared/types'
-import { api, errMsg } from '../api'
+import { api } from '../api'
 import { useStore } from '../store'
 import { baseName, cx, homeShort, isBroadDir } from '../utils'
 import { Modal, Segmented, Select, Spinner, Toggle } from './ui'
@@ -139,8 +139,9 @@ function StatusIcon({ s }: { s: EnvCheckItem['status'] }) {
 }
 
 export function EnvWizard() {
-  const { env, envBusy, envLogs, settings } = useStore()
+  const { env, envBusy, envLogs, settings, app } = useStore()
   const check = useStore((s) => s.checkEnv)
+  const autoFix = useStore((s) => s.runAutoFix)
   const save = useStore((s) => s.saveSettings)
   const [busyItem, setBusyItem] = useState<string | null>(null)
   const logRef = useRef<HTMLDivElement>(null)
@@ -165,16 +166,17 @@ export function EnvWizard() {
       setBusyItem(null)
     }
   }
+  const installCmd = app.platform === 'win32' ? 'powershell -NoProfile -Command "irm https://claude.ai/install.ps1 | iex"' : 'curl -fsSL https://claude.ai/install.sh | bash'
 
   const action = (it: EnvCheckItem) => {
     if (it.status === 'ok' || busy) return null
-    if (it.id === 'claude') return <button className="btn sm primary" data-tip="打开官方安装指南；安装完成后点重新检测" onClick={() => void one('claude', () => api.env.installClaude())}>{it.fixLabel ?? '安装'}</button>
-    if (it.id === 'git' && it.fixable) return <button className="btn sm" data-tip="打开 Git 官方安装指南" onClick={() => void one('git', () => api.env.installGit())}>{it.fixLabel ?? '安装'}</button>
+    if (it.id === 'claude') return <button className="btn sm primary" data-tip="安装或修复本机 Claude Code，完成后重新检测环境" onClick={() => void one('claude', () => api.env.installClaude())}>{it.fixLabel ?? '安装'}</button>
+    if (it.id === 'git' && it.fixable) return <button className="btn sm" data-tip={app.platform === 'darwin' ? '安装 Git，必要时弹出 macOS 命令行工具安装窗口' : '安装 Git；自动安装失败时打开官方下载页'} onClick={() => void one('git', () => api.env.installGit())}>{it.fixLabel ?? '安装'}</button>
     if (it.id === 'auth' && env?.claudePath)
       return (
         <div className="row gap">
-          <button className="btn sm primary" data-tip="启动 Claude Code 登录，在浏览器中完成账号授权" onClick={() => void api.env.login()}><LogIn size={13} /> 主动登录</button>
-          <button className="btn sm" data-tip="打开设置，填写 API Key 或网关凭据，无需账号登录" onClick={() => (useStore.setState({ settingsOpen: true }))}>高级配置</button>
+          <button className="btn sm primary" data-tip="启动 Claude Code 登录，在浏览器中完成账号授权" onClick={() => void api.env.login()}><LogIn size={13} /> 登录账号</button>
+          <button className="btn sm" data-tip="打开设置，填写 API Key 或网关凭据，无需账号登录" onClick={() => (useStore.setState({ settingsOpen: true }))}>改用 API Key</button>
         </div>
       )
     return null
@@ -188,19 +190,20 @@ export function EnvWizard() {
       onClose={close}
       footer={
         <>
+          <button className="btn ghost" data-tip="打开系统终端并运行 Claude Code 官方安装命令" onClick={() => void api.env.openTerminal(installCmd)}><SquareTerminal size={14} /> 在终端中安装</button>
           <span className="grow" />
           <button className="btn" disabled={busy} onClick={() => void check()}><RefreshCw size={14} className={cx(envBusy && 'spin')} /> 重新检测</button>
           {ready ? (
             <button className="btn primary" onClick={close}>开始使用</button>
           ) : (
-            <button className="btn primary" disabled={busy} data-tip={busy ? '正在检测或安装组件，请稍候' : '打开本机 Claude Code 官方安装指南'} onClick={() => void one('claude', () => api.env.installClaude())}>
-              {busy ? <Spinner size={14} /> : <Wand2 size={14} />} 查看安装指南
+            <button className="btn primary" disabled={busy} data-tip={busy ? '正在检测或安装组件，请稍候' : '检测环境并安装缺少的 Claude Code 与可自动安装的 Git'} onClick={() => void autoFix()}>
+              {busy ? <Spinner size={14} /> : <Wand2 size={14} />} 一键检测并安装
             </button>
           )}
         </>
       }
     >
-      <p className="wiz-intro">DeskCode 直接使用你电脑上的 Claude Code，<b>不需要另外登录</b>。这里只核对本机命令，不主动访问服务商，也不把未验证当成未登录。缺少程序时可以打开官方指南。</p>
+      <p className="wiz-intro">DeskCode 直接使用你电脑上的 Claude Code，<b>不需要另外登录</b>。缺少的组件可以在这里一键装好。</p>
       <div className="env-list">
         {(env?.items ?? []).map((it) => (
           <div className={cx('env-item', it.status)} key={it.id}>
@@ -234,7 +237,7 @@ export function EnvWizard() {
         </div>
       )}
       {env?.items.find((i) => i.id === 'auth')?.status !== 'ok' && env?.claudePath && (
-        <p className="wiz-note">已经在终端或 CC Switch 配好时，无需重复登录、填密钥。只有本机命令实际要求授权时才处理。</p>
+        <p className="wiz-note">没有账号也可以使用：在「设置 → Claude Code 与网络」中填入 API Key 或自定义网关地址。</p>
       )}
     </Modal>
   )
@@ -244,31 +247,9 @@ export function EnvWizard() {
 export function TrustDialog() {
   const p = useStore((s) => s.trustPrompt)
   const home = useStore((s) => s.app.home)
-  return p ? <TrustConfirmation key={p.key} p={p} home={home} /> : null
-}
-
-function TrustConfirmation({ p, home }: { p: NonNullable<ReturnType<typeof useStore.getState>['trustPrompt']>; home: string }) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const pending = useRef(false)
+  if (!p) return null
   const broad = isBroadDir(p.cwd, home)
-  const close = () => {
-    if (useStore.getState().trustPrompt === p) useStore.setState({ trustPrompt: null })
-  }
-  const confirm = async () => {
-    if (pending.current) return
-    pending.current = true
-    setBusy(true)
-    setError('')
-    try {
-      await p.onOk()
-    } catch (e) {
-      setError(`${errMsg(e)}；未自动发送，可以重试或取消。`)
-    } finally {
-      pending.current = false
-      setBusy(false)
-    }
-  }
+  const close = () => useStore.setState({ trustPrompt: null })
   return (
     <Modal
       title={<span className="row gap"><ShieldAlert size={16} /> 要信任这个文件夹吗？</span>}
@@ -279,18 +260,23 @@ function TrustConfirmation({ p, home }: { p: NonNullable<ReturnType<typeof useSt
           <button className="btn" onClick={close}>取消</button>
           <button
             className={cx('btn solid', broad ? 'danger' : 'primary')}
-            disabled={busy}
             data-tip={broad ? '信任整个大范围目录，允许 Claude 读取、修改文件并运行命令' : '记住对此文件夹的信任，允许 Claude 读取、修改文件并运行命令'}
-            onClick={() => void confirm()}
+            onClick={() => {
+              const go = p.onOk
+              close()
+              void api.projects.trust(p.cwd).then(() => {
+                void useStore.getState().refreshProjects()
+                go()
+              })
+            }}
           >
-            {busy ? '正在信任…' : error ? '重试信任并继续' : broad ? '我了解风险，信任并继续' : '信任并继续'}
+            {broad ? '我了解风险，信任并继续' : '信任并继续'}
           </button>
         </>
       }
     >
       <div className="trust-path">{homeShort(p.cwd, home)}</div>
       <p>Claude 将可以读取、修改并运行此文件夹中的文件和命令。请只在你信任其内容时继续（与终端里 <code>claude</code> 首次进入目录时的「trust this folder」提示一致）。</p>
-      {error && <div className="inline-warn danger" role="alert">{error}</div>}
       {broad && (
         <div className="inline-warn danger">
           <AlertTriangle size={14} /> 「{baseName(p.cwd) || p.cwd}」是范围很大的目录，其中可能包含大量个人文件。建议取消后改选具体的项目文件夹。

@@ -2199,13 +2199,3 @@ table.sheet tbody tr:hover td { background: var(--hover); }
 .task-row:focus-within :is(.task-time, .task-dir) { visibility: hidden; }
 .group-head:focus-within .group-add, .msg-user:focus-within .msg-actions,
 .msg-ai:focus-within .msg-actions, .frow:focus-within :is(.frow-check, .frow-acts) { opacity: 1; }
-
-/* 任务级完全允许：独立于下拉菜单和窄屏快捷键提示，始终显示在输入框旁。 */
-.composer-access { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin: 10px 12px 2px; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--err) 30%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--err) 7%, var(--bg-elev)); color: var(--err); font-size: 12px; line-height: 1.6; }
-.composer-access > svg { flex: none; margin-top: 2px; }
-.composer-access > div { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
-.composer-access b, .composer-access span { display: block; }
-.composer-access span { color: var(--text-2); }
-.composer-access .link-btn { flex: none; color: var(--err); margin-left: auto; white-space: nowrap; }
-.composer-mode-pending { padding: 8px 16px 0; color: var(--text-2); font-size: 12px; }
-.full-access-note { color: var(--text-2); font-size: 12.5px; }

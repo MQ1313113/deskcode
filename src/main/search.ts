@@ -1,8 +1,14 @@
-// 经典工作台只检索本应用登记、录制的会话，不扫描用户终端日志。
+// 历史搜索：为本机所有 Claude Code 会话（~/.claude/projects/*/*.jsonl，含终端里用过的）建立轻量索引。
+// 按文件 mtime/size 增量更新，索引保存在本地 userData/data/search-index.json，不上传任何内容。
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { baseNameOf } from '@shared/files'
 import { extractAttachments } from '@shared/attachments'
 import type { SearchHit, SearchKind, SearchQuery, SearchResult } from '@shared/types'
-import { listDeskSessions, getDeskSessionMessages } from './classicHistory'
+import { loadShellEnv } from './claude'
+import { dataDir } from './store'
 import { mapMoved } from './folders'
 
 interface Entry {
@@ -26,15 +32,61 @@ interface Sess {
   e: Entry[]
 }
 
+const VERSION = 3 // 3：用户消息里的附件块不再当正文索引，附件改为文件条目
 const CLIP = 3000
-// 只留内存缓存：删除任务后不能从持久搜索副本找回它。
-const sessions: Record<string, Sess> = Object.create(null)
+let index: { v: number; sessions: Record<string, Sess> } | null = null
 const lower = new Map<string, string[]>()
 let lastScan = 0
 let scanning: Promise<void> | null = null
 let progress = { done: 0, total: 0 }
 let emit: (ch: string, p: any) => void = () => undefined
-export function initSearch(fn: typeof emit) { emit = fn }
+let persistTimer: NodeJS.Timeout | null = null
+
+export function initSearch(fn: (ch: string, p: any) => void) {
+  emit = fn
+  // 启动后稍等片刻在后台预热索引，避免和首屏抢资源
+  setTimeout(() => void refresh().catch(() => undefined), 6000)
+}
+
+const indexFile = () => join(dataDir(), 'search-index.json')
+
+function load() {
+  if (index) return
+  index = { v: VERSION, sessions: {} }
+  try {
+    if (existsSync(indexFile())) {
+      const raw = JSON.parse(readFileSync(indexFile(), 'utf8'))
+      if (raw?.v === VERSION && raw.sessions) index = raw
+    }
+  } catch {
+    /* 索引损坏则重建 */
+  }
+}
+
+function persist() {
+  if (persistTimer) clearTimeout(persistTimer)
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    try {
+      const tmp = indexFile() + '.tmp'
+      writeFileSync(tmp, JSON.stringify(index), 'utf8')
+      renameSync(tmp, indexFile())
+    } catch (e) {
+      console.warn('[search] 保存索引失败', e)
+    }
+  }, 1500)
+}
+
+async function projectsDir(): Promise<string> {
+  let env: Record<string, string> = {}
+  try {
+    env = await loadShellEnv()
+  } catch {
+    /* ignore */
+  }
+  const base = process.env.CLAUDE_CONFIG_DIR || env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+  return join(base, 'projects')
+}
 
 const clip = (s: string) => (s.length > CLIP ? s.slice(0, CLIP) : s)
 const FILE_OPS: Record<string, string> = { Write: 'write', Edit: 'edit', MultiEdit: 'edit', NotebookEdit: 'edit', Read: 'read', mcp__deskcode__show_file: 'show' }
@@ -56,7 +108,7 @@ function cleanUser(raw: string): string {
   return t
 }
 
-async function parseSession(records: any[], sid: string): Promise<Omit<Sess, 'file' | 'mtime' | 'size'>> {
+async function parseSession(text: string, sid: string): Promise<Omit<Sess, 'file' | 'mtime' | 'size'>> {
   const e: Entry[] = []
   let cwd = ''
   let custom = ''
@@ -65,12 +117,19 @@ async function parseSession(records: any[], sid: string): Promise<Omit<Sess, 'fi
   let last = ''
   let ts = 0
   let n = 0
-  for (let li = 0; li < records.length; li++) {
+  const lines = text.split('\n')
+  for (let li = 0; li < lines.length; li++) {
     if (li % 400 === 399) await new Promise((r) => setImmediate(r))
-    const m = records[li]
-    if (!m || typeof m !== 'object') continue
+    const line = lines[li]
+    if (!line || line.length > 8_000_000) continue
+    let m: any
+    try {
+      m = JSON.parse(line)
+    } catch {
+      continue
+    }
     if (m.cwd && !cwd) cwd = m.cwd
-    const t = typeof m.timestamp === 'number' ? m.timestamp : Date.parse(m.timestamp || '') || 0
+    const t = m.timestamp ? Date.parse(m.timestamp) || 0 : 0
     if (t > ts) ts = t
     if (m.type === 'custom-title' && m.customTitle) custom = String(m.customTitle)
     else if (m.type === 'summary' && m.summary) summary = String(m.summary)
@@ -109,28 +168,74 @@ async function parseSession(records: any[], sid: string): Promise<Omit<Sess, 'fi
 
 export function refresh(force = false): Promise<void> {
   if (scanning) return scanning
-  scanning = Promise.resolve().then(async () => {
-    const list = listDeskSessions()
-    const seen = new Set(list.map(s => s.sessionId))
-    for (const id of Object.keys(sessions)) if (!seen.has(id)) { delete sessions[id]; lower.delete(id) }
-    const todo = list.filter(s => force || !sessions[s.sessionId] || sessions[s.sessionId].mtime !== s.lastModified || sessions[s.sessionId].size !== s.messageCount || sessions[s.sessionId].cwd !== s.cwd)
+  load()
+  if (!force && Date.now() - lastScan < 15_000) return Promise.resolve()
+  scanning = (async () => {
+    const idx = index!
+    const dir = await projectsDir()
+    const files: { sid: string; file: string; mtime: number; size: number }[] = []
+    let dirs: string[] = []
+    try {
+      dirs = await readdir(dir)
+    } catch {
+      dirs = []
+    }
+    for (const d of dirs) {
+      const pd = join(dir, d)
+      let names: string[] = []
+      try {
+        names = await readdir(pd)
+      } catch {
+        continue
+      }
+      for (const f of names) {
+        if (!f.endsWith('.jsonl')) continue
+        try {
+          const st = await stat(join(pd, f))
+          if (st.isFile()) files.push({ sid: f.slice(0, -6), file: join(pd, f), mtime: st.mtimeMs, size: st.size })
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    let changed = false
+    const seen = new Set(files.map((f) => f.sid))
+    for (const sid of Object.keys(idx.sessions)) {
+      if (!seen.has(sid)) {
+        delete idx.sessions[sid]
+        lower.delete(sid)
+        changed = true
+      }
+    }
+    const todo = files.filter((f) => {
+      const s = idx.sessions[f.sid]
+      return !s || s.mtime !== f.mtime || s.size !== f.size
+    })
+    todo.sort((a, b) => b.mtime - a.mtime) // 最近的会话先建索引
     progress = { done: 0, total: todo.length }
     let lastEmit = Date.now()
-    for (const entry of todo) {
-      const sid = entry.sessionId
+    for (const f of todo) {
       try {
-        const messages = getDeskSessionMessages(sid, { dir: entry.cwd })
-        const parsed = await parseSession(messages, sid)
-        sessions[sid] = { ...parsed, cwd: entry.cwd, title: entry.customTitle || parsed.title || entry.firstPrompt || '未命名任务', ts: Math.max(parsed.ts, entry.lastModified), file: '', mtime: entry.lastModified, size: entry.messageCount }
-        lower.set(sid, parsed.e.map(e => e.t.toLowerCase()))
-      } catch { delete sessions[sid]; lower.delete(sid) }
+        const text = await readFile(f.file, 'utf8')
+        const s = await parseSession(text, f.sid)
+        idx.sessions[f.sid] = { ...s, file: f.file, mtime: f.mtime, size: f.size }
+        lower.set(f.sid, s.e.map((x) => x.t.toLowerCase()))
+      } catch {
+        /* 单个文件失败不影响其它 */
+      }
       progress.done++
-      if (Date.now() - lastEmit > 500) { emit('search:progress', { ...progress }); lastEmit = Date.now() }
-      if (progress.done % 8 === 0) await new Promise<void>(r => setImmediate(r))
+      changed = true
+      if (Date.now() - lastEmit > 700) {
+        emit('search:progress', { ...progress })
+        lastEmit = Date.now()
+      }
     }
     lastScan = Date.now()
-    if (todo.length) emit('search:indexed', { sessions: seen.size })
-  }).finally(() => { scanning = null })
+    if (changed) persist()
+    if (todo.length) emit('search:indexed', { sessions: Object.keys(idx.sessions).length })
+  })().finally(() => {
+    scanning = null
+  })
   return scanning
 }
 
@@ -146,14 +251,18 @@ const CAP: Record<SearchKind, number> = { task: 30, u: 80, a: 80, c: 60, f: 40 }
 
 export async function search(q: SearchQuery): Promise<SearchResult> {
   const t0 = Date.now()
-  await refresh()
+  load()
+  const idx = index!
+  const p = refresh()
+  // 首次使用：多等一会儿，让最近的会话先进索引
+  if (!lastScan) await Promise.race([p, new Promise((r) => setTimeout(r, 2500))])
   const tokens = q.q.toLowerCase().split(/\s+/).filter(Boolean)
   const counts: Record<SearchKind, number> = { task: 0, u: 0, a: 0, c: 0, f: 0 }
   const hits: SearchHit[] = []
-  const currentSessions = Object.values(sessions)
+  const sessions = Object.values(idx.sessions)
   if (tokens.length) {
     const want = q.kind && q.kind !== 'all' ? q.kind : null
-    for (const s of currentSessions) {
+    for (const s of sessions) {
       // 项目文件夹改过名：改名前的会话算在新文件夹下
       const cwd = mapMoved(s.cwd, s.e.find((x) => x.ts)?.ts)
       if (q.cwd && cwd !== q.cwd) continue
@@ -187,9 +296,10 @@ export async function search(q: SearchQuery): Promise<SearchResult> {
   hits.sort((a, b) => b.ts - a.ts)
   const used: Record<SearchKind, number> = { task: 0, u: 0, a: 0, c: 0, f: 0 }
   const out = hits.filter((h) => used[h.kind]++ < CAP[h.kind])
-  return { q: q.q, counts, hits: out, sessions: currentSessions.length, indexing: !!scanning, progress: scanning ? { ...progress } : undefined, ms: Date.now() - t0 }
+  return { q: q.q, counts, hits: out, sessions: sessions.length, indexing: !!scanning, progress: scanning ? { ...progress } : undefined, ms: Date.now() - t0 }
 }
 
 export function searchStats() {
-  return { sessions: Object.keys(sessions).length, indexing: !!scanning, progress: scanning ? { ...progress } : undefined, lastScan }
+  load()
+  return { sessions: Object.keys(index!.sessions).length, indexing: !!scanning, progress: scanning ? { ...progress } : undefined, lastScan }
 }
