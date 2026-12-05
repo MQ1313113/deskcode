@@ -83,8 +83,7 @@ function notesFor(ver) {
   return lines.slice(start + 1, end).join('\n').trim() || `DeskCode v${ver}`
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-if (isMain && cmd === 'notes') {
+if (cmd === 'notes') {
   const v = args.filter((a) => !a.startsWith('--'))[1] || VERSION
   console.log(flag('page') ? pageNotesFor(v) : notesFor(v))
   process.exit(0)
@@ -96,7 +95,7 @@ const RCODESIGN_ASSETS = {
   'linux-x64': { file: `apple-codesign-${RCODESIGN_VERSION}-x86_64-unknown-linux-musl`, sha256: 'dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002' },
   'linux-arm64': { file: `apple-codesign-${RCODESIGN_VERSION}-aarch64-unknown-linux-musl`, sha256: '4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f' }
 }
-export async function ensureRcodesign() {
+async function ensureRcodesign() {
   const a = RCODESIGN_ASSETS[`${process.platform}-${process.arch}`]
   if (!a) return null
   const dir = join(CACHE, `rcodesign-${RCODESIGN_VERSION}`)
@@ -259,9 +258,6 @@ async function publish() {
   console.log(`\n✓ 已发布：https://github.com/${repo}/releases/tag/v${VERSION}`)
 }
 
-if (isMain) {
-  if (VERSION.includes('-') && ['build', 'publish'].includes(cmd)) die('当前是独立预览分支。请使用 npm run release 生成本地预览；已阻止构建或发布正式频道。')
-  if (cmd === 'build') await build()
-  else if (cmd === 'publish') await publish()
-  else die(`未知命令：${cmd}（可用：build / publish / notes）`)
-}
+if (cmd === 'build') await build()
+else if (cmd === 'publish') await publish()
+else die(`未知命令：${cmd}（可用：build / publish / notes）`)

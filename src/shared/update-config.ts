@@ -1,3 +1,3 @@
-// v0.4 公共更新源；只有用户主动点击检查/下载时才发起网络请求。
-// 不读取旧 settings、模型 Key、GitHub Token 或自定义代理。
-export const DEFAULT_UPDATE_REPO = 'MQ1313113/deskcode'
+// 默认更新源：GitHub 仓库（owner/name）。客户端启动时到该仓库的 Releases 里检查新版本。
+// 用户可在「设置 → 关于与更新」里改成自己的仓库；留空表示未配置。
+export const DEFAULT_UPDATE_REPO = ''

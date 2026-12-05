@@ -1,30 +1,18 @@
-// electron-builder afterPack hook. Native dependencies are prepared for the TARGET,
-// never rebuilt against the host Electron ABI. Existing updater resources stay untouched.
+// electron-builder afterPack 钩子
+// Apple Silicon 要求应用至少带有效的 ad-hoc 签名，否则会提示「已损坏」或直接被系统终止。
+// 在 Mac 上执行 `npm run dist:mac` 时，这里会自动做 ad-hoc 签名并清除隔离标记；
+// 在 Linux / Windows 上交叉构建时没有 codesign，自动跳过（见 README 里的补签命令）。
 const { execFileSync } = require('node:child_process')
 const path = require('node:path')
-const { packTarget, verifyPackage } = require('./pty-native.cjs')
 
 exports.default = async function afterPack(context) {
-  const native = await packTarget(context)
-  if (context.electronPlatformName !== 'darwin') return
+  if (context.electronPlatformName !== 'darwin' || process.platform !== 'darwin') return
   const app = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`)
-  if (process.platform !== 'darwin') {
-    // Downloaded arm64 binaries already contain verified linker ad-hoc signatures.
-    // scripts/release.mjs subsequently signs the entire app with pinned rcodesign
-    // and recreates its zip (including symlink and executable modes).
-    console.log('  • Mac PTY: helper mode/signature verified; use npm run release for whole-app cross signing')
-    return
+  try {
+    execFileSync('codesign', ['--force', '--deep', '--sign', '-', app], { stdio: 'inherit' })
+    execFileSync('xattr', ['-cr', app], { stdio: 'inherit' })
+    console.log('  • ad-hoc 签名完成:', app)
+  } catch (e) {
+    console.warn('  • ad-hoc 签名失败（可稍后手动执行 codesign --force --deep --sign - DeskCode.app）:', e.message)
   }
-  // Sign native children before the enclosing app, so changing a child cannot
-  // invalidate the parent's resource seal. Fail closed on native/signature errors.
-  for (const file of ['pty.node', 'spawn-helper']) {
-    const binary = path.join(native.destination, 'prebuilds', 'darwin-arm64', file)
-    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', binary], { stdio: 'inherit' })
-    execFileSync('/usr/bin/codesign', ['--verify', '--strict', binary], { stdio: 'inherit' })
-  }
-  execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app], { stdio: 'inherit' })
-  execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' })
-  execFileSync('/usr/bin/xattr', ['-cr', app], { stdio: 'inherit' })
-  verifyPackage(native.destination, native.target)
-  console.log('  • ad-hoc 签名及验证完成:', app)
 }

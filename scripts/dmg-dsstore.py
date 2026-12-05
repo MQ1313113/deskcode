@@ -13,7 +13,6 @@ scripts/macdmg.mjs 生成镜像时会按同样的顺序创建文件，保证编�
 """
 import datetime
 import os
-import sys
 
 from ds_store import DSStore
 from mac_alias import ALIAS_FIXED_DISK, ALIAS_KIND_FILE, Alias, TargetInfo, VolumeInfo
@@ -56,12 +55,8 @@ def background_alias():
 
 
 def main():
-    if sys.argv[1:] not in ([], ['--preview']):
-        raise SystemExit('仅支持 --preview；不传则生成正式版布局。')
-    preview = sys.argv[1:] == ['--preview']
-    out = OUT + '-preview' if preview else OUT
-    if os.path.exists(out):
-        os.remove(out)
+    if os.path.exists(OUT):
+        os.remove(OUT)
     bwsp = {
         "ShowStatusBar": False,
         "WindowBounds": f"{{{{200, 120}}, {{{WIN_W}, {WIN_H}}}}}",
@@ -92,21 +87,14 @@ def main():
         "scrollPositionX": 0.0,
         "scrollPositionY": 0.0,
     }
-    icons = ICONS
-    if preview:
-        bwsp['WindowBounds'] = '{{200, 120}, {530, 260}}'
-        icvp['backgroundType'] = 0
-        del icvp['backgroundImageAlias']
-        icvp['iconSize'] = 96.0
-        icons = {'DeskCodePreview.app': (145, 105), 'Applications': (390, 105)}
-    with DSStore.open(out, "w+") as d:
+    with DSStore.open(OUT, "w+") as d:
         d["."]["vSrn"] = ("long", 1)
         d["."]["bwsp"] = bwsp
         d["."]["icvp"] = icvp
         d["."]["icvl"] = ("type", b"icnv")
-        for name, pos in icons.items():
+        for name, pos in ICONS.items():
             d[name]["Iloc"] = pos
-    print(f"已生成 {out}（{os.path.getsize(out)} 字节）")
+    print(f"已生成 {OUT}（{os.path.getsize(OUT)} 字节）")
 
 
 if __name__ == "__main__":

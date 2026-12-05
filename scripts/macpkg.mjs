@@ -12,7 +12,7 @@
 // （这样以后应用内更新不需要管理员密码），并以当前用户身份自动打开 DeskCode。
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -238,11 +238,16 @@ exit 0
 `
 
 const html = (title, body) => `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:-apple-system,"PingFang SC",sans-serif;font-size:13px;line-height:1.7;color:#222}h2{font-size:17px;margin:0 0 10px}p{margin:0 0 8px}code{font-family:Menlo,monospace;font-size:12px}@media(prefers-color-scheme:dark){body{color:#ddd}}</style></head><body><h2>${title}</h2>${body}</body></html>\n`
-const installerText = {
-  welcome: html('欢迎安装 DeskCode', '<p>DeskCode 是一个本机终端工作台。选择项目文件夹，在独立任务中运行你自己输入的命令。无需账号、模型或 API 密钥。</p><p>安装程序会替换“应用程序”里的旧版，但不删除你的工作文件或旧版应用数据。0.4 起不再展示旧的模型对话。</p><p>仅适用于 M 系列 Mac。</p>'),
-  conclusion: html('安装完成', '<p>DeskCode 已安装到“应用程序”。打开后添加项目文件夹，并为项目新建一个终端任务。</p>')
+const TEXT = {
+  zh_CN: {
+    welcome: html('欢迎安装 DeskCode', '<p>DeskCode 是本机 Claude Code 的桌面客户端，直接复用你电脑上的 <code>claude</code> 命令、登录状态和配置。</p><p>DeskCode 会安装到“应用程序”文件夹，安装完成后会自动打开。如果之前装过旧版本，会被直接替换，任务记录和设置都会保留。</p><p>本安装包仅适用于 Apple 芯片（M 系列）的 Mac，需要 macOS 12 或更高版本。</p>'),
+    conclusion: html('安装完成', '<p>DeskCode 已经安装到“应用程序”，并已自动打开。</p><p>以后从启动台或“应用程序”里打开即可。有新版本时，DeskCode 会在左下角提示，点一下就能在应用内更新，不需要再下载安装包。</p>')
+  },
+  en: {
+    welcome: html('Welcome to DeskCode', '<p>DeskCode is a desktop client for the Claude Code CLI on this Mac. It reuses your local <code>claude</code>, its login and its settings.</p><p>DeskCode will be installed into the Applications folder and opened automatically when the installation finishes. An older version will be replaced; your tasks and settings are kept.</p><p>This package is for Apple silicon Macs running macOS 12 or later.</p>'),
+    conclusion: html('Installation complete', '<p>DeskCode has been installed into Applications and opened.</p><p>New versions are offered inside the app, so you will not need to download an installer again.</p>')
+  }
 }
-const TEXT = { zh_CN: installerText, en: installerText }
 
 function plistValue(plist, key) {
   const m = new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`).exec(plist)
@@ -256,59 +261,38 @@ function plistValue(plist, key) {
 export async function buildMacPkg(o) {
   const plist = readFileSync(join(o.app, 'Contents', 'Info.plist'), 'utf8')
   const bundleId = plistValue(plist, 'CFBundleIdentifier') || 'com.deskcode.app'
-  const preview = bundleId === 'com.deskcode.preview'
-  if (!preview && bundleId !== 'com.deskcode.app') throw new Error('未知安装器标识，已停止。')
-  const appName = preview ? 'DeskCodePreview.app' : 'DeskCode.app'
-  const previewIntro = {
-    welcome: html('安装 DeskCode 自动对话预览版', '<p>本预览版与正式版可同时保留，使用独立的项目列表与对话记录，不读取正式版设置或历史。</p><p>自动检测已安装的本机 Claude Code；发送需求后由本机 CLI 处理。DeskCode 不捆绑官方命令、不内置模型 SDK，不代管模型或认证凭据。工具授权由你逐次决定，登录通过本机 CLI 的官方原生流程完成。建议在临时项目中试用。</p>'),
-    conclusion: html('安装完成', '<p>打开“应用程序”里的 DeskCodePreview，从首页新建对话并描述任务；无需先手工配置命令。请先自行安装 Claude Code，缺少时按界面提示安装后重新检测。需要登录或工具授权时，在对话卡片中明确操作；不会自动登录或重发任务。</p>')
-  }
-  const scriptsForApp = preview ? {
-    pre: `#!/bin/bash\nif /usr/bin/pgrep -x DeskCodePreview >/dev/null 2>&1; then echo '请先退出正在运行的预览版，再试一次。' >&2; exit 1; fi\nexit 0\n`,
-    post: POSTINSTALL.replaceAll('DeskCode.app', 'DeskCodePreview.app').replace('  /usr/sbin/chown -R "$U":staff "$APP" >/dev/null 2>&1', '  : # 预览版不支持应用内替换，不更改安装目录所有者')
-  } : { pre: PREINSTALL, post: POSTINSTALL }
   const shortVer = plistValue(plist, 'CFBundleShortVersionString')
   const bundleVer = plistValue(plist, 'CFBundleVersion') || shortVer
   if (!shortVer) throw new Error('读不到 Info.plist 里的版本号')
-  // 各预览版对外短版本相同；用递增的构建号区别安装器收据，便于直接覆盖旧预览。
-  const receiptVersion = preview ? bundleVer : shortVer
   const pkgId = `${bundleId}.pkg`
   const work = mkdtempSync(join(tmpdir(), 'deskcode-pkg-'))
   try {
     // 负载根目录 = /Applications；只放 DeskCode.app（硬链接/复制都会改变元数据，这里直接用“只含一个条目”的列表）
     const root = join(work, 'root')
     mkdirSync(root)
-    const r = spawnSync('cp', ['-a', o.app, join(root, appName)], { stdio: 'inherit' })
+    const r = spawnSync('cp', ['-a', o.app, join(root, 'DeskCode.app')], { stdio: 'inherit' })
     if (r.status !== 0) throw new Error('复制 DeskCode.app 失败')
 
     const comp = join(work, 'flat', 'DeskCode.pkg')
     mkdirSync(comp, { recursive: true })
     const entries = walk(root)
-    // 只改私有的安装负载副本，不跟随 framework 符号链接，不更改系统目录或已签名内容字节。
-    // 让目录可遍历、文件可读，并保留原有的可执行类别；BOM 和 CPIO 均来自同一棵树。
-    for (const { abs } of entries) {
-      const st = lstatSync(abs)
-      if (st.isSymbolicLink()) continue
-      if (!st.isDirectory() && !st.isFile()) throw new Error(`不支持的 Mac 安装条目：${abs}`)
-      chmodSync(abs, st.isDirectory() || (st.mode & 0o111) ? 0o755 : 0o644)
-    }
     const { files, bytes } = await writeCpioGz(entries, join(comp, 'Payload'), { uid: 0, gid: 80 })
     const bom = spawnSync(o.mkbom, ['-u', '0', '-g', '80', root, join(comp, 'Bom')], { stdio: 'inherit' })
     if (bom.status !== 0) throw new Error('mkbom 生成 Bom 失败')
 
     const scripts = join(work, 'scripts')
     mkdirSync(scripts)
-    writeFileSync(join(scripts, 'preinstall'), scriptsForApp.pre, { mode: 0o755 })
-    writeFileSync(join(scripts, 'postinstall'), scriptsForApp.post, { mode: 0o755 })
+    writeFileSync(join(scripts, 'preinstall'), PREINSTALL, { mode: 0o755 })
+    writeFileSync(join(scripts, 'postinstall'), POSTINSTALL, { mode: 0o755 })
     await writeCpioGz(walk(scripts), join(comp, 'Scripts'), { uid: 0, gid: 0, modeFor: (e, st) => (st.isDirectory() ? 0o755 : 0o755) })
 
     const kb = Math.ceil(bytes / 1024) + files * 4
     writeFileSync(
       join(comp, 'PackageInfo'),
       `<?xml version="1.0" encoding="utf-8"?>
-<pkg-info overwrite-permissions="true" relocatable="false" identifier="${pkgId}" postinstall-action="none" version="${esc(receiptVersion)}" format-version="2" generator-version="DeskCode-macpkg" install-location="/Applications" auth="root">
+<pkg-info overwrite-permissions="true" relocatable="false" identifier="${pkgId}" postinstall-action="none" version="${esc(shortVer)}" format-version="2" generator-version="DeskCode-macpkg" install-location="/Applications" auth="root">
     <payload numberOfFiles="${files}" installKBytes="${kb}"/>
-    <bundle path="./${appName}" id="${bundleId}" CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}"/>
+    <bundle path="./DeskCode.app" id="${bundleId}" CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}"/>
     <bundle-version>
         <bundle id="${bundleId}"/>
     </bundle-version>
@@ -334,14 +318,14 @@ export async function buildMacPkg(o) {
       join(flat, 'Distribution'),
       `<?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>${preview ? 'DeskCode 对话预览版' : 'DeskCode'}</title>
+    <title>DeskCode</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <volume-check>
         <allowed-os-versions>
-            <os-version min="${o.minOS || plistValue(plist, 'LSMinimumSystemVersion') || '13.0'}"/>
+            <os-version min="${o.minOS || '12.0'}"/>
         </allowed-os-versions>
     </volume-check>
     <choices-outline>
@@ -353,10 +337,10 @@ export async function buildMacPkg(o) {
     <choice id="${pkgId}" visible="false">
         <pkg-ref id="${pkgId}"/>
     </choice>
-    <pkg-ref id="${pkgId}" version="${esc(receiptVersion)}" onConclusion="none" installKBytes="${kb}">#DeskCode.pkg</pkg-ref>
+    <pkg-ref id="${pkgId}" version="${esc(shortVer)}" onConclusion="none" installKBytes="${kb}">#DeskCode.pkg</pkg-ref>
     <pkg-ref id="${pkgId}">
         <bundle-version>
-            <bundle CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}" id="${bundleId}" path="${appName}"/>
+            <bundle CFBundleShortVersionString="${esc(shortVer)}" CFBundleVersion="${esc(bundleVer)}" id="${bundleId}" path="DeskCode.app"/>
         </bundle-version>
     </pkg-ref>
 </installer-gui-script>
@@ -364,7 +348,7 @@ export async function buildMacPkg(o) {
     )
     const res = join(flat, 'Resources')
     const langs = []
-    for (const [lang, t] of Object.entries(preview ? { zh_CN: previewIntro, en: previewIntro } : TEXT)) {
+    for (const [lang, t] of Object.entries(TEXT)) {
       const d = join(res, `${lang}.lproj`)
       mkdirSync(d, { recursive: true })
       writeFileSync(join(d, 'welcome.html'), t.welcome)
