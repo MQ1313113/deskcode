@@ -135,6 +135,7 @@ const api = {
   notify: {
     list: () => invoke('notify:list'),
     read: (id: string) => invoke('notify:read', id),
+    remove: (id: string): Promise<boolean> => invoke('notify:remove', id),
     readAll: () => invoke('notify:readAll'),
     clear: () => invoke('notify:clear')
   },

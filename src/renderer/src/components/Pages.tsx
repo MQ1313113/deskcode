@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Bell, CheckCheck, CircleCheck, CircleX, Download, MessageCircleQuestion, RefreshCw, Server, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
 import type { AppNotification, OpLogEntry } from '@shared/types'
 import { api } from '../api'
@@ -13,6 +13,88 @@ const KIND: Record<AppNotification['kind'], { icon: React.ReactNode; label: stri
   error: { icon: <CircleX size={16} />, label: '出错' },
   system: { icon: <Bell size={16} />, label: '系统' },
   service: { icon: <Server size={16} />, label: '服务' }
+}
+
+function RemoveNotification({ notification: n }: { notification: AppNotification }) {
+  const remove = useStore((s) => s.removeNotif)
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const cancelButton = useRef<HTMLButtonElement>(null)
+  const inFlight = useRef(false)
+  const descriptionId = useId()
+  const approval = n.level === 'strong' && !n.handled && (n.kind === 'approval' || n.kind === 'question')
+
+  useEffect(() => {
+    if (confirming) cancelButton.current?.focus()
+  }, [confirming])
+
+  const cancel = () => {
+    if (inFlight.current) return
+    setConfirming(false)
+    setError(false)
+    requestAnimationFrame(() => trigger.current?.focus())
+  }
+  const confirm = async () => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    setError(false)
+    const list = trigger.current?.closest<HTMLElement>('.notif-list')
+    const buttons = list ? Array.from(list.querySelectorAll<HTMLButtonElement>('.notif-remove-trigger')) : []
+    const index = buttons.indexOf(trigger.current!)
+    const removed = await remove(n.id)
+    if (removed) {
+      requestAnimationFrame(() => {
+        // 删除当前行后让键盘留在列表里；不抢走用户已移到别处的焦点。
+        if (document.activeElement !== document.body) return
+        const next = list?.querySelectorAll<HTMLButtonElement>('.notif-remove-trigger')
+        const target = next?.[Math.min(index, next.length - 1)] ?? list
+        target?.focus()
+      })
+      return
+    }
+    inFlight.current = false
+    setBusy(false)
+    setError(true)
+  }
+
+  return (
+    <div className="notif-remove" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => {
+      e.stopPropagation()
+      if (e.key === 'Escape' && confirming) {
+        e.preventDefault()
+        cancel()
+      }
+    }}>
+      <button
+        ref={trigger}
+        type="button"
+        className="btn sm ghost notif-remove-trigger"
+        aria-label={`删除站内信：${n.title}`}
+        aria-expanded={confirming}
+        aria-controls={confirming ? descriptionId : undefined}
+        disabled={busy}
+        hidden={confirming}
+        onClick={() => setConfirming(true)}
+      ><Trash2 size={13} aria-hidden="true" /> 删除</button>
+      {confirming && (
+        <div className="notif-remove-confirm" role="group" aria-describedby={descriptionId} aria-busy={busy}>
+          <span id={descriptionId} className="notif-remove-note">
+            {approval
+              ? '仅删除这条提醒，不批准、拒绝或停止任务；待审批 / 待回答事项仍可在任务中处理。'
+              : '仅删除这条提醒，不影响任务或服务，也不会删除其他通知。'}
+          </span>
+          <div className="notif-remove-buttons">
+            <button type="button" className="btn sm danger" disabled={busy} onClick={() => void confirm()}>{busy ? '删除中…' : '确认删除'}</button>
+            <button ref={cancelButton} type="button" className="btn sm ghost" disabled={busy} onClick={cancel}>取消</button>
+          </div>
+          {error && <span className="notif-remove-error" role="alert">删除失败，消息已保留，请重试。</span>}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function Inbox() {
@@ -33,7 +115,7 @@ export function Inbox() {
   const todo = notifs.filter((n) => n.level === 'strong' && !n.handled).length
 
   return (
-    <div className="view page-view">
+    <div className="view page-view inbox-view">
       <div className="topbar drag">
         <h2 className="task-h">站内信</h2>
         <div className="top-right">
@@ -53,7 +135,7 @@ export function Inbox() {
               { value: 'unread', label: '未读' }
             ]}
           />
-          <div className="notif-list">
+          <div className="notif-list" role="region" aria-label="站内信列表" tabIndex={-1}>
             {list.length === 0 && <div className="panel-empty">{tab === 'todo' ? '没有需要你处理的事项' : '暂无消息'}</div>}
             {list.map((n) => {
               const k = KIND[n.kind]
@@ -74,6 +156,7 @@ export function Inbox() {
                     </div>
                     <div className="notif-body">{n.body}</div>
                     {n.closed && <div className="notif-why">{n.closed}</div>}
+                    <RemoveNotification notification={n} />
                   </div>
                   <div className="notif-act">
                     {crashed && t && (

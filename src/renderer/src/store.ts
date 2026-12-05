@@ -182,6 +182,8 @@ interface State {
   patchDraft(p: Partial<State['draft']>): void
   toggleRight(tab?: RightTab): void
   markNotifRead(id: string): Promise<void>
+  refreshNotifs(): Promise<void>
+  removeNotif(id: string): Promise<boolean>
   clearEnvLogs(): void
   openPreview(path: string, opts?: { taskId?: string; list?: string[]; title?: string }): void
   closePreview(): void
@@ -204,6 +206,10 @@ let orgTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
 let jumpSeq = 0
+let notifRefreshSeq = 0
+// 仅成功删除后记住 id，防止删除之前发出的列表回包 / 旧事件把消息带回来。
+const removedNotifIds = new Set<string>()
+const removingNotifs = new Map<string, Promise<boolean>>()
 
 function builderFor(id: string): TimelineBuilder {
   let b = builders.get(id)
@@ -349,11 +355,14 @@ export const useStore = create<State>((set, get) => ({
     api.on('perm:request', (p) => set((s) => ({ perms: [...s.perms.filter((x) => x.requestId !== p.requestId), p] })))
     api.on('perm:resolved', ({ requestId }) => set((s) => ({ perms: s.perms.filter((x) => x.requestId !== requestId) })))
     api.on('notify:new', (n) => {
+      if (removedNotifIds.has(n.id)) return
       set((s) => ({ notifs: [n, ...s.notifs.filter((x) => x.id !== n.id)] }))
       if (n.level === 'strong' && get().settings.notifySound) beep(true)
+      void get().refreshNotifs()
     })
-    api.on('notify:changed', () => void api.notify.list().then((notifs) => set({ notifs: notifs.slice().sort((a, b) => b.ts - a.ts) })))
+    api.on('notify:changed', () => void get().refreshNotifs())
     api.on('notify:open', ({ taskId, id }) => {
+      if (id && removedNotifIds.has(id)) return
       const n = get().notifs.find((x) => x.id === id)
       if (n?.ref?.startsWith('update:')) set({ updateOpen: true })
       else if (n?.ref?.startsWith('service:')) {
@@ -402,8 +411,8 @@ export const useStore = create<State>((set, get) => ({
     api.on('models:update', (m) => set({ models: m }))
 
     // ---- 初始数据 ----
-    const [perms, notifs, commands, svc] = await Promise.all([api.tasks.pending(), api.notify.list(), api.tasks.commands(), api.services.list()])
-    set({ perms, notifs: notifs.slice().sort((a, b) => b.ts - a.ts), commands, services: svc.services, bgTasks: svc.bg })
+    const [perms, , commands, svc] = await Promise.all([api.tasks.pending(), get().refreshNotifs(), api.tasks.commands(), api.services.list()])
+    set({ perms, commands, services: svc.services, bgTasks: svc.bg })
     await Promise.all([get().refreshTasks(), get().refreshProjects()])
     void get().refreshOrganize()
     const proj = get().projects
@@ -737,6 +746,35 @@ export const useStore = create<State>((set, get) => ({
   async markNotifRead(id) {
     set((s) => ({ notifs: s.notifs.map((n) => (n.id === id ? { ...n, read: true } : n)) }))
     await api.notify.read(id)
+  },
+
+  async refreshNotifs() {
+    const seq = ++notifRefreshSeq
+    try {
+      const notifs = await api.notify.list()
+      if (seq === notifRefreshSeq) set({ notifs: notifs.filter((n) => !removedNotifIds.has(n.id)).sort((a, b) => b.ts - a.ts) })
+    } catch (e) {
+      console.warn('[notify] 刷新失败', e)
+    }
+  },
+
+  removeNotif(id) {
+    if (removedNotifIds.has(id)) return Promise.resolve(true)
+    const pending = removingNotifs.get(id)
+    if (pending) return pending
+    const request = (async () => {
+      try {
+        if (!await api.notify.remove(id)) return false
+        removedNotifIds.add(id)
+        set((s) => ({ notifs: s.notifs.filter((n) => n.id !== id) }))
+        return true
+      } catch {
+        return false
+      }
+    })()
+    removingNotifs.set(id, request)
+    void request.then(() => removingNotifs.delete(id))
+    return request
   },
 
   clearEnvLogs() {

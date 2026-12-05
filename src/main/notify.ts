@@ -45,6 +45,8 @@ export function notify(p: { kind: AppNotification['kind']; level: AppNotificatio
     try {
       const note = new Notification({ title: p.title, body: p.body, silent: !s.notifySound || p.level !== 'strong', urgency: p.level === 'strong' ? 'critical' : 'normal' })
       note.on('click', () => {
+        // 系统通知可能比站内信活得久；已删除的提醒不再触发任何跳转。
+        if (!allNotifications().some((x) => x.id === n.id)) return
         const w = getWin()
         if (w) {
           if (w.isMinimized()) w.restore()

@@ -2199,3 +2199,23 @@ table.sheet tbody tr:hover td { background: var(--hover); }
 .task-row:focus-within :is(.task-time, .task-dir) { visibility: hidden; }
 .group-head:focus-within .group-add, .msg-user:focus-within .msg-actions,
 .msg-ai:focus-within .msg-actions, .frow:focus-within :is(.frow-check, .frow-acts) { opacity: 1; }
+
+/* 单封站内信删除：保留正文空间，窄面板里操作另起一行。 */
+.inbox-view .topbar { height: auto; min-height: 46px; flex-wrap: wrap; padding-top: 8px; padding-bottom: 8px; }
+.inbox-view .top-right { flex-wrap: wrap; max-width: 100%; }
+.inbox-view .page-body { padding-left: clamp(10px, 3vw, 24px); padding-right: clamp(10px, 3vw, 24px); }
+.notif-list { container-type: inline-size; }
+.notif { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; }
+.notif-top b, .notif-why { min-width: 0; overflow-wrap: anywhere; }
+.notif-remove { margin-top: 8px; min-width: 0; }
+.notif-remove-trigger[hidden] { display: none; }
+.notif-remove-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-soft); }
+.notif-remove-note { flex: 1 1 240px; min-width: 0; color: var(--text-2); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
+.notif-remove-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.notif-remove-error { flex-basis: 100%; color: var(--err); font-size: 12px; overflow-wrap: anywhere; }
+.notif-remove button:focus-visible, .notif-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@container (max-width: 560px) {
+  .notif { gap: 8px; padding: 10px; }
+  .notif-act { grid-column: 2 / -1; flex-direction: row; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+  .notif-top small { margin-left: 0; flex-basis: 100%; }
+}

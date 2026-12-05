@@ -171,6 +171,7 @@ const ACTIONS: Record<string, string> = {
   'notify.done': '提醒：任务完成',
   'notify.error': '提醒：任务出错',
   'notify.system': '系统提醒',
+  'notify.remove': '删除站内信',
   'update.check': '检查更新',
   'update.check.fail': '检查更新失败',
   'update.uptodate': '已是最新版本',

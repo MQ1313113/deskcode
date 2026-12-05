@@ -47,6 +47,21 @@ class JsonFile<T> {
     if (immediate) write()
     else this.timer = setTimeout(write, 300)
   }
+  /** 先写盘、再替换内存；失败时保留原数据及尚未执行的保存。 */
+  replaceAndSave(data: T): boolean {
+    try {
+      const file = this.path()
+      writeFileSync(file + '.tmp', JSON.stringify(data, null, 2), 'utf8')
+      renameSync(file + '.tmp', file)
+    } catch (e) {
+      console.error('[store] 写入失败', this.name, e)
+      return false
+    }
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = null
+    this.data = data
+    return true
+  }
 }
 
 let settingsFile: JsonFile<Settings>
@@ -412,6 +427,13 @@ export function markAllRead() {
 export function clearNotifications() {
   notifFile.data = notifFile.data.filter((n) => n.level === 'strong' && !n.handled)
   notifFile.save()
+}
+/** 只移除这封站内信，不处理关联事项；不存在或持久化失败返回 false。 */
+export function removeNotification(id: string): boolean {
+  if (typeof id !== 'string' || !id.trim()) return false
+  const next = notifFile.data.filter((n) => n.id !== id)
+  if (next.length === notifFile.data.length) return false
+  return notifFile.replaceAndSave(next)
 }
 export function resolveTaskNotifications(taskId: string, kinds: AppNotification['kind'][], ref?: string, closed?: string) {
   let changed = false

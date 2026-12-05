@@ -184,7 +184,7 @@ export interface Api {
   }
   search: { query(q: SearchQuery): Promise<SearchResult>; stats(): Promise<SearchStats> }
   git: { info(cwd: string): Promise<{ branch: string; dirty: number } | null> }
-  notify: { list(): Promise<AppNotification[]>; read(id: string): Promise<void>; readAll(): Promise<void>; clear(): Promise<void> }
+  notify: { list(): Promise<AppNotification[]>; read(id: string): Promise<void>; remove(id: string): Promise<boolean>; readAll(): Promise<void>; clear(): Promise<void> }
   oplog: { list(q: { taskId?: string; actor?: string; search?: string; limit?: number }): Promise<OpLogEntry[]>; export(): Promise<string | null> }
   services: {
     list(): Promise<{ services: ServiceView[]; bg: BgTaskView[] }>

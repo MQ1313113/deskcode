@@ -501,6 +501,14 @@ function registerIpc() {
     store.patchNotification(id, { read: true })
     emit('notify:changed', null)
   })
+  h('notify:remove', (id: string) => {
+    const n = store.allNotifications().find((x) => x.id === id)
+    if (!store.removeNotification(id)) return false
+    refreshBadge()
+    emit('notify:changed', null)
+    if (n) oplog('user', 'notify.remove', { taskId: n.taskId, detail: `id=${n.id}; kind=${n.kind}` })
+    return true
+  })
   h('notify:readAll', () => {
     store.markAllRead()
     emit('notify:changed', null)
