@@ -1,8 +1,8 @@
 {
-  "name": "deskcode-classic-preview",
-  "productName": "DeskCodeClassicPreview",
-  "version": "0.4.2-preview.1",
-  "description": "DeskCode 经典对话界面 · 独立预览版（复用本机 CLI，无内置模型 SDK）",
+  "name": "deskcode",
+  "productName": "DeskCode",
+  "version": "0.3.7",
+  "description": "DeskCode - Claude Code 桌面客户端（免登录，复用本机 claude）",
   "main": "out/main/index.js",
   "author": "DeskCode",
   "license": "MIT",
@@ -12,16 +12,23 @@
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "pack": "node scripts/classic-preview.mjs",
-    "dist:mac": "node scripts/classic-preview.mjs --only=mac",
-    "dist:win": "node scripts/classic-preview.mjs --only=win",
-    "release": "node scripts/classic-preview.mjs",
-    "verify:classic": "node scripts/verify-classic-preview.mjs"
+    "pack": "npm run build && electron-builder --dir",
+    "dist:mac": "npm run build && electron-builder --mac zip dmg --arm64 --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis zip --x64 --publish never",
+    "test:fake": "node scripts/fake-anthropic.mjs",
+    "dist:mac-zip": "npm run build && electron-builder --mac zip --arm64 --publish never",
+    "dist:win-zip": "npm run build && electron-builder --win zip --x64 --publish never",
+    "release": "node scripts/release.mjs build",
+    "release:publish": "node scripts/release.mjs publish"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
@@ -44,28 +51,34 @@
     "zustand": "^5.1.0"
   },
   "build": {
-    "appId": "com.deskcode.classicpreview",
-    "productName": "DeskCodeClassicPreview",
-    "executableName": "DeskCodeClassicPreview",
+    "appId": "com.deskcode.app",
+    "productName": "DeskCode",
+    "executableName": "DeskCode",
     "directories": {
-      "output": "release/classic-preview/0.4.2-preview.1",
+      "output": "release",
       "buildResources": "build"
     },
     "files": [
       "out/**/*",
       "resources/icon.png",
       "package.json",
-      "!**/*.map",
-      "!**/@anthropic-ai/**",
-      "!**/@modelcontextprotocol/**",
-      "!**/zod/**"
+      "!node_modules/@anthropic-ai/claude-agent-sdk-*/**",
+      "!**/*.map"
     ],
     "asar": true,
-    "asarUnpack": [],
+    "asarUnpack": [
+      "node_modules/**/*"
+    ],
     "mac": {
       "target": [
         {
-          "target": "dir",
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "dmg",
           "arch": [
             "arm64"
           ]
@@ -75,14 +88,18 @@
       "identity": null,
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
-      "icon": "build/icon.png",
-      "bundleShortVersion": "0.4.2",
-      "bundleVersion": "402.1"
+      "icon": "build/icon.png"
     },
     "win": {
       "target": [
         {
           "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
           "arch": [
             "x64"
           ]
@@ -95,24 +112,23 @@
       "oneClick": true,
       "perMachine": false,
       "allowElevation": false,
-      "runAfterFinish": false,
+      "runAfterFinish": true,
       "createDesktopShortcut": "always",
       "createStartMenuShortcut": true,
-      "shortcutName": "DeskCodeClassicPreview（经典预览版）",
-      "uninstallDisplayName": "DeskCodeClassicPreview（经典预览版）",
+      "shortcutName": "DeskCode",
+      "uninstallDisplayName": "DeskCode",
       "installerLanguages": [
         "zh_CN"
       ],
       "language": "2052",
       "deleteAppDataOnUninstall": false,
-      "guid": "8fb7ca35-cbe3-4e1b-97ad-13c5eb8ef421",
+      "guid": "449b313d-1c20-4c5e-8cdd-2c697cb3c01e",
       "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}",
       "differentialPackage": false
     },
     "npmRebuild": false,
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
-    "afterPack": "build/afterPack.cjs",
-    "publish": null
+    "afterPack": "build/afterPack.cjs"
   },
   "repository": "https://github.com/MQ1313113/deskcode.git"
 }

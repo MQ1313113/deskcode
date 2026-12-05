@@ -24,7 +24,7 @@ export const LIBDMG = {
   sha256: 'fa7adfee2029acb511929f30839e7b8811d26ec4582193e794c5f5d4b7f06aa7',
   dir: 'libdmg-hfsplus-d6287b5afc2406b398de42f74eba432f2123b937'
 }
-export const VOLUME_NAME = 'DeskCodeClassicPreview'
+export const VOLUME_NAME = 'DeskCode'
 // 2026-01-01 00:00:00，自 1904-01-01 起的秒数；必须与 scripts/dmg-dsstore.py 里的 VOLUME_DATE 一致
 const VOLUME_DATE_MAC = 3850070400
 
@@ -85,9 +85,11 @@ function walk(root) {
   return out
 }
 
-function assets(root, app) {
-  if (!app.endsWith('/DeskCodeClassicPreview.app')) throw new Error('只接受经典预览版 app')
-  return { dsstore: join(root, '.cache/classic-dmg/DS_Store'), volume: 'DeskCodeClassicPreview' }
+function assets(root) {
+  const dir = join(root, 'build', 'dmg')
+  const a = { background: join(dir, 'background.tiff'), dsstore: join(dir, 'DS_Store') }
+  for (const [k, p] of Object.entries(a)) if (!existsSync(p)) throw new Error(`缺少 dmg 素材 ${k}：${p}`)
+  return a
 }
 
 /**
@@ -96,7 +98,7 @@ function assets(root, app) {
  */
 export async function buildMacDmg(o) {
   const { app, out, root } = o
-  const a = assets(root, app)
+  const a = assets(root)
   const icns = join(app, 'Contents', 'Resources', 'icon.icns')
   rmSync(out, { force: true })
   if (process.platform === 'darwin') return buildOnMac(o, a, icns)
@@ -119,11 +121,11 @@ export async function buildMacDmg(o) {
     // 预留：目录树 + 每个文件的目录项 + 余量
     const size = Math.ceil((bytes * 1.06 + entries.length * 8192 + 48 * 1024 * 1024) / 1048576) * 1048576
 
-    const img = join(work, `${a.volume}.hfs`)
+    const img = join(work, `${VOLUME_NAME}.hfs`)
     const fd = openSync(img, 'w')
     ftruncateSync(fd, size)
     closeSync(fd)
-    const mk = spawnSync(t.mkfs, ['-v', a.volume, img], { stdio: ['ignore', 'ignore', 'inherit'] })
+    const mk = spawnSync(t.mkfs, ['-v', VOLUME_NAME, img], { stdio: ['ignore', 'ignore', 'inherit'] })
     if (mk.status !== 0) throw new Error('mkfs.hfsplus 创建卷失败')
     setVolumeCreateDate(img, VOLUME_DATE_MAC)
 
@@ -137,12 +139,10 @@ export async function buildMacDmg(o) {
       return r.stdout || ''
     }
     // 顺序很重要：.background（CNID 16）→ background.tiff（CNID 17），与 .DS_Store 里的别名一致
-    if (a.background) {
-      hf('mkdir', '/.background')
-      hf('add', a.background, '/.background/background.tiff')
-      hf('chmod', '0755', '/.background')
-      hf('chmod', '0644', '/.background/background.tiff')
-    }
+    hf('mkdir', '/.background')
+    hf('add', a.background, '/.background/background.tiff')
+    hf('chmod', '0755', '/.background')
+    hf('chmod', '0644', '/.background/background.tiff')
     hf('add', a.dsstore, '/.DS_Store')
     hf('chmod', '0644', '/.DS_Store')
     if (existsSync(icns)) {
@@ -189,14 +189,14 @@ function buildOnMac(o, a, icns) {
   const work = mkdtempSync(join(dirname(out), '.dmg-work-'))
   try {
     const stage = join(work, 'stage')
-    mkdirSync(a.background ? join(stage, '.background') : stage, { recursive: true })
+    mkdirSync(join(stage, '.background'), { recursive: true })
     const appName = app.split('/').pop()
     if (spawnSync('ditto', [app, join(stage, appName)], { stdio: 'inherit' }).status !== 0) throw new Error('复制 .app 失败')
-    if (a.background) copyFileSync(a.background, join(stage, '.background', 'background.tiff'))
+    copyFileSync(a.background, join(stage, '.background', 'background.tiff'))
     copyFileSync(a.dsstore, join(stage, '.DS_Store'))
     if (existsSync(icns)) copyFileSync(icns, join(stage, '.VolumeIcon.icns'))
     symlinkSync('/Applications', join(stage, 'Applications'))
-    const r = spawnSync('hdiutil', ['create', '-volname', a.volume, '-srcfolder', stage, '-fs', 'HFS+', '-format', 'ULMO', '-ov', out], { stdio: 'inherit' })
+    const r = spawnSync('hdiutil', ['create', '-volname', VOLUME_NAME, '-srcfolder', stage, '-fs', 'HFS+', '-format', 'ULMO', '-ov', out], { stdio: 'inherit' })
     if (r.status !== 0 || !existsSync(out)) throw new Error('hdiutil 生成 dmg 失败')
     return { files: walk(stage).filter((e) => e.st.isFile()).length, links: 0, size: statSync(out).size, image: 0 }
   } finally {

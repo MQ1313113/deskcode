@@ -1,8 +1,8 @@
 // 应用内文件预览与文件操作：dcfile:// 协议、预览数据读取、打开/另存/复制/分享、每轮产出文件扫描
-import { app, clipboard, dialog, nativeImage, protocol, session, shell, ShareMenu, type BrowserWindow, type WebContents, type WebFrameMain } from 'electron'
+import { app, clipboard, dialog, nativeImage, protocol, shell, ShareMenu, type BrowserWindow } from 'electron'
 import { execFile } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, copyFileSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, parse as parsePath, relative, resolve, sep } from 'node:path'
@@ -12,123 +12,68 @@ import { resolveFile } from './folders'
 import type { FileStat, PreviewData, SheetData, ShareTarget } from '@shared/types'
 
 // ---------------- dcfile:// 协议 ----------------
-// local 仅供可信应用界面预览；HTML 是禁脚本、禁导航、禁外网的静态预览。
+// dcfile://local/<绝对路径>      —— 渲染进程预览图片 / PDF / 音视频（可访问任意本地文件）
+// dcfile://h-<token>/<相对路径>  —— 网页预览专用：只能访问注册过的根目录，网页里的脚本拿不到其它文件
 export function registerFileScheme() {
-  protocol.registerSchemesAsPrivileged([{ scheme: 'dcfile', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }])
+  protocol.registerSchemesAsPrivileged([{ scheme: 'dcfile', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }])
 }
 
-const htmlRoots = new Map<string, { path: string; real: string }>()
+const htmlRoots = new Map<string, string>()
 
 export function htmlPreviewUrl(file: string, root?: string): string {
-  const base = resolve(root || dirNameOf(file))
-  const full = resolve(file)
-  const real = realpathSync(base)
-  // 同时检查用户路径和真实路径，不能用符号链接扩大根目录。
-  if (!statSync(real).isDirectory() || !isInside(full, base) || !isInside(realpathSync(full), real)) throw new Error('HTML 静态预览文件必须位于预览根目录内')
-  const token = 'h-' + randomBytes(32).toString('hex')
-  htmlRoots.set(token, { path: base, real })
-  if (htmlRoots.size > 512) htmlRoots.delete(htmlRoots.keys().next().value!)
-  const rel = relative(base, full).split(sep).map(encodeURIComponent).join('/')
+  let base = root && isInside(file, root) ? root : dirNameOf(file)
+  if (!base) base = dirNameOf(file)
+  const token = 'h-' + createHash('sha1').update(base).digest('hex').slice(0, 16)
+  htmlRoots.set(token, base)
+  const rel = relative(base, file).split(sep).map(encodeURIComponent).join('/')
   return `dcfile://${token}/${rel}`
 }
 
 function isInside(file: string, root: string): boolean {
   const r = relative(root, file)
-  return r !== '..' && !r.startsWith('..' + sep) && !isAbsolute(r)
+  return !!r && !r.startsWith('..') && !isAbsolute(r)
 }
 
 function localPathFromUrl(u: URL): string | null {
-  if (u.protocol !== 'dcfile:' || u.username || u.password || u.port) return null
   let p: string
   try {
     p = decodeURIComponent(u.pathname)
   } catch {
     return null
   }
-  if (p.includes('\0') || p.includes('\\')) return null
   if (u.hostname === 'local') {
     if (process.platform === 'win32') p = p.replace(/^\/([A-Za-z]:)/, '$1')
     return resolveFile(p) // 历史里的旧路径：项目文件夹改过名就到新位置找
   }
   const root = htmlRoots.get(u.hostname)
   if (!root) return null
-  const full = resolve(root.path, '.' + p)
-  if (!isInside(full, root.path)) return null
-  try {
-    if (realpathSync(root.path) !== root.real) return null
-    const real = realpathSync(full)
-    return isInside(real, root.real) ? real : null
-  } catch {
-    return null
-  }
-}
-
-function htmlHost(url: string): string | undefined {
-  try {
-    const u = new URL(url)
-    return u.protocol === 'dcfile:' && /^h-[a-f0-9]{64}$/.test(u.hostname) ? u.hostname : undefined
-  } catch { return undefined }
-}
-
-function previewFrameHost(frame?: WebFrameMain | null): string | undefined {
-  try {
-    for (let f = frame; f; f = f.parent) {
-      const host = htmlHost(f.url)
-      if (host) return host
-    }
-  } catch { /* 已销毁的 frame 不再有权限 */ }
-  return undefined
-}
-
-function staticCsp(host?: string): string {
-  const origin = host ? `dcfile://${host}` : "'none'"
-  return `default-src 'none'; script-src 'none'; connect-src 'none'; img-src ${origin} data:; style-src ${origin} 'unsafe-inline'; font-src ${origin} data:; media-src ${origin}; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox`
-}
-
-function guardPreviewNavigation(contents: WebContents) {
-  contents.on('will-frame-navigate', (event) => {
-    if (previewFrameHost(event.frame) || htmlHost(event.initiator?.url || '')) event.preventDefault()
-  })
+  const full = resolve(root, '.' + p)
+  if (full !== root && !full.startsWith(root.endsWith(sep) ? root : root + sep)) return null
+  return full
 }
 
 export function installFileProtocol() {
-  // 请求层兜底，不能只依赖 iframe sandbox/CSP（尤其是导航）。
-  app.on('web-contents-created', (_event, contents) => guardPreviewNavigation(contents))
-  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-    const host = previewFrameHost(details.frame) || htmlHost(details.referrer)
-    const passive = ['image', 'stylesheet', 'font', 'media'].includes(details.resourceType)
-    callback({ cancel: !!host && (!passive || htmlHost(details.url) !== host) })
-  })
   protocol.handle('dcfile', async (req) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('method not allowed', { status: 405 })
     let u: URL
     try {
       u = new URL(req.url)
     } catch {
       return new Response('bad url', { status: 400 })
     }
-    if (u.hostname === 'local' && (htmlHost(req.headers.get('referer') || '') || htmlHost(req.headers.get('origin') || ''))) return new Response('forbidden', { status: 403 })
     let p = localPathFromUrl(u)
     if (!p) return new Response('forbidden', { status: 403 })
     let st
     try {
-      p = realpathSync(p)
       st = statSync(p)
       if (st.isDirectory()) {
         p = join(p, 'index.html')
-        // 目录通过不代表 index.html 通过：它本身也可能是符号链接。
-        const root = htmlRoots.get(u.hostname)
-        if (root && (realpathSync(root.path) !== root.real || !isInside(realpathSync(p), root.real))) return new Response('forbidden', { status: 403 })
-        p = realpathSync(p)
         st = statSync(p)
       }
-      if (!st.isFile()) return new Response('forbidden', { status: 403 })
     } catch {
       return new Response('not found', { status: 404 })
     }
     const size = st.size
-    const headers: Record<string, string> = { 'content-type': mimeOf(p), 'accept-ranges': 'bytes', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
-    if (u.hostname !== 'local' || ['html', 'htm', 'xhtml', 'svg', 'xml'].includes(extOf(p))) headers['content-security-policy'] = staticCsp(u.hostname === 'local' ? undefined : u.hostname)
+    const headers: Record<string, string> = { 'content-type': mimeOf(p), 'accept-ranges': 'bytes', 'cache-control': 'no-cache' }
     if (headers['content-type'].startsWith('text/') && !headers['content-type'].includes('charset') && headers['content-type'] !== 'text/html') headers['content-type'] += '; charset=utf-8'
     const range = req.headers.get('range')
     let start = 0
@@ -150,20 +95,7 @@ export function installFileProtocol() {
     }
     headers['content-length'] = String(size === 0 ? 0 : end - start + 1)
     if (req.method === 'HEAD' || size === 0) return new Response(null, { status, headers })
-    let fd: number | undefined
-    try {
-      fd = openSync(p, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
-      const opened = fstatSync(fd)
-      const root = htmlRoots.get(u.hostname)
-      if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || (root && (realpathSync(root.path) !== root.real || !isInside(realpathSync(p), root.real)))) {
-        closeSync(fd)
-        return new Response('forbidden', { status: 403 })
-      }
-    } catch {
-      if (fd !== undefined) closeSync(fd)
-      return new Response('forbidden', { status: 403 })
-    }
-    const body = Readable.toWeb(createReadStream(p, { fd, autoClose: true, start, end })) as unknown as ReadableStream
+    const body = Readable.toWeb(createReadStream(p, { start, end })) as unknown as ReadableStream
     return new Response(body, { status, headers })
   })
 }
