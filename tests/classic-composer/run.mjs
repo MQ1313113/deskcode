@@ -11,10 +11,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const temporary = mkdtempSync(join(tmpdir(), 'classic-composer-ui-'))
 let server
 try {
-  server = await createServer({ configFile: false, root, plugins: [react()], resolve: { alias: { '@shared': join(root, 'src/shared') } }, server: { host: '127.0.0.1', port: 0, strictPort: false, fs: { allow: [root] } }, cacheDir: join(temporary, 'vite-cache') })
+  server = await createServer({ configFile: false, root, plugins: [react()], resolve: { alias: { '@shared': join(root, 'src/shared') } }, optimizeDeps: { entries: ['tests/classic-composer/ui.html'] }, server: { host: '127.0.0.1', port: 0, strictPort: false, fs: { allow: [root] }, watch: { followSymlinks: false, ignored: ['**/.cache/**', '**/release/**', '**/out/**', '**/.git/**'] } }, cacheDir: join(temporary, 'vite-cache') })
   await server.listen()
   const url = `http://127.0.0.1:${server.httpServer.address().port}/tests/classic-composer/ui.html`
-  const args = [require('electron'), '--no-sandbox', '--disable-gpu', join(root, 'tests/classic-composer/ui-electron.cjs')]
+  const probe = process.argv.includes('--full-access') ? 'tests/classic-full-access/ui-electron.cjs' : 'tests/classic-composer/ui-electron.cjs'
+  const args = [require('electron'), '--no-sandbox', '--disable-gpu', join(root, probe)]
   const env = { ...process.env, CLASSIC_COMPOSER_UI_URL: url, CLASSIC_COMPOSER_UI_DATA: join(temporary, 'electron-data') }
   delete env.ELECTRON_RUN_AS_NODE
   console.log('Isolated composer fixture:', url)

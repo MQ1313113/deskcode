@@ -12,7 +12,11 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 
 export const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+// 保留既有命令的隔离路径；当前目标独立写入报告，历史记录不改写。
 export const temp = '/tmp/dc042-legacy'
+const targetArg = process.argv.indexOf('--target-version')
+export const targetVersion = targetArg < 0 ? JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version : process.argv[targetArg + 1]
+assert(/^\d+\.\d+\.\d+$/.test(targetVersion), '--target-version 必须是无后缀稳定版本')
 export const legacyRef = 'v0.3.7'
 export const hash = (b) => crypto.createHash('sha256').update(b).digest('hex')
 export const mkdir = (p) => fs.mkdirSync(p, { recursive: true })
@@ -29,15 +33,16 @@ export async function shaFile(p) {
   for await (const b of fs.createReadStream(p)) h.update(b)
   return h.digest('hex')
 }
-export function gitSource(file) {
-  return cp.execFileSync('git', ['show', `${legacyRef}:${file}`], { cwd: repo, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+export function gitSource(file, ref = legacyRef) {
+  return cp.execFileSync('git', ['show', `${ref}:${file}`], { cwd: repo, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
 }
-export function sourceManifest() {
+export function sourceManifest(ref = legacyRef) {
   const files = ['src/main/updater.ts', 'src/main/download.ts', 'src/shared/version.ts', 'src/shared/update-config.ts', 'src/main/windows-updater/helper-resource.ts']
+  if (ref !== legacyRef) files.push('src/shared/stableUpdates.ts', 'src/main/stableUpdateZip.ts')
   return {
-    ref: legacyRef,
-    commit: cp.execFileSync('git', ['rev-parse', `${legacyRef}^{commit}`], { cwd: repo, encoding: 'utf8' }).trim(),
-    files: Object.fromEntries(files.map((f) => [f, hash(gitSource(f))]))
+    ref,
+    commit: cp.execFileSync('git', ['rev-parse', `${ref}^{commit}`], { cwd: repo, encoding: 'utf8' }).trim(),
+    files: Object.fromEntries(files.map((f) => [f, hash(gitSource(f, ref))]))
   }
 }
 
@@ -73,7 +78,7 @@ export async function zipContract040() {
 export async function githubServer({ assets, channel = 'api', digest = true, sums = true, corruptDirect = false, corruptMirror = false, extraSums = '', officialSums }) {
   const requests = []
   let base
-  let published = '0.4.2'
+  let published = targetVersion
   let currentAssets = assets
   const sumsText = () => officialSums ?? currentAssets.map((a) => `${a.sha}  ${a.name}`).join('\n') + '\n' + extraSums
   const assetURL = (name) => `${base}/web/fixture/deskcode/releases/download/v${published}/${encodeURIComponent(name)}`
@@ -94,7 +99,7 @@ export async function githubServer({ assets, channel = 'api', digest = true, sum
       return answer(200, JSON.stringify(release()), { 'content-type': 'application/json' })
     }
     if (u.pathname === '/web/fixture/deskcode/releases/latest') return answer(302, '', { location: `${base}/web/fixture/deskcode/releases/tag/v${published}` })
-    if (/^\/raw\/fixture\/deskcode\/v[\d.]+\/CHANGELOG.md$/.test(u.pathname)) return answer(200, '## v0.4.2\n验收新版本\n## v0.4.1\n中间版本\n## v0.4.0\n先前版本\n## v0.3.7\n旧版本\n')
+    if (/^\/raw\/fixture\/deskcode\/v[\d.]+\/CHANGELOG.md$/.test(u.pathname)) return answer(200, `## v${published}\n验收目标版本\n## v0.4.1\n历史中间版本\n## v0.4.0\n历史先前版本\n## v0.3.7\n历史旧版本\n`)
     const name = decodeURIComponent(u.pathname.split('/').pop())
     const isMirror = u.pathname.startsWith('/mirror/')
     if (name === 'SHA256SUMS.txt' && sums) return answer(200, sumsText())
@@ -129,7 +134,8 @@ export async function githubServer({ assets, channel = 'api', digest = true, sum
   return { base, requests, release, publish: (version, nextAssets = assets) => { published = version; currentAssets = nextAssets }, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)) } }
 }
 
-export async function loadLegacy({ root, github, platform = 'darwin', arch = 'arm64', kind = 'portable', mirror = false, version = '0.3.7', existing = false, pid = 99999999 }) {
+export async function loadLegacy({ root, github, platform = 'darwin', arch = 'arm64', kind = 'portable', mirror = false, version = '0.3.7', sourceRef = legacyRef, existing = false, pid = 99999999 }) {
+  assert([legacyRef, '50646345c78edbe7f24b7d503f739ba925018b3a'].includes(sourceRef), '只允许已核对的固定历史来源')
   inside(root)
   const userData = path.join(root, 'userData')
   const appPath = path.join(root, 'packaged-app')
@@ -147,22 +153,30 @@ export async function loadLegacy({ root, github, platform = 'darwin', arch = 'ar
   fs.writeFileSync(path.join(bin, 'ditto'), '#!/bin/bash\n[ "$#" -eq 2 ] || exit 90\nprintf \'ditto:%s:%s\\n\' "$1" "$2" >> "$DC_SHELL_LOG"\n/bin/cp -a -- "$1" "$2"\n', { mode: 0o755 })
   const env = { HOME: path.join(root, 'home'), TMPDIR: path.join(root, 'tmp'), PATH: `${bin}:/usr/bin:/bin`, LANG: 'C.UTF-8', DC_SHELL_LOG: shellLog, DESKCODE_UPDATE_API: `${github.base}/api`, DESKCODE_UPDATE_WEB: `${github.base}/web`, DESKCODE_UPDATE_RAW: `${github.base}/raw`, DESKCODE_UPDATE_MIRRORS: `${github.base}/unused-mirror/`, DESKCODE_UPDATE_DELAY_MS: '1', DESKCODE_DL_CHUNK: String(4 * 1024 * 1024) }
   mkdir(env.HOME); mkdir(env.TMPDIR)
+  const networkBoundaryRemaps = []
   const guardedURL = (url) => {
-    const u = new URL(url)
+    let u = new URL(url)
+    if (sourceRef !== legacyRef && u.origin !== github.base) {
+      const prefix = { 'https://api.github.com': '/api', 'https://github.com': '/web', 'https://raw.githubusercontent.com': '/raw' }[u.origin]
+      assert(prefix, `拒绝未声明网络边界 ${url}`)
+      const mapped = new URL(prefix + u.pathname + u.search, github.base)
+      networkBoundaryRemaps.push({ requested: u.href, mapped: mapped.href })
+      u = mapped
+    }
     assert.equal(u.origin, github.base, `拒绝非本地网络 ${url}`)
     return u
   }
-  const localFetch = (url, init) => { guardedURL(url); return fetch(url, init) }
+  const localFetch = (url, init) => fetch(guardedURL(url), init)
   const electronSession = { setProxy: async () => {}, fetch: localFetch, closeAllConnections: async () => {} }
   const request = (options) => {
-    guardedURL(options.url)
+    const target = guardedURL(options.url)
     const emitter = new EventEmitter()
     const headers = {}
     let req
     emitter.setHeader = (k, v) => { headers[k] = v }
     emitter.abort = () => req?.destroy()
     emitter.end = () => {
-      req = http.request(options.url, { method: options.method, headers }, (res) => {
+      req = http.request(target, { method: options.method, headers }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           const location = new URL(res.headers.location, options.url).href
           guardedURL(location)
@@ -219,7 +233,7 @@ export async function loadLegacy({ root, github, platform = 'darwin', arch = 'ar
   }
   const wrappedInterval = (fn, ms, ...args) => { const t = setInterval(fn, ms, ...args); intervals.add(t); return t }
   const ctx = vm.createContext({
-    console, Buffer, URL, AbortController, AbortSignal, Date, Uint8Array,
+    console, Buffer, URL, TextDecoder, AbortController, AbortSignal, Date, Uint8Array,
     setTimeout: wrappedTimeout, clearTimeout: (t) => { timers.delete(t); clearTimeout(t) },
     setInterval: wrappedInterval, clearInterval: (t) => { intervals.delete(t); clearInterval(t) },
     process: { platform, arch, execPath, pid, env }
@@ -227,11 +241,12 @@ export async function loadLegacy({ root, github, platform = 'darwin', arch = 'ar
   const mocks = {
     electron: { app: { isPackaged: true, getVersion: () => version, getPath: (k) => { assert.equal(k, 'userData'); return userData }, getAppPath: () => appPath }, net: { fetch: localFetch, request }, session: { defaultSession: electronSession, fromPartition: () => electronSession }, shell: { openExternal: () => { throw new Error('拒绝真实外部链接') } }, powerMonitor: new EventEmitter() },
     'node:child_process': childProcess, 'node:crypto': crypto, 'node:fs': safeFS, 'node:fs/promises': safeFSP, 'node:path': path, 'node:util': util,
+    jszip: { default: createRequire(import.meta.url)('jszip') },
     './notify': { notify: (n) => notifications.push(n), refreshBadge: () => {} },
     './oplog': { oplog: (...args) => logs.push(args) },
     './store': { getSettings: () => settings, decryptSecret: () => { throw new Error('测试不读取秘密') }, allNotifications: () => [], patchNotification: () => {}, patchSettings: (s) => Object.assign(settings, s) }
   }
-  const sources = { updater: 'src/main/updater.ts', './download': 'src/main/download.ts', '@shared/version': 'src/shared/version.ts', '@shared/update-config': 'src/shared/update-config.ts', './windows-updater/helper-resource': 'src/main/windows-updater/helper-resource.ts' }
+  const sources = { updater: 'src/main/updater.ts', './download': 'src/main/download.ts', '@shared/version': 'src/shared/version.ts', '@shared/update-config': 'src/shared/update-config.ts', './windows-updater/helper-resource': 'src/main/windows-updater/helper-resource.ts', '@shared/stableUpdates': 'src/shared/stableUpdates.ts', './stableUpdateZip': 'src/main/stableUpdateZip.ts' }
   const modules = new Map()
   async function getModule(name) {
     if (modules.has(name)) return modules.get(name)
@@ -241,9 +256,9 @@ export async function loadLegacy({ root, github, platform = 'darwin', arch = 'ar
       mod = new vm.SyntheticModule(Object.keys(obj), function () { for (const [k, v] of Object.entries(obj)) this.setExport(k, v) }, { context: ctx, identifier: name })
     } else {
       assert(sources[name], `未声明旧版依赖: ${name}`)
-      const source = gitSource(sources[name])
+      const source = gitSource(sources[name], sourceRef)
       // Native TypeScript transform only: no regex rewriting of product logic.
-      mod = new vm.SourceTextModule(stripTypeScriptTypes(source, { mode: 'transform', sourceUrl: `${legacyRef}/${sources[name]}` }), { context: ctx, identifier: `${legacyRef}/${sources[name]}` })
+      mod = new vm.SourceTextModule(stripTypeScriptTypes(source, { mode: 'transform', sourceUrl: `${sourceRef}/${sources[name]}` }), { context: ctx, identifier: `${sourceRef}/${sources[name]}` })
     }
     modules.set(name, mod)
     return mod
@@ -253,7 +268,7 @@ export async function loadLegacy({ root, github, platform = 'darwin', arch = 'ar
   await main.evaluate()
   const api = main.namespace
   return {
-    api, root, target, execPath, userData, shellLog, execs, spawns, logs, events, notifications, settings,
+    api, root, target, execPath, userData, shellLog, execs, spawns, logs, events, notifications, settings, networkBoundaryRemaps,
     init: () => api.initUpdater({ emit: (channel, payload) => events.push({ channel, payload: structuredClone(payload) }), getWin: () => null }),
     childrenDone: async () => { for (const c of children) assert.equal(await c.done, 0, '旧版 Mac 安装脚本退出码') },
     close: async () => {

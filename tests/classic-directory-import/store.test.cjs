@@ -418,3 +418,42 @@ test('信任身份严格写入失败不授信，旧索引/旧信任均保留', (
   assert.deepEqual(fs.readFileSync(path.join(f.data, 'projects.json')), before)
   assert.equal(f.open().store.isTrustedByApp(second), false); f.assertNoSourceAccess()
 }))
+
+// Task-local full access is an attested opt-in, never a migrated/default permission.
+test('旧 bypass 存档缺少有效确认时安全降权；真实磁盘重开保留仅确认过的 A，B 与目录信任不升权', () => fixture(async f => {
+  const cwd = f.mkdir('full-access-project'), ids = Array.from({ length: 5 }, () => crypto.randomUUID())
+  const [confirmed, absent, denied, malformed, safe] = ids
+  const base = { cwd, title: 'stored task', permissionMode: 'bypassPermissions', source: 'desk', createdAt: 10, updatedAt: 20 }
+  f.seed(Object.fromEntries(ids.map(id => [id, { id, ...base, ...(id === confirmed ? { fullAccessConfirmed: true } : id === denied ? { fullAccessConfirmed: false } : id === malformed ? { fullAccessConfirmed: 'true' } : id === safe ? { permissionMode: 'default', fullAccessConfirmed: true } : {}) }])), { mine: [{ path: cwd, addedAt: 1 }], trusted: [cwd] })
+  fs.writeFileSync(path.join(f.data, 'settings.json'), JSON.stringify({ defaultPermissionMode: 'bypassPermissions' }) + '\n')
+  const s = f.open().store
+  assert.equal(s.getTaskMeta(confirmed).permissionMode, 'bypassPermissions'); assert.equal(s.getTaskMeta(confirmed).fullAccessConfirmed, true)
+  for (const id of [absent, denied, malformed, safe]) { assert.equal(s.getTaskMeta(id).permissionMode, 'default'); assert.notEqual(s.getTaskMeta(id).fullAccessConfirmed, true) }
+  assert.equal(s.getSettings().defaultPermissionMode, 'default'); assert.equal(s.isTrustedByApp(cwd), false, 'task confirmation does not attest the directory identity')
+  s.flushStore()
+  const saved = JSON.parse(fs.readFileSync(path.join(f.data, 'tasks.json'), 'utf8'))
+  assert.equal(saved[confirmed].fullAccessConfirmed, true); assert.equal(saved[absent].permissionMode, 'default')
+  const reopened = f.open().store
+  assert.equal(reopened.getTaskMeta(confirmed).fullAccessConfirmed, true); assert.equal(reopened.getTaskMeta(absent).permissionMode, 'default'); assert.equal(reopened.isTrustedByApp(cwd), false)
+  assert.throws(() => reopened.patchSettings({ defaultPermissionMode: 'bypassPermissions' }), /任务|默认|完全允许/)
+}))
+
+test('实际 store 安全模式会清除历史确认；重开后只有模式字符串不能重新授权', () => fixture(async f => {
+  const cwd = f.mkdir('revoke-project'), id = crypto.randomUUID(), s = f.open().store
+  s.upsertTaskMeta(id, { cwd, source: 'desk', permissionMode: 'bypassPermissions', fullAccessConfirmed: true }, true)
+  s.upsertTaskMeta(id, { permissionMode: 'plan' }, true)
+  assert.notEqual(s.getTaskMeta(id).fullAccessConfirmed, true)
+  const opened = f.open().store
+  assert.equal(opened.getTaskMeta(id).permissionMode, 'plan'); assert.notEqual(opened.getTaskMeta(id).fullAccessConfirmed, true)
+  opened.upsertTaskMeta(id, { permissionMode: 'bypassPermissions' }, true)
+  assert.notEqual(opened.getTaskMeta(id).permissionMode, 'bypassPermissions'); assert.notEqual(JSON.parse(fs.readFileSync(path.join(f.data, 'tasks.json')))[id].fullAccessConfirmed, true)
+}))
+
+test('完全允许的严格磁盘写入失败会回滚内存元数据，不留下未持久化的授权', () => fixture(async f => {
+  const cwd = f.mkdir('fault-project'), id = crypto.randomUUID(), s = f.open().store
+  s.upsertTaskMeta(id, { cwd, source: 'desk', permissionMode: 'default', title: 'before' }, true)
+  const before = clone(s.getTaskMeta(id)), bytes = fs.readFileSync(path.join(f.data, 'tasks.json'))
+  f.audit.failRenameAt = f.audit.renames + 1
+  assert.throws(() => s.upsertTaskMeta(id, { permissionMode: 'bypassPermissions', fullAccessConfirmed: true }, true))
+  assert.deepEqual(clone(s.getTaskMeta(id)), before); assert.deepEqual(fs.readFileSync(path.join(f.data, 'tasks.json')), bytes)
+}))

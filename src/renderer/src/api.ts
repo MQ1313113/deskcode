@@ -102,7 +102,7 @@ export interface Api {
   settings: { get(): Promise<Settings>; set(p: SettingsPatch): Promise<Settings> }
   tasks: {
     list(): Promise<TaskListItem[]>
-    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
+    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; fullAccessConfirmed?: boolean; model: string; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
     send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
     /** 下一条消息会在哪个文件夹里运行；原文件夹已不在、也没法在项目文件夹里继续时为 null */
     copyResume(id: string): Promise<{ cwd: string }>
@@ -111,7 +111,7 @@ export interface Api {
     /** 改这个任务的记忆方式：从下一条消息起生效 */
     setMemory(id: string, mode: MemoryMode): Promise<{ ok: boolean; error?: string }>
     history(id: string): Promise<any[]>
-    setMode(id: string, m: PermissionMode): Promise<void>
+    setMode(id: string, m: PermissionMode, fullAccessConfirmed?: boolean): Promise<void | { ok: boolean; error?: string }>
     setModel(id: string, m: string): Promise<void>
     rename(id: string, t: string): Promise<void>
     /** 置顶 / 归档 / 已读：可一次传多个任务 */

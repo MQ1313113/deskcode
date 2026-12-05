@@ -7,11 +7,11 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const repo = path.resolve(__dirname, '../..')
 
-test('真实 Electron：v0.3.7/v0.4.0 正式包的默认数据身份精确为 DeskCode', () => {
+test('真实 Electron：0.3.7/0.4.0/0.4.2 正式包的默认数据身份精确为 DeskCode', () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcode-old-identity-'))
   try {
-    for (const tag of ['v0.3.7', 'v0.4.0']) {
-      const pkg = JSON.parse(execFileSync('git', ['show', `${tag}:package.json`], { cwd: repo, encoding: 'utf8' }))
+    for (const [tag, ref] of [['v0.3.7', 'v0.3.7'], ['v0.4.0', 'v0.4.0'], ['0.4.2-source', '50646345c78edbe7f24b7d503f739ba925018b3a']]) {
+      const pkg = JSON.parse(execFileSync('git', ['show', `${ref}:package.json`], { cwd: repo, encoding: 'utf8' }))
       assert.equal(pkg.productName, 'DeskCode'); assert.equal(pkg.name, 'deskcode'); assert.equal(pkg.build.appId, 'com.deskcode.app')
       pkg.main = 'probe.cjs'
       const dir = path.join(temp, tag); fs.mkdirSync(dir)

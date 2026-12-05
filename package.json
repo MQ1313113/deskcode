@@ -1,7 +1,7 @@
 {
   "name": "deskcode",
   "productName": "DeskCode",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "DeskCode - 经典对话工作台（复用本机 CLI，无内置模型 SDK）",
   "main": "out/main/index.js",
   "author": "DeskCode",
@@ -17,7 +17,10 @@
     "dist:win": "node scripts/classic-preview.mjs --only=win",
     "release": "node scripts/classic-preview.mjs",
     "verify:classic": "node scripts/verify-classic-preview.mjs",
-    "test:packaging": "node --test scripts/classic-packaging.test.mjs scripts/stable-zip.test.mjs",
+    "test:packaging": "node --test scripts/classic-packaging.test.mjs scripts/stable-zip.test.mjs scripts/stable-win-payload.test.mjs",
+    "test:stable-updates": "node --test tests/stable-updates/*.test.cjs",
+    "test:legacy-update": "node --experimental-vm-modules tests/legacy-update-042/run.mjs",
+    "prepare:stable": "node scripts/prepare-stable.mjs",
     "build:stable": "node scripts/build-stable.mjs"
   },
   "dependencies": {
@@ -50,7 +53,7 @@
     "productName": "DeskCode",
     "executableName": "DeskCode",
     "directories": {
-      "output": "release/stable/0.4.2",
+      "output": "release/stable/0.4.3",
       "buildResources": "build"
     },
     "files": [
@@ -78,8 +81,8 @@
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
       "icon": "build/icon.png",
-      "bundleShortVersion": "0.4.2",
-      "bundleVersion": "0.4.2"
+      "bundleShortVersion": "0.4.3",
+      "bundleVersion": "0.4.3"
     },
     "win": {
       "target": [

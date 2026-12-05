@@ -1,4 +1,4 @@
 #!/usr/bin/env node
-// 经典预览版更新通道隔离；不生成旧产品更新 helper，也不写 src。
-console.error('经典预览版禁止生成稳定版 Windows updater。请由主任务维护独立预览更新策略。')
+// 发布准备不生成 helper 或写 src；当前正式版复用历史已核对的嵌入资源。
+console.error('此 helper 生成入口保持停用。当前正式合同复用已验证的嵌入 Windows helper；如需修改运行时资源，须由源码负责人重新审查及验收。')
 process.exitCode = 2

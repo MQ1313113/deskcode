@@ -11,7 +11,7 @@ cp "$(node -p 'process.execPath')" "$RUN/node"
 echo "Official CLI isolated evidence: $RUN"
 # New network namespace: loopback only. Real /home and /root are masked; all
 # credentials, configs, project data, output and recordings are synthetic.
-exec env -i PATH=/usr/bin:/bin HOME="$RUN/home" RUN="$RUN" CLI="$CLI" LANG=C.UTF-8 /usr/bin/unshare -Urnmpf --mount-proc /bin/sh -c '
+exec env -i PATH=/usr/bin:/bin HOME="$RUN/home" RUN="$RUN" CLI="$CLI" FULL_ACCESS_QA="${FULL_ACCESS_QA:-0}" LANG=C.UTF-8 /usr/bin/unshare -Urnmpf --mount-proc /bin/sh -c '
 set -eu
 mount --make-rprivate /
 mount -t tmpfs -o mode=755 tmpfs /home
@@ -21,5 +21,8 @@ for d in /etc/claude-code /run/user; do
 done
 ip link set lo up
 cd "$RUN/work"
+if [ "$FULL_ACCESS_QA" = 1 ]; then
+  exec unshare --user --map-user=1000 --map-group=1000 "$RUN/node" "$RUN/official.cjs"
+fi
 exec "$RUN/node" "$RUN/official.cjs"
 '

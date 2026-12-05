@@ -1,6 +1,8 @@
-# 正式 0.4.2 桌面旧会话升级黑盒验收
+# 正式当前版本桌面旧会话升级黑盒验收
 
-本测试只写自身目录和 `/tmp/dc042/desktop-runs/`，不构建、不提交、不修改生产代码。官方 CLI 的对话与落盘、正式 renderer/preload/main、可信鼠标键盘输入和第二个 Electron 进程均为真实执行；本地模型网关仅提供合成固定 SSE，并记录合成请求消息正文。
+本测试从 package.json 读取当前版本（0.4.3），只写自身隔离目录和 `/tmp/dc043/desktop-runs/`，不构建、不提交、不修改生产代码。官方 CLI 的对话与落盘、正式 renderer/preload/main、可信鼠标键盘输入和第二个 Electron 进程均为真实执行；本地模型网关仅提供合成固定 SSE，并记录合成请求消息正文。
+
+**历史证据不改写：**本目录 `REPORT.md` 与 `evidence/` 保留的是 0.4.2 既有验收；本版适配未执行正式桌面续聊，不得把旧截图、旧 PASS 或 `/tmp/dc042` 结果当作 0.4.3 新模式或续聊已验证。当前功能的新权限模式须由主代理另测。
 
 ## 运行
 
@@ -15,7 +17,7 @@ node tests/stable-desktop-upgrade/run.cjs official
 bash tests/stable-desktop-upgrade/wait-ready.sh
 ```
 
-正式模式调用 `scripts/classic-build-state.mjs` 的 `requireFreshBuild` 检查 `/tmp/dc042/build.ready`：必须包含完整 out 文件集合及 SHA-256，构建晚于输入，版本为 `0.4.2`、包名为 `deskcode`。测试复制冻结的 out、package.json 和 resources，检查复制前后哈希以及结束时原工作树 out 哈希。依赖固定从本工作树 `/home/ubuntu/deskcode-classic/node_modules` 只读绑定，不能使用另一工作树依赖。绝不使用 `/tmp/dc-classic/build.ready`。
+正式模式调用 `scripts/classic-build-state.mjs` 的 `requireFreshBuild` 检查本版 `/tmp/dc043/build.ready`：必须包含完整 out 文件集合及 SHA-256，构建晚于输入，版本为 `0.4.3`、包名为 `deskcode`。测试复制冻结的 out、package.json 和 resources，检查复制前后哈希以及结束时原工作树 out 哈希。依赖固定从本工作树 `/home/ubuntu/deskcode-classic/node_modules` 只读绑定，不能使用另一工作树依赖；不接受旧 0.4.2 或预览版标志。版本和许可路径均由当前包派生，不改历史 UUID 或旧 store 来源。
 
 ## 严格验收标准
 
@@ -29,7 +31,7 @@ bash tests/stable-desktop-upgrade/wait-ready.sh
 
 ## 证据
 
-`/tmp/dc042/desktop-upgrade.result.json` 汇总结果；`desktop-latest-official.txt` 指向本次证据目录。目录内包括 `seed-summary.json`、旧源码与转换副本、`old-profile-before-upgrade/`、原 CLI transcript、正式 build provenance / SHA-256、`followup-context-proof.json`、`logs/gateway-followup.jsonl` 完整合成消息、可信事件、可见截图、两进程 history / tasks / IPC 审计及 `snapshot-integrity.json`。失败尽早写 `/tmp/dc042/desktop-issue.txt`，必须再区分测试驱动问题与产品缺陷。
+`/tmp/dc043/desktop-upgrade.result.json` 汇总当前结果；同目录 `desktop-latest-official.txt` 指向本次证据目录。目录内包括 `seed-summary.json`、旧源码与转换副本、`old-profile-before-upgrade/`、原 CLI transcript、正式 build provenance / SHA-256、`followup-context-proof.json`、`logs/gateway-followup.jsonl` 完整合成消息、可信事件、可见截图、两进程 history / tasks / IPC 审计及 `snapshot-integrity.json`。失败尽早写 `/tmp/dc043/desktop-issue.txt`，必须再区分测试驱动问题与产品缺陷。历史 `/tmp/dc042`、本目录 REPORT 与 evidence 只证明当年的 0.4.2。
 
 ## 边界
 

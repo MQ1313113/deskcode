@@ -129,6 +129,23 @@ export function initStore() {
   organizeFile = new JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>('organize.json', { batches: [], dismissed: '' })
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
   storeReady = true
+  // 旧库的 bypass 字符串不是授权；完全允许只能来自本任务的显式确认。
+  let tasksChanged = false
+  for (const meta of Object.values(tasksFile.data)) {
+    if (meta.permissionMode === 'bypassPermissions' && meta.fullAccessConfirmed !== true) {
+      meta.permissionMode = 'default'
+      tasksChanged = true
+    }
+    if (meta.permissionMode !== 'bypassPermissions' && meta.fullAccessConfirmed !== undefined) {
+      delete meta.fullAccessConfirmed
+      tasksChanged = true
+    }
+  }
+  if (tasksChanged) tasksFile.saveStrict()
+  if (!['default', 'acceptEdits', 'plan'].includes(settingsFile.data.defaultPermissionMode)) {
+    settingsFile.data.defaultPermissionMode = 'default'
+    settingsFile.saveStrict()
+  }
 }
 
 export function flushStore() {
@@ -144,6 +161,7 @@ export function flushStore() {
 // ---------- 设置 ----------
 export const getSettings = (): Settings => settingsFile.data
 export function patchSettings(p: Partial<Settings>): Settings {
+  if (p.defaultPermissionMode !== undefined && !['default', 'acceptEdits', 'plan'].includes(p.defaultPermissionMode)) throw new Error('完全允许只能显式授权当前任务，不能设为全局默认模式。')
   settingsFile.data = { ...settingsFile.data, ...p }
   settingsFile.save()
   return settingsFile.data
@@ -172,12 +190,17 @@ export function decryptSecret(stored: string): string {
 // ---------- 任务元数据 ----------
 export const allTaskMeta = () => tasksFile.data
 export const getTaskMeta = (id: string) => tasksFile.data[id]
-export function upsertTaskMeta(id: string, p: Partial<TaskMeta>): TaskMeta {
+export function upsertTaskMeta(id: string, p: Partial<TaskMeta>, strict = false): TaskMeta {
   const prev = tasksFile.data[id]
   const base: TaskMeta = { id, cwd: '', title: '', pinned: false, archived: false, createdAt: Date.now(), updatedAt: Date.now(), permissionMode: 'default', model: '', source: 'terminal', unread: false }
   const next: TaskMeta = Object.assign(base, prev, p)
+  if (next.permissionMode === 'bypassPermissions' && next.fullAccessConfirmed !== true) next.permissionMode = 'default'
+  if (next.permissionMode !== 'bypassPermissions') delete next.fullAccessConfirmed
   tasksFile.data[id] = next
-  tasksFile.save()
+  if (strict) {
+    try { tasksFile.saveStrict() }
+    catch (error) { if (prev) tasksFile.data[id] = prev; else delete tasksFile.data[id]; throw error }
+  } else tasksFile.save()
   return next
 }
 export function deleteTaskMeta(id: string) {

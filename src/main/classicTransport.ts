@@ -71,7 +71,8 @@ export interface Options {
   toolTimeoutMs?: number
 }
 export interface Query extends AsyncIterable<any> {
-  close(): void
+  /** Resolves only after the CLI and its owned process tree have been reaped. */
+  close(): void | Promise<void>
   interrupt(): Promise<void>
   setModel(model?: string): Promise<void>
   setPermissionMode(mode: PermissionMode): Promise<void>
@@ -219,6 +220,11 @@ class ClassicQuery implements Query {
   private abortListener?: () => void
   private readonly closed: Promise<void>
   private closeResolve!: () => void
+  private readonly reaped: Promise<void>
+  private reapResolve!: () => void
+  private mode: PermissionMode
+  private bypassRevoked = false
+  private treeKill?: Promise<void>
 
   constructor(private readonly options: Options, prompt: string | AsyncIterable<SDKUserMessage>) {
     for (const key of Object.keys(options)) if (!OPTION_KEYS.has(key)) fail(`当前 Classic transport 不支持选项：${key}`)
@@ -227,6 +233,8 @@ class ClassicQuery implements Query {
     this.toolMs = boundedMs(options.toolTimeoutMs, 120_000, 10 * 60_000)
     if (options.strictMcpConfig === false) fail('Classic transport 只支持严格 MCP 配置隔离。')
     this.assertMode(options.permissionMode ?? 'default')
+    this.mode = options.permissionMode ?? 'default'
+    if (options.allowDangerouslySkipPermissions === true && this.mode !== 'bypassPermissions') fail('不可为非完全允许会话预留跳过审批能力。')
     if (options.resume && options.sessionId) fail('resume 与 sessionId 不可同时提供。')
     this.session = options.resume || options.sessionId || randomUUID()
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(this.session)) fail('Claude 会话 ID 必须为 UUID。')
@@ -250,7 +258,7 @@ class ClassicQuery implements Query {
     if (options.allowedTools?.length) args.push('--allowedTools', options.allowedTools.map((s) => stringArg(s, 'allowedTools')).join(','))
     if (options.settings !== undefined) {
       const settings = typeof options.settings === 'string' ? JSON.parse(options.settings) : options.settings
-      if (!object(settings) || settings.disableAllHooks === true || (object(settings.permissions) && (settings.permissions.defaultMode === 'bypassPermissions' || settings.permissions.defaultMode === 'auto'))) fail('settings 不可禁用隔离 hooks 或隐式提升权限。')
+      if (!object(settings) || settings.disableAllHooks === true || (object(settings.permissions) && ['bypassPermissions', 'auto', 'dontAsk'].includes(settings.permissions.defaultMode))) fail('settings 不可禁用隔离 hooks 或隐式提升权限。')
       args.push('--settings', json(settings))
     }
     const initialize: Record<string, any> = { subtype: 'initialize', sdkMcpServers: [] }
@@ -290,6 +298,7 @@ class ClassicQuery implements Query {
       prefix.push(executable); executable = process.execPath; env.ELECTRON_RUN_AS_NODE = '1'
     } else if (prefix.length && process.versions.electron && executable === process.execPath) env.ELECTRON_RUN_AS_NODE = '1'
     this.closed = new Promise((resolve) => { this.closeResolve = resolve })
+    this.reaped = new Promise((resolve) => { this.reapResolve = resolve })
     this.child = spawn(executable, [...prefix, ...args], { cwd: options.cwd, env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] })
     this.child.stdout.on('data', (chunk: Buffer) => this.receive(chunk))
     this.child.stderr.on('data', (chunk: Buffer) => this.stderr(chunk))
@@ -305,7 +314,7 @@ class ClassicQuery implements Query {
         else if (code !== 0 || signal || this.turns || this.pending.size || !this.inputDone) this.error(`Claude 会话意外退出（${signal || code || '断连'}），未完成的操作没有被视为成功。`)
         else this.shutdown()
       }
-      this.signal('SIGKILL') // Reap owned descendants even if the leader exited first.
+      void (this.treeKill ?? this.signal('SIGKILL')).then(() => this.reapResolve()) // Reap descendants before allowing a replacement session.
       this.secrets.fill(''); this.secrets.length = 0
     })
     this.init = this.request(initialize).then(async (r) => {
@@ -324,21 +333,27 @@ class ClassicQuery implements Query {
 
   private assertMode(mode: string): void {
     if (!MODES.has(mode)) fail(`当前传输不支持权限模式：${mode}`)
-    if (mode === 'bypassPermissions' && !(this.options.allowDangerouslySkipPermissions === true && this.options.permissionMode === 'bypassPermissions')) fail('仅在本任务启动时显式选择并授权 bypassPermissions 才能启用；请重新启动任务。')
+    if (mode === 'bypassPermissions' && (this.bypassRevoked || !(this.options.allowDangerouslySkipPermissions === true && this.options.permissionMode === 'bypassPermissions'))) fail('仅在本任务启动时显式选择并授权 bypassPermissions 才能启用；请重新启动任务。')
   }
   initializationResult(): Promise<InitializeResult> { return this.init }
   async supportedModels(): Promise<ModelInfo[]> { return (await this.init).models }
   async supportedCommands(): Promise<any[]> { return (await this.init).commands }
   async interrupt(): Promise<void> { await this.init; this.cancelIncoming('用户停止了当前轮次。'); await this.request({ subtype: 'interrupt' }) }
   async setModel(model?: string): Promise<void> { await this.init; if (model !== undefined && model !== '') stringArg(model, 'model'); await this.request({ subtype: 'set_model', model: model || undefined }) }
-  async setPermissionMode(mode: PermissionMode): Promise<void> { this.assertMode(mode); await this.init; await this.request({ subtype: 'set_permission_mode', mode }) }
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    this.assertMode(mode)
+    await this.init
+    if (this.mode === 'bypassPermissions' && mode !== 'bypassPermissions') this.bypassRevoked = true
+    await this.request({ subtype: 'set_permission_mode', mode })
+    this.mode = mode
+  }
   async stopTask(taskId: string): Promise<void> { stringArg(taskId, 'taskId'); await this.init; await this.request({ subtype: 'stop_task', task_id: taskId }) }
   private async verifyHookPolicy(): Promise<void> {
     const listing = await this.request({ subtype: 'get_hooks_listing' })
     const policy = listing?.policy
     if (!object(policy) || typeof policy.allDisabled !== 'boolean' || typeof policy.disabledByPolicy !== 'boolean' || typeof policy.managedOnly !== 'boolean' || policy.allDisabled || policy.disabledByPolicy || policy.managedOnly || policy.pluginOnly || policy.policyUnreadable || listing.safeMode) fail('Claude 当前设置或组织策略禁用了本地隔离 hooks，或无法确认其生效；未发送任务消息，也不会绕过策略。')
   }
-  close(): void { this.shutdown() }
+  close(): Promise<void> { this.shutdown(); return this.reaped }
   [Symbol.asyncIterator](): AsyncIterator<any> {
     if (this.consumed) fail('Query 只能有一个消息消费者。')
     this.consumed = true
@@ -434,9 +449,12 @@ class ClassicQuery implements Query {
     if (m.type === 'control_request') { this.control(m); return }
     if (!['assistant', 'user', 'tool_result', 'result', 'stream_event', 'stream', 'system', 'tool_progress', 'tool_use_summary', 'rate_limit_event', 'auth_status', 'prompt_suggestion', 'keep_alive', 'command_lifecycle'].includes(m.type)) fail(`Claude 返回不支持的消息类型：${String(m.type).slice(0, 80)}`)
     if (typeof m.session_id === 'string' && m.session_id && m.session_id !== this.session) fail('Claude 输出属于其他会话，已停止以避免任务串线。')
+    const reportedMode = m.permissionMode ?? m.permission_mode
+    if (reportedMode !== undefined) {
+      if (typeof reportedMode !== 'string' || !MODES.has(reportedMode) || (reportedMode === 'bypassPermissions' && (this.mode !== 'bypassPermissions' || this.bypassRevoked)) || (reportedMode === 'dontAsk' && this.mode !== 'dontAsk')) fail('Claude 意外提升或返回不支持的权限模式，任务已停止。')
+    }
     if (m.type === 'system' && m.subtype === 'init') {
       if (m.session_id !== this.session) fail('Claude initialize 会话标识不匹配。')
-      if (m.permissionMode === 'bypassPermissions' && this.options.permissionMode !== 'bypassPermissions') fail('Claude 意外提升为 bypassPermissions，任务已停止。')
       for (const [name, server] of this.servers) {
         if (!Array.isArray(m.mcp_servers) || !m.mcp_servers.some((s: any) => s?.name === name && s.status === 'connected') || !Array.isArray(m.tools) || server.tools.some((t) => !m.tools.includes(`mcp__${name}__${t.name}`))) fail('Claude 未确认完整的 DeskCode 本地工具桥连接，已停止而非降级或声称工具可用。')
       }
@@ -491,8 +509,8 @@ class ClassicQuery implements Query {
       if (d.behavior !== 'allow' || (d.updatedInput !== undefined && !object(d.updatedInput))) fail('权限决策无效。')
       for (const u of d.updatedPermissions ?? []) {
         if (!object(u) || u.destination !== 'session') fail('只允许本任务 session 作用域的权限变更。')
-        if (u.type === 'setMode') this.assertMode(u.mode)
-        else if (u.type === 'addRules' || u.type === 'replaceRules' || u.type === 'removeRules') { if (!Array.isArray(u.rules) || !['allow', 'deny', 'ask'].includes(u.behavior)) fail('权限规则无效。') }
+        if (u.type === 'setMode') fail('工具审批建议不能改变权限模式，请使用真实计划审批或显式任务模式切换。')
+        else if (u.type === 'addRules' || u.type === 'replaceRules' || u.type === 'removeRules') { if (!Array.isArray(u.rules) || !u.rules.length || u.rules.some((rule: any) => !object(rule) || rule.toolName !== r.tool_name) || !['allow', 'deny', 'ask'].includes(u.behavior)) fail('权限规则只能针对当前请求的工具，不能授予其它工具或全局通配权限。') }
         else if (u.type === 'addDirectories' || u.type === 'removeDirectories') { if (!Array.isArray(u.directories) || u.directories.some((p: any) => typeof p !== 'string')) fail('权限目录无效。') }
         else fail('不支持的权限变更。')
       }
@@ -570,18 +588,29 @@ class ClassicQuery implements Query {
     for (const ac of this.mcpActive.values()) ac.abort()
     this.mcpActive.clear()
     try { const done = this.iterator?.return?.(); if (done) void Promise.resolve(done).catch(() => {}) } catch { /* untrusted input iterator */ }
+    // On Windows killing only the leader first loses taskkill's descendant lookup.
+    if (process.platform === 'win32') this.treeKill = this.signal('SIGKILL')
     this.child.stdin.destroy()
-    this.signal('SIGTERM')
-    if (!this.exited) { this.killTimer = setTimeout(() => this.signal('SIGKILL'), 1000); this.killTimer.unref() }
+    if (process.platform !== 'win32') {
+      void this.signal('SIGTERM')
+      if (!this.exited) { this.killTimer = setTimeout(() => { void this.signal('SIGKILL') }, 1000); this.killTimer.unref() }
+    }
     this.out.end(error)
   }
-  private signal(signal: NodeJS.Signals): void {
+  private signal(signal: NodeJS.Signals): Promise<void> {
     try {
       if (process.platform !== 'win32' && this.child.pid) process.kill(-this.child.pid, signal)
       else if (process.platform === 'win32' && signal === 'SIGKILL' && this.child.pid) {
-        const killer = spawn('taskkill.exe', ['/PID', String(this.child.pid), '/T', '/F'], { windowsHide: true, shell: false, stdio: 'ignore' }); killer.on('error', () => {})
+        return new Promise((resolve) => {
+          const killer = spawn('taskkill.exe', ['/PID', String(this.child.pid), '/T', '/F'], { windowsHide: true, shell: false, stdio: 'ignore' })
+          killer.on('error', () => {}) // Keep the closing barrier if termination cannot be verified.
+          killer.on('close', (code) => { if (code === 0) resolve() })
+        })
       } else this.child.kill(signal)
-    } catch { /* already gone */ }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return new Promise(() => {})
+    }
+    return Promise.resolve()
   }
   private displaySafe(value: any, depth = 0): boolean {
     if (depth > 24) return false
@@ -631,5 +660,5 @@ class ClassicQuery implements Query {
 }
 
 export function query({ prompt, options = {} }: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query {
-  return new ClassicQuery(options, prompt)
+  return new ClassicQuery({ ...options }, prompt)
 }

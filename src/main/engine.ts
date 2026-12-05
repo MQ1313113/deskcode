@@ -74,6 +74,8 @@ interface Runtime {
   taskId: string
   cwd: string
   q: Query
+  permissionMode: PermissionMode
+  finished?: Promise<void>
   input: InputQueue
   abort: AbortController
   state: TaskState
@@ -110,8 +112,41 @@ const runtimes = new Map<string, Runtime>()
 const taskOperations = new Set<string>()
 const opening = new Set<string>()
 const cancelledOperations = new Set<string>()
-function assertMode(mode: PermissionMode) {
-  if (!['default', 'acceptEdits', 'plan'].includes(mode)) throw new Error('经典版不支持跳过审批。请选择每次询问、自动接受编辑或计划模式。')
+let lifecycleGeneration = 0
+const modeFaults = new Set<string>()
+function assertMode(mode: PermissionMode, fullAccessConfirmed?: boolean) {
+  if (!['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(mode)) throw new Error('无效的权限模式。')
+  if (mode === 'bypassPermissions' && fullAccessConfirmed !== true) throw new Error('完全允许需要用户显式确认，仅授权当前任务，不能由默认设置或工具审批启用。')
+}
+function storedMode(meta: TaskMeta | undefined, fallback: PermissionMode = 'default'): PermissionMode {
+  const mode = meta?.permissionMode ?? fallback
+  if (mode === 'bypassPermissions') return meta?.fullAccessConfirmed === true ? mode : 'default'
+  return ['default', 'acceptEdits', 'plan'].includes(mode) ? mode : 'default'
+}
+function safeSuggestions(toolName: string, suggestions?: PermissionUpdate[]): PermissionUpdate[] {
+  // CLI 建议不能切换模式；计划执行模式只能由真实计划审批的显式选择改变。
+  return Array.isArray(suggestions) ? suggestions.filter((s) => {
+    if (!s) return false
+    if (s.type === 'addRules' || s.type === 'replaceRules' || s.type === 'removeRules') return Array.isArray(s.rules) && !!s.rules.length && s.rules.every((rule) => rule?.toolName === toolName)
+    return s.type === 'addDirectories' || s.type === 'removeDirectories'
+  }) : []
+}
+function savePermissionMode(taskId: string, mode: PermissionMode) {
+  try {
+    upsertTaskMeta(taskId, { permissionMode: mode, fullAccessConfirmed: mode === 'bypassPermissions' ? true : undefined }, true)
+    modeFaults.delete(taskId)
+  } catch (error) {
+    modeFaults.add(taskId)
+    const rt = runtimes.get(taskId)
+    if (rt) {
+      rt.closing = true
+      dropPending(rt, 'ended', '权限未可靠保存，任务已停止')
+      rt.input.close()
+      rt.abort.abort()
+      rt.q.close()
+    }
+    throw new Error(`任务权限未可靠保存，已停止会话并禁止续聊；请重新切换权限后再发送：${String((error as Error)?.message ?? error)}`)
+  }
 }
 async function taskOperation<T>(id: string, fn: () => Promise<T>): Promise<T> {
   if (taskOperations.has(id)) throw new Error('这个任务正在处理另一个操作，请勿重复发送')
@@ -227,7 +262,8 @@ export async function listTasks(): Promise<TaskListItem[]> {
       archived: meta?.archived ?? false,
       createdAt: s.createdAt ?? meta?.createdAt ?? s.lastModified,
       updatedAt: Math.max(s.lastModified, meta?.updatedAt ?? 0),
-      permissionMode: meta?.permissionMode ?? defaults.defaultPermissionMode,
+      permissionMode: storedMode(meta, defaults.defaultPermissionMode),
+      fullAccessConfirmed: storedMode(meta) === 'bypassPermissions' ? true : undefined,
       model: meta?.model ?? '',
       source: meta?.source ?? 'desk',
       gitBranch: s.gitBranch,
@@ -253,7 +289,7 @@ export async function listTasks(): Promise<TaskListItem[]> {
     if (out.has(meta.id)) continue
     if (meta.source !== 'desk' || !isKnownTask(meta.id)) continue
     const home = homeFor(meta, meta.cwd)
-    out.set(meta.id, { ...meta, group: groupOf(meta, home), home, ...stateOf(meta.id) })
+    out.set(meta.id, { ...meta, permissionMode: storedMode(meta), fullAccessConfirmed: storedMode(meta) === 'bypassPermissions' ? true : undefined, group: groupOf(meta, home), home, ...stateOf(meta.id) })
   }
   const list = [...out.values()].sort((a, b) => b.updatedAt - a.updatedAt)
   const seen = new Map<string, number>()
@@ -310,7 +346,7 @@ export function taskItem(id: string): TaskListItem | null {
   const m = getTaskMeta(id)
   if (!m || !isKnownTask(id)) return null
   const home = homeFor(m, m.cwd)
-  return { ...m, group: groupOf(m, home), home, ...stateOf(id) }
+  return { ...m, permissionMode: storedMode(m), fullAccessConfirmed: storedMode(m) === 'bypassPermissions' ? true : undefined, group: groupOf(m, home), home, ...stateOf(id) }
 }
 
 const samePath = (a: string, b: string) => pathKey(a) === pathKey(b)
@@ -453,12 +489,12 @@ export const isBroadDir = (dir: string) => {
   const k = pathKey(dir)
   return k === pathKey(homedir()) || k.split('/').filter(Boolean).length < 2
 }
-export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ task: TaskListItem; warning?: string }> {
+export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; fullAccessConfirmed?: boolean; model: string; setup?: TaskSetup }): Promise<{ task: TaskListItem; warning?: string }> {
   const id = p.id || randomUUID()
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) throw new Error('任务 ID 必须是有效的 UUID')
   return taskOperation(id, async () => {
     if (getDeskSessionInfo(id) || getTaskMeta(id) || runtimes.has(id)) throw new Error('任务 ID 已存在，不能重复创建')
-    assertMode(p.permissionMode)
+    assertMode(p.permissionMode, p.fullAccessConfirmed)
     assertDir(p.cwd)
     if (!isTrusted(p.cwd)) throw new Error('UNTRUSTED')
     const files = sanitizeFiles(p.files)
@@ -485,7 +521,7 @@ export async function createTask(p: { id?: string; cwd: string; text: string; im
     if (cancelledOperations.has(id)) throw new Error('任务已停止，未向本机 CLI 发送消息')
     if (want === 'shared') patch.dirShared = true
     registerDeskSession({ taskId: id, cwd, title, createdAt: Date.now() })
-    upsertTaskMeta(id, { cwd, title, source: 'desk', permissionMode: p.permissionMode, model: p.model, memory, createdAt: Date.now(), updatedAt: Date.now(), ...patch })
+    upsertTaskMeta(id, { cwd, title, source: 'desk', permissionMode: p.permissionMode, fullAccessConfirmed: p.permissionMode === 'bypassPermissions' ? true : undefined, model: p.model, memory, createdAt: Date.now(), updatedAt: Date.now(), ...patch }, true)
     touchProject(p.cwd)
     oplog('user', 'task.create', { taskId: id, cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''} · 记忆${MEMORY_LABEL[memory]}${cwd !== p.cwd ? '' : ' · 直接在项目文件夹里'}` })
     const rt = await startRuntime(id, cwd, false, p.permissionMode, p.model)
@@ -547,8 +583,8 @@ export async function sendMessage(taskId: string, text: string, images: ImageAtt
       }
       assertDir(cwd)
       if (!isTrusted(cwd)) throw new Error('UNTRUSTED')
-      const mode = meta?.permissionMode ?? 'default'
-      assertMode(mode)
+      const mode = storedMode(meta)
+      assertMode(mode, meta?.fullAccessConfirmed)
       relocateHistory(taskId, cwd)
       upsertTaskMeta(taskId, { cwd, permissionMode: mode, source: 'desk' })
       rt = await startRuntime(taskId, cwd, owned.resumeSessionId === taskId, mode, meta?.model ?? '')
@@ -796,19 +832,25 @@ function taskDirPrompt(meta: TaskMeta | undefined, cwd: string): string {
   ].join('\n')
 }
 async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: PermissionMode, model: string): Promise<Runtime> {
-  assertMode(mode)
+  assertMode(mode, getTaskMeta(taskId)?.fullAccessConfirmed)
   assertOwned(taskId)
+  if (modeFaults.has(taskId)) throw new Error('上次权限未可靠保存，禁止续聊；请重新切换权限模式后再发送')
   if (runtimes.has(taskId) || opening.has(taskId)) throw new Error('这个任务已有运行中的本机 CLI 会话')
+  const generation = lifecycleGeneration
   opening.add(taskId)
   try {
     const loc = await findClaude(false, cwd)
     if (!loc) throw new Error('未找到 Claude Code。请在本机安装并配置 CLI，再在「环境检测」中确认。')
     const env = await buildSpawnEnv(cwd, loc.path)
-    if (cancelledOperations.has(taskId)) throw new Error('任务已停止，未启动本机 CLI')
+    if (cancelledOperations.has(taskId) || generation !== lifecycleGeneration) throw new Error('任务已停止，未启动本机 CLI')
+    assertDir(cwd)
+    if (!isTrusted(cwd)) throw new Error('UNTRUSTED')
+    assertMode(mode, getTaskMeta(taskId)?.fullAccessConfirmed)
+    if (storedMode(getTaskMeta(taskId)) !== mode) throw new Error('任务权限已改变，未启动本机 CLI')
     const input = new InputQueue()
     const abort = new AbortController()
 
-    const rt: Runtime = { taskId, cwd, env, generation: randomUUID(), q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), writeTools: new Map(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
+    const rt: Runtime = { taskId, cwd, env, permissionMode: mode, generation: randomUUID(), q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), writeTools: new Map(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
     for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
     // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
     const meta0 = getTaskMeta(taskId)
@@ -859,7 +901,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
       env,
       pathToClaudeCodeExecutable: loc.path,
       permissionMode: mode,
-      allowDangerouslySkipPermissions: false,
+      allowDangerouslySkipPermissions: mode === 'bypassPermissions' && meta0?.fullAccessConfirmed === true,
       includePartialMessages: true,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: [DESK_PROMPT, resume ? '' : taskDirPrompt(meta0, cwd)].filter(Boolean).join('\n') },
       settingSources: ['user', 'project', 'local'],
@@ -924,7 +966,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     rt.q = openClassicSession({ prompt: input, options })
     runtimes.set(taskId, rt)
     emit('task:state', { taskId, state: 'idle', pendingCount: 0 })
-    void consume(rt)
+    rt.finished = consume(rt)
     // initialize 是本机控制请求，不发送模型消息；失败不得伪造已启动。
     try {
       const models = await rt.q.supportedModels()
@@ -954,22 +996,24 @@ async function consume(rt: Runtime) {
   // 进程结束：清理；旧进程不得清掉同任务的新进程。
   rt.ended = true
   rt.input.close()
-  rt.q.close()
+  const reaped = rt.q.close()
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   dropPending(rt, 'ended', '会话已结束')
-  if (runtimes.get(rt.taskId) === rt) runtimes.delete(rt.taskId)
-  bgEndForTask(rt.taskId)
-  if (failed) {
+  if (failed && runtimes.get(rt.taskId) === rt) {
     const tail = rt.stderrTail.join('').trim().split('\n').slice(-6).join('\n')
     const msg = tail ? `${failed}\n${tail}` : failed
     upsertTaskMeta(rt.taskId, { lastError: msg })
     emit('task:event', { taskId: rt.taskId, msg: { type: 'deskcode_error', error: msg } })
-    emit('task:state', { taskId: rt.taskId, state: 'error', pendingCount: 0 })
+    setState(rt, 'error')
     oplog('system', 'task.error', { taskId: rt.taskId, cwd: rt.cwd, detail: msg })
     notify({ kind: 'error', level: 'strong', taskId: rt.taskId, title: '任务出错', body: `${titleOf(rt.taskId)}：${failed.slice(0, 120)}` })
-  } else {
-    emit('task:state', { taskId: rt.taskId, state: 'idle', pendingCount: 0 })
   }
+  // 错误先显示；即使 Windows 的进程树回收未能确认，也绝不提前解除关闭屏障。
+  await reaped
+  if (runtimes.get(rt.taskId) !== rt) return
+  runtimes.delete(rt.taskId)
+  bgEndForTask(rt.taskId)
+  if (!failed) emit('task:state', { taskId: rt.taskId, state: 'idle', pendingCount: 0 })
   emit('tasks:changed', null)
 }
 
@@ -1185,7 +1229,7 @@ function onMessage(rt: Runtime, msg: any) {
 export function closeRuntime(taskId: string) {
   const rt = runtimes.get(taskId)
   if (!rt) return
-  if (rt.state === 'running' || rt.pending.size) return // 忙碌中不关闭
+  if (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size || rt.sentTurn) return // 忙碌中不关闭
   if (bgRunningFor(taskId)) {
     // 还有后台命令在跑：关掉会话进程会把它们一起结束，晚点再看
     if (rt.idleTimer) clearTimeout(rt.idleTimer)
@@ -1194,6 +1238,8 @@ export function closeRuntime(taskId: string) {
   }
   try {
     rt.closing = true
+    if (rt.idleTimer) clearTimeout(rt.idleTimer)
+    rt.idleTimer = null
     rt.input.close()
     rt.q.close()
   } catch {
@@ -1289,16 +1335,22 @@ export async function setTaskMemory(id: string, mode: MemoryMode): Promise<{ ok:
   return { ok: true }
 }
 export function shutdownAll() {
+  lifecycleGeneration++
+  for (const id of taskOperations) cancelledOperations.add(id)
+  for (const id of opening) cancelledOperations.add(id)
   for (const rt of runtimes.values()) {
     try {
+      rt.closing = true
+      rt.interrupted = true
       dropPending(rt, 'quit', '应用退出')
       rt.abort.abort()
+      rt.input.close()
       rt.q.close()
     } catch {
       /* ignore */
     }
   }
-  runtimes.clear()
+  // 保留关闭屏障，consume 在真实进程树退出后才移除，旧初始化不会在退出后发消息。
 }
 
 /** 项目说明（CLAUDE.md）改了：这个项目里的任务（含子文件夹里的、移进来的）从下一条消息起按新的说明来 */
@@ -1333,7 +1385,7 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
       input,
       decisionReason: o.decisionReason,
       blockedPath: o.blockedPath,
-      canAlwaysAllow: !!o.suggestions?.length && !o.suppressAlwaysAllowRule,
+      canAlwaysAllow: !!safeSuggestions(toolName, o.suggestions).length && !o.suppressAlwaysAllowRule,
       createdAt: Date.now()
     }
     if (toolName === 'ExitPlanMode' && !String(input.plan ?? '').trim() && typeof input.planFilePath === 'string' && isAbsPath(input.planFilePath)) {
@@ -1367,34 +1419,38 @@ export async function respondPermission(requestId: string, d: PermissionDecision
   for (const rt of runtimes.values()) {
     const p = rt.pending.get(requestId)
     if (!p || rt.ended || rt.closing || rt.interrupted) continue
-    const { info } = p
-    if (d.behavior === 'allow') {
-      if (d.always && !info.canAlwaysAllow) throw new Error('此请求不支持始终允许，请仅允许一次')
-      if (d.switchMode) {
-        assertMode(d.switchMode)
-        if (info.toolName !== 'ExitPlanMode') throw new Error('只有真实计划审批才能批准并切换执行模式')
-        await rt.q.setPermissionMode(d.switchMode)
-        if (rt.pending.get(requestId) !== p || rt.ended || rt.interrupted) return false
+    return taskOperation(rt.taskId, async () => {
+      if (rt.pending.get(requestId) !== p || rt.ended || rt.closing || rt.interrupted || runtimes.get(rt.taskId) !== rt) return false
+      const { info } = p
+      if (d.behavior === 'allow') {
+        if (d.always && !info.canAlwaysAllow) throw new Error('此请求不支持始终允许，请仅允许一次')
+        if (d.switchMode) {
+          assertMode(d.switchMode)
+          if (info.toolName !== 'ExitPlanMode') throw new Error('只有真实计划审批才能批准并切换执行模式')
+          if (rt.permissionMode === 'bypassPermissions') throw new Error('运行中的完全允许任务不能通过计划审批切回，请等任务空闲后显式切换权限')
+          await rt.q.setPermissionMode(d.switchMode)
+          if (rt.pending.get(requestId) !== p || rt.ended || rt.closing || rt.interrupted || rt.abort.signal.aborted || runtimes.get(rt.taskId) !== rt || cancelledOperations.has(rt.taskId)) return false
+          rt.permissionMode = d.switchMode
+          // 可靠保存之后才批准计划；保存失败不得放行工具或留下模式不一致的进程。
+          savePermissionMode(rt.taskId, d.switchMode)
+          emit('tasks:changed', null)
+        }
+        const updatedPermissions: PermissionUpdate[] = []
+        if (d.always) for (const suggestion of safeSuggestions(info.toolName, p.suggestions)) updatedPermissions.push({ ...suggestion, destination: 'session' })
+        rt.pending.delete(requestId)
+        p.resolve({ behavior: 'allow', updatedInput: d.updatedInput ?? info.input, ...(updatedPermissions.length ? { updatedPermissions } : {}) })
+        oplog('user', d.always ? 'permission.allow_always' : 'permission.allow', { taskId: rt.taskId, cwd: rt.cwd, detail: `${info.toolName} ${summarizeToolInput(info.toolName, info.input)}` })
+      } else {
+        rt.pending.delete(requestId)
+        p.resolve({ behavior: 'deny', message: d.message || '用户拒绝了这次操作，请换一种方式或先询问用户。' })
+        oplog('user', 'permission.deny', { taskId: rt.taskId, cwd: rt.cwd, detail: `${info.toolName} ${summarizeToolInput(info.toolName, info.input)}` })
       }
-      const updatedPermissions: PermissionUpdate[] = []
-      if (d.always && p.suggestions?.length) for (const suggestion of p.suggestions) updatedPermissions.push({ ...(suggestion as any), destination: 'session' })
-      rt.pending.delete(requestId)
-      p.resolve({ behavior: 'allow', updatedInput: d.updatedInput ?? info.input, ...(updatedPermissions.length ? { updatedPermissions } : {}) })
-      if (d.switchMode) {
-        upsertTaskMeta(rt.taskId, { permissionMode: d.switchMode })
-        emit('tasks:changed', null)
-      }
-      oplog('user', d.always ? 'permission.allow_always' : 'permission.allow', { taskId: rt.taskId, cwd: rt.cwd, detail: `${info.toolName} ${summarizeToolInput(info.toolName, info.input)}` })
-    } else {
-      rt.pending.delete(requestId)
-      p.resolve({ behavior: 'deny', message: d.message || '用户拒绝了这次操作，请换一种方式或先询问用户。' })
-      oplog('user', 'permission.deny', { taskId: rt.taskId, cwd: rt.cwd, detail: `${info.toolName} ${summarizeToolInput(info.toolName, info.input)}` })
-    }
-    resolveForTask(rt.taskId, ['approval', 'question'], requestId)
-    emit('perm:resolved', { taskId: rt.taskId, requestId })
-    if (rt.pending.size === 0) setState(rt, 'running')
-    else emit('task:state', { taskId: rt.taskId, state: rt.state, pendingCount: rt.pending.size })
-    return true
+      resolveForTask(rt.taskId, ['approval', 'question'], requestId)
+      emit('perm:resolved', { taskId: rt.taskId, requestId })
+      if (rt.pending.size === 0) setState(rt, 'running')
+      else emit('task:state', { taskId: rt.taskId, state: rt.state, pendingCount: rt.pending.size })
+      return true
+    })
   }
   return false
 }
@@ -1420,15 +1476,33 @@ export async function interrupt(taskId: string) {
   // 仍保持忙碌，直到 CLI result/进程结束；避免旧轮与新轮交错。
 }
 
-export async function setPermissionMode(taskId: string, mode: PermissionMode) {
+export async function setPermissionMode(taskId: string, mode: PermissionMode, fullAccessConfirmed?: boolean) {
   return taskOperation(taskId, async () => {
     assertKnownTask(taskId)
-    assertMode(mode)
-    const prev = getTaskMeta(taskId)?.permissionMode
+    assertMode(mode, fullAccessConfirmed)
+    const meta = getTaskMeta(taskId)
+    const prev = storedMode(meta)
     const rt = runtimes.get(taskId)
-    if (rt?.pending.size) throw new Error('还有待处理的真实工具审批，请先允许、拒绝或停止任务')
-    if (rt) await rt.q.setPermissionMode(mode)
-    upsertTaskMeta(taskId, { permissionMode: mode })
+    if (opening.has(taskId) || rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size || rt.sentTurn || bgRunningFor(taskId))) throw new Error('任务正在运行或还有真实工具审批 / 后台命令，请等当前任务空闲后再切换权限模式')
+    if (rt?.closing || rt?.ended) throw new Error('任务正在停止或关闭，请等待完成后再切换权限模式')
+    if (rt && (rt.permissionMode === 'bypassPermissions' || mode === 'bypassPermissions')) {
+      // skip 能力由启动参数决定：跨边界不能只热切模式，必须回收旧进程。
+      closeRuntime(taskId)
+      let timer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([rt.finished, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('旧会话进程树尚未确认退出，未切换权限；请等待关闭完成')), 5000) })])
+      } finally { if (timer) clearTimeout(timer) }
+      if (runtimes.has(taskId)) throw new Error('旧会话尚未关闭，未切换权限')
+    } else if (rt) {
+      if (rt.idleTimer) clearTimeout(rt.idleTimer)
+      rt.idleTimer = null
+      await rt.q.setPermissionMode(mode)
+      if (rt.ended || rt.closing || rt.abort.signal.aborted || runtimes.get(taskId) !== rt || cancelledOperations.has(taskId)) throw new Error('权限切换期间任务已停止，未更新授权')
+      rt.permissionMode = mode
+    }
+    if (cancelledOperations.has(taskId)) throw new Error('任务已停止，未更新授权')
+    savePermissionMode(taskId, mode)
+    if (rt && !rt.closing && !rt.ended) rt.idleTimer = setTimeout(() => closeRuntime(taskId), rt.restartSoon ? 1500 : IDLE_CLOSE_MS)
     oplog('user', 'task.mode', { taskId, detail: `${prev ?? '?'} → ${mode}` })
     emit('tasks:changed', null)
   })

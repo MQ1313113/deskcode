@@ -1,3 +1,3 @@
-# 已停用：本经典预览分支不提供稳定版发布、打标签或上传工作流。
+# 已停用：当前正式分支只准备受控本地构建，不提供联网发布、打标签或上传工作流。
 # 仅本地执行 scripts/classic-preview.mjs，且须先取得唯一构建者的 out 指纹。
-# 请勿创建包含 gh release、git tag 或稳定版 update feed 的自动化。
+# 请勿据此示例创建 gh release、git tag、上传或 update feed 自动化。

@@ -12,6 +12,8 @@ import { assertFrozen, contentState } from './classic-build-state.mjs'
 import { appTree, verifyDmg } from './verify-classic-dmg.mjs'
 import { APP_ID, identity, PRODUCT, VERSION } from './classic-packaging-tools.mjs'
 import { compareWindowsPayloads } from './stable-win-payload.mjs'
+import { PE_VERSION } from './stable-release-config.mjs'
+import { assertPeVersion } from './stable-pe-version.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), req = createRequire(join(root, 'package.json'))
 const { listPackage, extractFile } = req('@electron/asar'), { parse } = req('@babel/parser'), ResEdit = req('resedit')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'))), lock = JSON.parse(readFileSync(join(root, 'package-lock.json')))
@@ -23,7 +25,7 @@ const only = args.find(a => a.startsWith('--only='))?.slice(7)
 const out = resolve(args.find(a => a.startsWith('--out='))?.slice(6) || join(root, 'release/stable', VERSION))
 const stem = `${PRODUCT}-${VERSION}`, dmg = `${stem}-mac-arm64.dmg`, maczip = `${stem}-mac-arm64.zip`, win = `${stem}-win-x64-setup.exe`, winzip = `${stem}-win-x64.zip`
 const selected = only === 'mac' ? [dmg, maczip] : only === 'win' ? [win, winzip] : [dmg, maczip, win, winzip]
-const work = mkdtempSync(join(tmpdir(), 'deskcode-042-verify-'))
+const work = mkdtempSync(join(tmpdir(), `deskcode-${VERSION}-verify-`))
 const run = (bin, argv, cwd = work) => execFileSync(bin, argv, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 const digest = async file => { const h = createHash('sha256'); for await (const b of createReadStream(file)) h.update(b); return h.digest('hex') }
 const sha = b => createHash('sha256').update(b).digest('hex')
@@ -111,17 +113,14 @@ function auditPe(exe, artifact, setup = false) {
   const versions = ResEdit.Resource.VersionInfo.fromEntries(res.entries)
   assert(versions.length > 0, 'PE 缺少版本资源')
   const values = versions.map(v => {
-    assert.equal(v.fixedInfo.fileVersionMS, 4); assert.equal(v.fixedInfo.fileVersionLS, 2 << 16)
-    assert.equal(v.fixedInfo.productVersionMS, 4); assert.equal(v.fixedInfo.productVersionLS, 2 << 16)
     const strings = v.getAllLanguagesForStringValues().map(l => ({ language: l, values: v.getStringValues(l) }))
     assert(strings.length > 0)
     for (const s of strings) {
       assert.equal(s.values.ProductName, PRODUCT, 'PE ProductName 错误')
-      assert(/^0\.4\.2(?:\.0)?$/.test(s.values.FileVersion), 'PE FileVersion 字符串错误')
-      assert(/^0\.4\.2(?:\.0)?$/.test(s.values.ProductVersion), 'PE ProductVersion 字符串错误')
+      assertPeVersion(v.fixedInfo, s.values)
       if (!setup) assert.equal(s.values.InternalName, PRODUCT, 'PE InternalName 错误')
     }
-    return { fixedFileVersion: '0.4.2.0', fixedProductVersion: '0.4.2.0', strings }
+    return { fixedFileVersion: PE_VERSION, fixedProductVersion: PE_VERSION, strings }
   })
   report.checks.push({ artifact, pe: setup ? 'x86 NSIS bootstrap / x64 payload' : 'x64', exeSha256: sha(bytes), versionResources: values })
 }

@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensureDmgTools } from './macdmg.mjs'
+import { VERSION } from './stable-release-config.mjs'
+export { VERSION } from './stable-release-config.mjs'
 export const PRODUCT = 'DeskCode'
-export const VERSION = '0.4.2'
 export const APP_ID = 'com.deskcode.app'
 export const NSIS_GUID = '449b313d-1c20-4c5e-8cdd-2c697cb3c01e'
 export const REFERENCE_CACHE = '/home/ubuntu/deskcode/.cache'
@@ -15,8 +16,9 @@ export function identity(pkg) {
   assert.equal(pkg.build.appId, APP_ID)
   assert.equal(pkg.build.productName, PRODUCT)
   assert.equal(pkg.build.executableName, PRODUCT)
-  assert.equal(pkg.build.mac.bundleVersion, '0.4.2')
-  assert.equal(pkg.build.mac.bundleShortVersion, '0.4.2')
+  assert.equal(pkg.build.directories.output, `release/stable/${VERSION}`)
+  assert.equal(pkg.build.mac.bundleVersion, VERSION)
+  assert.equal(pkg.build.mac.bundleShortVersion, VERSION)
   assert.equal(pkg.build.nsis.guid, NSIS_GUID)
   assert.equal(pkg.build.nsis.shortcutName, PRODUCT)
   assert.equal(pkg.build.nsis.uninstallDisplayName, PRODUCT)

@@ -231,6 +231,7 @@ function searchFiles(cwd: string, q: string): FileHit[] {
 function registerIpc() {
   const h = (ch: string, fn: (...a: any[]) => any) => ipcMain.handle(ch, async (e, ...args) => {
     if (!win || win.isDestroyed() || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || e.senderFrame.url.split('#')[0] !== expectedPage) throw new Error('只接受本地经典工作台主页面的请求。')
+    if (quitReady) throw new Error('应用正在退出，不能再启动任务或变更授权。')
     return fn(...args)
   })
   const envLog = (l: EnvLogLine) => emit('env:log', l)
@@ -313,7 +314,7 @@ function registerIpc() {
 
   // 任务
   h('tasks:list', () => engine.listTasks())
-  h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }) => {
+  h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; fullAccessConfirmed?: boolean; model: string; setup?: TaskSetup }) => {
     try {
       const r = await engine.createTask(p)
       return { ok: true, task: r.task, warning: r.warning }
@@ -331,7 +332,8 @@ function registerIpc() {
   })
   h('tasks:interrupt', (id: string) => engine.interrupt(id))
   h('tasks:history', (id: string) => engine.loadHistory(id))
-  h('tasks:setMode', (id: string, m: PermissionMode) => engine.setPermissionMode(id, m))
+  // 仅确认对话的正向操作传 true；模式字符串、全局默认和计划审批不代表授权。
+  h('tasks:setMode', (id: string, m: PermissionMode, fullAccessConfirmed?: boolean) => engine.setPermissionMode(id, m, fullAccessConfirmed))
   h('tasks:setModel', (id: string, m: string) => engine.setModel(id, m))
   h('tasks:rename', (id: string, t: string) => engine.renameTask(id, t))
   // 拖到其他项目分组（只改归属，不动工作文件夹和会话记录）

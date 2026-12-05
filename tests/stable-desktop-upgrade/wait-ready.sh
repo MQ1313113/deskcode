@@ -1,14 +1,17 @@
 #!/bin/bash
 set -euo pipefail
-cd /home/ubuntu/deskcode-classic
+cd "$(dirname "$0")/../.."
+version="$(node -p 'require("./package.json").version')"
+base="/tmp/dc${version//./}"
+mkdir -p "$base"
 start=$SECONDS
-while [[ ! -f /tmp/dc042/build.ready ]]; do
+while [[ ! -f "$base/build.ready" ]]; do
  if (( SECONDS-start >= 1080 )); then
-  printf '%s\n' '未在准备后十八分钟内收到 /tmp/dc042/build.ready；未使用旧/预览 out，正式桌面升级验收未执行。' > /tmp/dc042/desktop-issue.txt
-  printf '%s\n' '{"passed":false,"blocked":true,"reason":"正式 0.4.2 构建标记等待超时；未测试旧或预览 out"}' > /tmp/dc042/desktop-upgrade.result.json
+  printf '未在准备后十八分钟内收到 %s/build.ready；未使用旧/预览 out，正式桌面升级验收未执行。\n' "$base" > "$base/desktop-issue.txt"
+  printf '{"passed":false,"blocked":true,"targetVersion":"%s","reason":"当前正式构建标记等待超时；未测试旧或预览 out"}\n' "$version" > "$base/desktop-upgrade.result.json"
   exit 2
  fi
- printf '等待正式 /tmp/dc042/build.ready；已等 %s 秒\n' "$((SECONDS-start))"
+ printf '等待正式 %s/build.ready；已等 %s 秒\n' "$base" "$((SECONDS-start))"
  sleep 15
 done
 sleep 1

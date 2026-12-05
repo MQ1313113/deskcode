@@ -27,6 +27,11 @@ function gateway(req, res) {
     let content = [{type:'text',text:'CLASSIC_OFFICIAL_COMPLETE_中文_✓\nEND_REPLY'}];
     if (!toolResult && scenario === 'local') content = [{type:'tool_use',id:'tool_local',name:'mcp__deskcode__echo',input:{text:'hello local'}}];
     if (!toolResult && ['hook','allow','deny'].includes(scenario)) content = [{type:'tool_use',id:'tool_write',name:'Write',input:{file_path:path.join(run,'work',scenario+'-marker.txt'),content:'written only if authorized'}}];
+    if (!toolResult && allText.includes('FULL_ACCESS_')) {
+      const cmd = allText.includes('FULL_ACCESS_COMMAND');
+      const marker = allText.includes('FULL_ACCESS_GUARDED') ? 'protected.txt' : 'full-write.txt';
+      content = [{type:'tool_use',id:'tool_full',name:cmd?'Bash':'Write',input:cmd?{command:"printf 'local-command-ok' > ./full-command.txt",description:'在测试目录写一个临时标记'}:{file_path:path.join(run,'work',marker),content:'local-write-ok'}}];
+    }
     const msg = {id:'msg_'+randomUUID(),type:'message',role:'assistant',model:d.model || 'loopback',content,stop_reason:content[0].type === 'tool_use' ? 'tool_use' : 'end_turn',stop_sequence:null,usage:{input_tokens:20,output_tokens:20}};
     if (!d.stream) { res.writeHead(200, {'content-type':'application/json'}); return res.end(JSON.stringify(msg)) }
     res.writeHead(200, {'content-type':'text/event-stream'});
@@ -52,6 +57,24 @@ async function turn(text, extra = {}) {
   const external = await new Promise(resolve => { const s = net.connect(443,'1.1.1.1'); s.on('error',e=>resolve(e.code)); s.on('connect',()=>{s.destroy();resolve('CONNECTED')}); s.setTimeout(500,()=>{s.destroy();resolve('TIMEOUT')}) });
   assert.equal(external,'ENETUNREACH'); note('isolation',{maskedHomes:true,external,version:cp.execFileSync(cli,['--version'],{encoding:'utf8'}).trim()});
   server = http.createServer(gateway); await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  if (process.env.FULL_ACCESS_QA === '1') {
+    assert.notEqual(process.getuid(),0,'权限模式应与普通桌面用户一致');
+    let prompts = 0, blocked = 0;
+    const options = {permissionMode:'bypassPermissions',allowDangerouslySkipPermissions:true,
+      canUseTool:async()=>{prompts++;return {behavior:'deny',message:'Unexpected interactive approval'}},
+      hooks:{PreToolUse:[{matcher:'Write',hooks:[async input=>{
+        if(path.basename(input.tool_input.file_path)!=='protected.txt') return {continue:true};
+        blocked++; return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'Protected QA marker'}};
+      }]}]}};
+    const cases = [['FULL_ACCESS_WRITE','full-write.txt','local-write-ok'],['FULL_ACCESS_COMMAND','full-command.txt','local-command-ok'],['FULL_ACCESS_GUARDED','protected.txt',null]];
+    for(const [token,file,expected] of cases){
+      const target=path.join(run,'work',file); assert.equal(fs.existsSync(target),false);
+      const rows=await turn(token,options); assert.equal(rows.find(m=>m.type==='system'&&m.subtype==='init')?.permissionMode,'bypassPermissions');
+      if(expected===null) assert.equal(fs.existsSync(target),false); else assert.equal(fs.readFileSync(target,'utf8'),expected);
+      assert.equal(prompts,0);note(token,{interactivePrompts:prompts,blocked,markerPresent:fs.existsSync(target)});
+    }
+    assert.equal(blocked,1);fs.writeFileSync(path.join(run,'summary.json'),JSON.stringify({passed:true,checks},null,2)+'\n');return;
+  }
   const q = query({prompt:noPrompt(),options:{env:envFor(server.address().port),cwd:path.join(run,'work'),pathToClaudeCodeExecutable:cli,settingSources:[],persistSession:false,controlTimeoutMs:20000}});
   try { const r = await q.initializationResult(); assert.ok(r.models.length); assert.ok(Array.isArray(r.commands)); assert.equal(records.length,0); note('initialize-only-no-model-request',{models:r.models.length,commands:r.commands.length,version:r.claude_code_version,hookSupport:r.hook_on_failure_supported}); await q.setModel('sonnet'); await q.setPermissionMode('plan'); await q.interrupt(); note('real-control-acks') } finally { q.close() }
   await turn('TEXT'); note('raw-stream-text');

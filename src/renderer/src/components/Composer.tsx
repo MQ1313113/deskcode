@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowUp, FileText, Folder, Paperclip, Square, X } from 'lucide-react'
+import { ArrowUp, FileText, Folder, Paperclip, ShieldAlert, Square, X } from 'lucide-react'
 import { MODE_OPTIONS, type FileHit, type FileKind, type ImageAttachment, type PermissionMode } from '@shared/types'
 import { INLINE_IMAGE_MAX, INLINE_MIME, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
 import { baseNameOf, fmtSize, kindOf } from '@shared/files'
@@ -22,6 +22,9 @@ interface Props {
   draftKey: string
   cwd: string
   mode: PermissionMode
+  fullAccessConfirmed?: boolean
+  newTask?: boolean
+  permissionBusy?: boolean
   model: string
   onMode: (m: PermissionMode) => void
   onModel: (m: string) => void
@@ -33,7 +36,7 @@ interface Props {
   onStop?: () => void
 }
 
-export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
+export function Composer({ draftKey, cwd, mode, fullAccessConfirmed, newTask, permissionBusy, model, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
   const init = drafts.get(draftKey)
   const [text, setText] = useState(init?.text ?? '')
   const [images, setImages] = useState<Img[]>(init?.images ?? [])
@@ -210,7 +213,11 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
   const canSend = !!(text.trim() || images.length || files.length)
   const send = async () => {
     const draft = latest.current
-    if (sendingRef.current || !(draft.text.trim() || draft.images.length || draft.files.length)) return
+    if (permissionBusy || sendingRef.current || !(draft.text.trim() || draft.images.length || draft.files.length)) return
+    if (mode === 'bypassPermissions' && fullAccessConfirmed !== true) {
+      onMode('bypassPermissions')
+      return
+    }
     sendingRef.current = true
     setSending(true)
     pending.current?.abort()
@@ -278,7 +285,8 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
     }
   }
 
-  const modeItems = MODE_OPTIONS.map((m) => ({ value: m.value, label: m.label, hint: m.hint, danger: m.danger }))
+  const modeItems = MODE_OPTIONS.map((m) => ({ value: m.value, label: m.label, hint: m.hint, danger: m.danger, disabled: permissionBusy }))
+  const fullAccess = mode === 'bypassPermissions' && fullAccessConfirmed === true
   const isMac = platform === 'darwin'
 
   return (
@@ -342,6 +350,17 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
           ))}
         </div>
       )}
+      {mode === 'bypassPermissions' && (
+        <div className="composer-access" role="status">
+          <ShieldAlert size={15} aria-hidden="true" />
+          <div>
+            <b>{fullAccess ? (newTask ? '已确认：仅此新任务完全允许' : '完全允许已开启：仅当前任务') : '完全允许尚未确认，发送前需确认'}</b>
+            <span>{fullAccess ? `编辑、删除文件和运行命令不再逐次询问；${newTask ? '创建后重启仍保留' : '重启仍保留'}` : '未获确认，不会以完全允许发送'} · 非 OS 沙箱 · 不影响其他任务及全局默认</span>
+          </div>
+          <button type="button" className="link-btn" disabled={permissionBusy} onClick={() => onMode('default')}>切回每次询问</button>
+        </div>
+      )}
+      {permissionBusy && <div className="composer-mode-pending" role="status">正在保存任务权限… 生效前仍以当前权限为准，请稍后发送。</div>}
       <textarea
         ref={ta}
         rows={big ? 3 : 1}
@@ -376,11 +395,11 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
           <Select
             up
             value={mode}
-            tip={`选择 Claude 的操作权限；当前${MODE_OPTIONS.find((m) => m.value === mode)?.label ?? mode}${mode === 'bypassPermissions' ? '，修改文件和运行命令不再询问' : ''}`}
+            tip={`选择 Claude 的操作权限；当前${MODE_OPTIONS.find((m) => m.value === mode)?.label ?? mode}${mode === 'bypassPermissions' ? (fullAccess ? '，编辑、删除文件和运行命令不再逐次询问' : '，尚未确认，不会以完全允许发送') : ''}`}
             items={modeItems}
             width={250}
             onChange={(v) => onMode(v as PermissionMode)}
-            render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{c?.label}</>}
+            render={(c) => <>{mode === 'bypassPermissions' && <ShieldAlert size={13} />}{c?.label}{mode === 'bypassPermissions' && !fullAccess ? ' · 未确认' : ''}</>}
           />
           <ModelSelect up value={model} onChange={onModel} cwd={cwd} />
         </div>
@@ -392,7 +411,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button className="send" disabled={!canSend || sending} onClick={() => void send()} data-tip={sending ? '正在派发；仍可输入或取回草稿' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
+            <button className="send" disabled={!canSend || sending || permissionBusy} onClick={() => void send()} data-tip={permissionBusy ? '正在保存权限，请稍后发送' : sending ? '正在派发；仍可输入或取回草稿' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
               <ArrowUp size={17} />
             </button>
           )}

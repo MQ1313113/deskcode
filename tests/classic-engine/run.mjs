@@ -250,7 +250,9 @@ test('空闲关闭后续聊只使用本任务 --resume；模型切换失败不�
   await complete({ id: t.id, q }); h.failModel = true
   await assert.rejects(engine.setModel(t.id, 'opus'), /不支持模型切换/); assert.equal(h.metas[t.id].model, '')
   h.failModel = false; await engine.setModel(t.id, 'sonnet'); assert.equal(h.metas[t.id].model, 'sonnet')
-  await assert.rejects(engine.setPermissionMode(t.id, 'bypassPermissions'), /不支持跳过审批/)
+  await assert.rejects(engine.setPermissionMode(t.id, 'bypassPermissions'), /确认|授权/)
+  assert.equal(h.metas[t.id].permissionMode, 'default', 'missing explicit task consent must leave mode unchanged')
+  assert.notEqual(h.metas[t.id].fullAccessConfirmed, true)
   await engine.renameTask(t.id, '新标题'); assert.equal(h.history.getDeskSessionInfo(t.id).customTitle, '新标题')
   await engine.deleteTask(t.id); assert.equal(h.history.getDeskSessionInfo(t.id), undefined); assert.equal(h.metas[t.id], undefined)
 })

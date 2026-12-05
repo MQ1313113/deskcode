@@ -3,13 +3,14 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertFrozen, contentState, requireFreshBuild } from './classic-build-state.mjs'
 import { buildMacDmg } from './macdmg.mjs'
 import { appTree } from './verify-classic-dmg.mjs'
 import { dmgTools, identity, PRODUCT, VERSION, signer } from './classic-packaging-tools.mjs'
+import { PACKAGING_FREE_BYTES, VERIFICATION_FREE_BYTES } from './stable-release-config.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 identity(JSON.parse(readFileSync(join(root, 'package.json'))))
 const args = process.argv.slice(2)
@@ -21,8 +22,12 @@ const state = requireFreshBuild(root), frozen = contentState(state)
 assertFrozen(root, frozen)
 console.log('仅消费唯一构建者的完整 out 指纹；本工具不调用 build。')
 if (args.includes('--check-only')) { console.log('PASS：正式身份和完整构建冻结指纹一致。'); process.exit(0) }
-mkdirSync(out, { recursive: true })
 const existing = args.includes('--verify-existing')
+for (const disk of [root, '/tmp']) {
+  const s = statfsSync(disk), free = s.bavail * s.bsize, required = existing ? VERIFICATION_FREE_BYTES : PACKAGING_FREE_BYTES
+  assert(free >= required, `${disk} 可用 ${(free / 1024 ** 3).toFixed(2)} GiB；本次需要保守余量 ${required / 1024 ** 3} GiB，拒绝打包且不自动清理。`)
+}
+mkdirSync(out, { recursive: true })
 if (existing) assertFrozen(root, contentState(JSON.parse(readFileSync(join(out, 'build-provenance.json')))))
 else writeFileSync(join(out, 'build-provenance.json'), JSON.stringify(state, null, 2) + '\n')
 const env = { ...process.env, CSC_IDENTITY_AUTO_DISCOVERY: 'false', WINEDEBUG: '-all', WINEPREFIX: join(root, '.cache/classic-wine') }
@@ -70,6 +75,13 @@ const extras = ['SHA256SUMS', 'SHA256SUMS.txt', 'build-provenance.json', ...(tar
 await run(process.execPath, [join(root, 'scripts/verify-legacy-helper-contract.mjs'), `--report=${join(delivery, 'legacy-helper-contract.json')}`])
 for (const name of [...artifacts, ...extras]) copyFileSync(join(out, name), join(delivery, name))
 copyFileSync(join(root, 'build/release-install.md'), join(delivery, '安装说明.md'))
+for (const [source, destination] of [[`docs/releases/${VERSION}.md`, '发布说明.md'], [`docs/usage-${VERSION}.md`, '新功能与使用提示.md']]) {
+  assert(existsSync(join(root, source)), `缺少本版说明：${source}`)
+  const text = readFileSync(join(root, source), 'utf8')
+    .replaceAll(`(../usage-${VERSION}.md)`, '(新功能与使用提示.md)')
+    .replaceAll('(../../build/release-install.md)', '(安装说明.md)')
+  writeFileSync(join(delivery, destination), text)
+}
 // 核验交付的最终附件，而非仅检查暂存目录。
 await run(process.execPath, [join(root, 'scripts/verify-classic-preview.mjs'), `--out=${delivery}`, ...(only ? [`--only=${only}`] : [])])
 copyFileSync(join(delivery, 'verification.json'), join(out, 'verification.json'))

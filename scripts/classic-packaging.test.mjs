@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
 import { snapshot, assertFrozen, requireFreshBuild, contentState } from './classic-build-state.mjs'
-import { identity, PRODUCT, APP_ID, NSIS_GUID } from './classic-packaging-tools.mjs'
+import { identity, PRODUCT, APP_ID, NSIS_GUID, VERSION } from './classic-packaging-tools.mjs'
+import { peVersionWords, assertPeVersion } from './stable-pe-version.mjs'
 import { appTree } from './verify-classic-dmg.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json')))
@@ -28,9 +29,20 @@ function fixture() {
 }
 test('正式产品身份严格匹配，预览身份/发布配置全部拒绝', () => {
   identity(pkg)
-  for (const change of [p => p.build.appId = 'com.deskcode.classicpreview', p => p.build.productName = 'DeskCodePreview', p => p.build.nsis.guid = 'ad7f3dad-3ce5-4621-91ab-0be12fbce2e6', p => p.build.publish = { provider: 'github' }, p => p.dependencies.zod = '*']) {
+  for (const change of [p => p.version = '0.4.2', p => p.build.mac.bundleVersion = '0.4.2', p => p.build.mac.bundleShortVersion = '0.4.2', p => p.build.directories.output = 'release/stable/0.4.2', p => p.build.appId = 'com.deskcode.classicpreview', p => p.build.productName = 'DeskCodePreview', p => p.build.nsis.guid = 'ad7f3dad-3ce5-4621-91ab-0be12fbce2e6', p => p.build.publish = { provider: 'github' }, p => p.dependencies.zod = '*']) {
     const p = structuredClone(pkg); change(p); assert.throws(() => identity(p))
   }
+})
+test('PE 数值版本随当前版本计算，旧 0.4.2 和伪造字符串均拒绝', () => {
+  assert.deepEqual(peVersionWords('0.4.3'), { ms: 4, ls: 3 * 65536 })
+  assert.deepEqual(peVersionWords('12.30.4'), { ms: 12 * 65536 + 30, ls: 4 * 65536 })
+  assert.throws(() => peVersionWords('65536.1.1'))
+  const { ms, ls } = peVersionWords()
+  const info = { fileVersionMS: ms, fileVersionLS: ls, productVersionMS: ms, productVersionLS: ls }
+  const strings = { FileVersion: VERSION, ProductVersion: `${VERSION}.0` }
+  assertPeVersion(info, strings)
+  assert.throws(() => assertPeVersion({ ...info, fileVersionLS: 2 * 65536 }, strings))
+  assert.throws(() => assertPeVersion(info, { ...strings, FileVersion: '0.4.2' }))
 })
 test('完整构建指纹通过；篡改字节、遗漏输出和源码过新均失败', () => {
   const f = fixture()
@@ -69,7 +81,7 @@ test('真实 NSIS 头解码检查 GUID/快捷方式；旧身份和损坏压缩�
   const dir = mkdtempSync(join(tmpdir(), 'classic-nsis-unit-'))
   try {
     function installer(extra = '', executable = PRODUCT + '.exe') {
-      const header = Buffer.from([PRODUCT, APP_ID, NSIS_GUID, executable, 'Uninstall DeskCode.exe', 'Software\\' + NSIS_GUID, 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\' + NSIS_GUID, 'InstallLocation', 'DisplayVersion', '0.4.2', extra].join('\0'), 'utf16le')
+      const header = Buffer.from([PRODUCT, APP_ID, NSIS_GUID, executable, 'Uninstall DeskCode.exe', 'Software\\' + NSIS_GUID, 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\' + NSIS_GUID, 'InstallLocation', 'DisplayVersion', VERSION, extra].join('\0'), 'utf16le')
       const zipped = deflateRawSync(header), first = Buffer.alloc(28)
       first.writeUInt32LE(0xdeadbeef, 4); first.write('NullsoftInst', 8); first.writeUInt32LE(header.length, 20)
       const block = Buffer.alloc(4); block.writeUInt32LE((zipped.length | 0x80000000) >>> 0)

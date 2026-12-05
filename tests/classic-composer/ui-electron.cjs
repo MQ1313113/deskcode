@@ -71,7 +71,7 @@ async function run() {
   await clear(); await js(`window.__controls.trusted=false`)
   await type('trust exactly once'); await send(); await wait(`!!document.querySelector('.modal')`, 'one-shot prompt')
   const beforeTrust = await count('create')
-  await js(`window.__oldPrompt=window.__store.getState().trustPrompt;window.__store.setState({trustPrompt:null});window.__controls.trusted=true;window.__oldPrompt.onOk();window.__oldPrompt.onOk()`)
+  await js(`window.__oldPrompt=window.__store.getState().trustPrompt;window.__controls.trusted=true;window.__oldPrompt.onOk();window.__oldPrompt.onOk()`)
   await wait(`!!document.querySelector('.task-view')`, 'one-shot create')
   assert.equal(await count('create'), beforeTrust + 1)
   console.log('PASS 5: duplicate trust completion creates exactly once')

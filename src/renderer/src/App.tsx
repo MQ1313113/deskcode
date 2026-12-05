@@ -13,6 +13,7 @@ import { SearchPalette } from './components/SearchPalette'
 import { DetectDialog, ServiceEditDialog } from './components/Services'
 import { ProjectDialog } from './components/ProjectDialog'
 import { MemoryPanel, OrganizeDialog, ProjectPrefsDialog } from './components/TaskSetup'
+import { FullAccessDialog } from './components/FullAccessDialog'
 
 // 每次打开编辑对话框都是一个新对象：用它给对话框分配 key，保证表单状态按次重置
 const editKeys = new WeakMap<object, number>()
@@ -99,6 +100,7 @@ export default function App() {
       <ProjectPrefsDialog />
       <OrganizeDialog />
       <TrustDialog />
+      <FullAccessDialog />
       <Toast msg={toast} />
       <TooltipLayer />
     </div>

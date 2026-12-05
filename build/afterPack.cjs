@@ -2,10 +2,12 @@
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
 const path = require('node:path')
+const { version } = require('../package.json')
 exports.default = async function afterPack(context) {
   assert.equal(context.packager.appInfo.id, 'com.deskcode.app')
   assert.equal(context.packager.appInfo.productFilename, 'DeskCode')
-  assert.equal(context.packager.appInfo.version, '0.4.2')
+  assert(/^\d+\.\d+\.\d+$/.test(version), '正式包不允许预发布版本')
+  assert.equal(context.packager.appInfo.version, version)
   if (context.electronPlatformName !== 'darwin') return
   const app = path.join(context.appOutDir, 'DeskCode.app')
   if (process.platform !== 'darwin') {

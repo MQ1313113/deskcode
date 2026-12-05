@@ -10,6 +10,7 @@ export function NewTask() {
   const { draft, projects, app, proj } = useStore()
   const patch = useStore((s) => s.patchDraft)
   const start = useStore((s) => s.startTask)
+  const setMode = useStore((s) => s.setDraftMode)
   const refreshProjects = useStore((s) => s.refreshProjects)
   const openProjectDialog = useStore((s) => s.openProjectDialog)
   const addExisting = useStore((s) => s.addExistingProject)
@@ -69,16 +70,19 @@ export function NewTask() {
           </div>
         )}
         <Composer
+          key={draft.id}
           big
           autoFocus
-          draftKey="__new"
+          draftKey={draft.id}
           cwd={draft.cwd}
           mode={draft.mode}
+          fullAccessConfirmed={draft.fullAccessConfirmed}
+          newTask
           model={draft.model}
-          onMode={(mode) => patch({ mode })}
+          onMode={setMode}
           onModel={(model) => patch({ model })}
           placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '描述你的任务…  不选项目也能直接发送'}
-          onSend={(text, images, files, signal) => start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model, setup: { dir: draft.dir, memory: draft.memory } }, signal)}
+          onSend={(text, images, files, signal) => start({ draftId: draft.id, cwd: draft.cwd, text, images, files, mode: draft.mode, fullAccessConfirmed: draft.fullAccessConfirmed, model: draft.model, setup: { dir: draft.dir, memory: draft.memory } }, signal)}
         />
         {projects.length > 0 && (
           <div className="recent">

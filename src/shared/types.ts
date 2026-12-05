@@ -64,6 +64,8 @@ export interface TaskMeta {
   createdAt: number
   updatedAt: number
   permissionMode: PermissionMode
+  /** 用户明确确认过本任务的完全允许；仅与 bypassPermissions 一起生效，不作为新任务默认值。 */
+  fullAccessConfirmed?: boolean
   model: string
   source: 'desk' | 'terminal' // 在本客户端创建 / 来自终端的历史会话
   gitBranch?: string
@@ -444,7 +446,8 @@ export interface ModelList {
 export const MODE_OPTIONS: { value: PermissionMode; label: string; hint: string; danger?: boolean }[] = [
   { value: 'default', label: '每次询问', hint: '编辑文件、运行命令前先问你' },
   { value: 'acceptEdits', label: '自动接受编辑', hint: '文件修改自动通过，命令仍需确认' },
-  { value: 'plan', label: '计划模式', hint: '只读分析，先给方案再动手' }
+  { value: 'plan', label: '计划模式', hint: '只读分析，先给方案再动手' },
+  { value: 'bypassPermissions', label: '完全允许（当前任务）', hint: '确认后，本任务编辑、删除文件和运行命令不再逐次询问；不是操作系统沙箱', danger: true }
 ]
 
 // ---------- 版本校验与更新 ----------

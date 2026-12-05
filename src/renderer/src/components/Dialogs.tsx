@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, Wand2, BellRing } from 'lucide-react'
 import { MODE_OPTIONS, type EnvCheckItem, type PermissionMode } from '@shared/types'
-import { api } from '../api'
+import { api, errMsg } from '../api'
 import { useStore } from '../store'
 import { baseName, cx, homeShort, isBroadDir } from '../utils'
 import { Modal, Segmented, Select, Spinner, Toggle } from './ui'
@@ -244,9 +244,31 @@ export function EnvWizard() {
 export function TrustDialog() {
   const p = useStore((s) => s.trustPrompt)
   const home = useStore((s) => s.app.home)
-  if (!p) return null
+  return p ? <TrustConfirmation key={p.key} p={p} home={home} /> : null
+}
+
+function TrustConfirmation({ p, home }: { p: NonNullable<ReturnType<typeof useStore.getState>['trustPrompt']>; home: string }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const pending = useRef(false)
   const broad = isBroadDir(p.cwd, home)
-  const close = () => useStore.setState({ trustPrompt: null })
+  const close = () => {
+    if (useStore.getState().trustPrompt === p) useStore.setState({ trustPrompt: null })
+  }
+  const confirm = async () => {
+    if (pending.current) return
+    pending.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await p.onOk()
+    } catch (e) {
+      setError(`${errMsg(e)}；未自动发送，可以重试或取消。`)
+    } finally {
+      pending.current = false
+      setBusy(false)
+    }
+  }
   return (
     <Modal
       title={<span className="row gap"><ShieldAlert size={16} /> 要信任这个文件夹吗？</span>}
@@ -257,23 +279,18 @@ export function TrustDialog() {
           <button className="btn" onClick={close}>取消</button>
           <button
             className={cx('btn solid', broad ? 'danger' : 'primary')}
+            disabled={busy}
             data-tip={broad ? '信任整个大范围目录，允许 Claude 读取、修改文件并运行命令' : '记住对此文件夹的信任，允许 Claude 读取、修改文件并运行命令'}
-            onClick={() => {
-              const go = p.onOk
-              close()
-              void api.projects.trust(p.cwd).then(() => {
-                void useStore.getState().refreshProjects()
-                go()
-              })
-            }}
+            onClick={() => void confirm()}
           >
-            {broad ? '我了解风险，信任并继续' : '信任并继续'}
+            {busy ? '正在信任…' : error ? '重试信任并继续' : broad ? '我了解风险，信任并继续' : '信任并继续'}
           </button>
         </>
       }
     >
       <div className="trust-path">{homeShort(p.cwd, home)}</div>
       <p>Claude 将可以读取、修改并运行此文件夹中的文件和命令。请只在你信任其内容时继续（与终端里 <code>claude</code> 首次进入目录时的「trust this folder」提示一致）。</p>
+      {error && <div className="inline-warn danger" role="alert">{error}</div>}
       {broad && (
         <div className="inline-warn danger">
           <AlertTriangle size={14} /> 「{baseName(p.cwd) || p.cwd}」是范围很大的目录，其中可能包含大量个人文件。建议取消后改选具体的项目文件夹。

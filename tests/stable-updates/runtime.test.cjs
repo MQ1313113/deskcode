@@ -32,6 +32,8 @@ test('稳定渠道拒绝 draft/prerelease、版本后缀与 ClassicPreview/错�
   assert.equal(stable.stableUpdateAsset({ tag_name: 'v0.4.3', assets: [{ name: 'DeskCode-0.4.3-win-x64.zip', state: 'new' }] }, 'win-x64.zip'), undefined)
   assert.equal(version.isNewer('0.4.2', '0.3.7'), true)
   assert.equal(version.isNewer('0.4.2', '0.4.0'), true)
+  assert.equal(version.isNewer('0.4.3', '0.4.2'), true)
+  assert.equal(version.isNewer('0.4.3', '0.3.7'), true)
 })
 
 function runtime({ packaged = true, env = {}, switchPath = '', failStore = false, pending = [], running = [], responses = [] } = {}) {

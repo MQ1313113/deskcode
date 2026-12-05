@@ -3,19 +3,19 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
-import { githubServer, loadLegacy, sourceManifest, zipContract040, temp, inside, mkdir, json, hash, shaFile, sleep } from './harness.mjs'
+import { githubServer, loadLegacy, sourceManifest, zipContract040, temp, inside, mkdir, json, hash, shaFile, sleep, targetVersion } from './harness.mjs'
 
 const require = createRequire(import.meta.url)
 const JSZip = require('jszip')
 const args = process.argv.slice(2)
 const opt = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
-for (const a of args.filter((s) => s.startsWith('--'))) assert(['--assets', '--real-only', '--keep', '--report'].includes(a), `未知参数 ${a}`)
+for (const a of args.filter((s) => s.startsWith('--'))) assert(['--assets', '--real-only', '--keep', '--report', '--target-version'].includes(a), `未知参数 ${a}`)
 assert(typeof (await import('node:vm')).SourceTextModule === 'function', '请使用 node --experimental-vm-modules tests/legacy-update-042/run.mjs')
 const runId = new Date().toISOString().replace(/[:.]/g, '-') + `-${process.pid}`
 const runRoot = path.join(temp, 'runs', runId); mkdir(runRoot)
 const reportPath = inside(opt('--report') || path.join(runRoot, 'report.json'))
 mkdir(path.dirname(reportPath))
-const report = { startedAt: new Date().toISOString(), source: sourceManifest(), host: { platform: process.platform, node: process.version }, method: 'Exact git-show old updater/download source, native TypeScript transform and VM module linker; mocked Electron/OS boundaries, real HTTP/Range/SHA256/ZIP and original macScript executed on Linux', nativeInstallationClaim: false, assets: [], cases: [] }
+const report = { targetVersion, startedAt: new Date().toISOString(), source: sourceManifest(), host: { platform: process.platform, node: process.version }, method: 'Exact git-show old updater/download source, native TypeScript transform and VM module linker; mocked Electron/OS boundaries, real HTTP/Range/SHA256/ZIP and original macScript executed on Linux', nativeInstallationClaim: false, assets: [], cases: [] }
 const contract040 = await zipContract040()
 report.zipContract040 = contract040.manifest
 json(path.join(runRoot, 'source-manifest.json'), report.source)
@@ -25,23 +25,23 @@ let sequence = 0
 async function fixtureAssets({ badLayout = false, nonExecutable = false } = {}) {
   const mac = new JSZip()
   const app = badLayout ? 'WrongName.app' : 'DeskCode.app'
-  mac.file(`${app}/Contents/MacOS/DeskCode`, '#!/bin/sh\necho "NEW 0.4.2"\n', { unixPermissions: nonExecutable ? 0o100644 : 0o100755 })
-  mac.file(`${app}/Contents/Info.plist`, '<plist><dict><key>CFBundleShortVersionString</key><string>0.4.2</string></dict></plist>', { unixPermissions: 0o100644 })
-  mac.file(`${app}/Contents/Resources/app.asar`, 'fixture 0.4.2 asar', { unixPermissions: 0o100644 })
+  mac.file(`${app}/Contents/MacOS/DeskCode`, `#!/bin/sh\necho "NEW ${targetVersion}"\n`, { unixPermissions: nonExecutable ? 0o100644 : 0o100755 })
+  mac.file(`${app}/Contents/Info.plist`, `<plist><dict><key>CFBundleShortVersionString</key><string>${targetVersion}</string></dict></plist>`, { unixPermissions: 0o100644 })
+  mac.file(`${app}/Contents/Resources/app.asar`, `fixture ${targetVersion} asar`, { unixPermissions: 0o100644 })
   mac.file(`${app}/Contents/Frameworks/Foo.framework/Versions/A/Foo`, 'framework', { unixPermissions: 0o100755 })
   mac.file(`${app}/Contents/Frameworks/Foo.framework/Versions/Current`, 'A', { unixPermissions: 0o120777 })
   mac.file(`${app}/Contents/Frameworks/Foo.framework/Foo`, 'Versions/Current/Foo', { unixPermissions: 0o120777 })
   const win = new JSZip()
-  win.file('DeskCode.exe', 'MZ fixture executable 0.4.2')
-  win.file('resources/app.asar', 'fixture Windows app.asar 0.4.2')
+  win.file('DeskCode.exe', `MZ fixture executable ${targetVersion}`)
+  win.file('resources/app.asar', `fixture Windows app.asar ${targetVersion}`)
   const make = (name, bytes) => ({ name, bytes, size: bytes.length, sha: hash(bytes) })
   return [
-    make('DeskCode-0.4.2-mac-arm64.dmg', Buffer.from('DMG decoy; must never be downloaded')),
-    make('DeskCode-0.4.2-mac-x64.zip', Buffer.from('wrong arch decoy')),
-    make('DeskCode-0.4.2-win-arm64-setup.exe', Buffer.from('wrong arch installer decoy')),
-    make('DeskCode-0.4.2-win-x64-setup.exe', Buffer.from('MZ fixture NSIS installer 0.4.2')),
-    make('DeskCode-0.4.2-win-x64.zip', await win.generateAsync({ type: 'nodebuffer', platform: 'UNIX' })),
-    make('DeskCode-0.4.2-mac-arm64.zip', await mac.generateAsync({ type: 'nodebuffer', platform: 'UNIX' }))
+    make(`DeskCode-${targetVersion}-mac-arm64.dmg`, Buffer.from('DMG decoy; must never be downloaded')),
+    make(`DeskCode-${targetVersion}-mac-x64.zip`, Buffer.from('wrong arch decoy')),
+    make(`DeskCode-${targetVersion}-win-arm64-setup.exe`, Buffer.from('wrong arch installer decoy')),
+    make(`DeskCode-${targetVersion}-win-x64-setup.exe`, Buffer.from(`MZ fixture NSIS installer ${targetVersion}`)),
+    make(`DeskCode-${targetVersion}-win-x64.zip`, await win.generateAsync({ type: 'nodebuffer', platform: 'UNIX' })),
+    make(`DeskCode-${targetVersion}-mac-arm64.zip`, await mac.generateAsync({ type: 'nodebuffer', platform: 'UNIX' }))
   ]
 }
 const fixtures = await fixtureAssets()
@@ -56,7 +56,7 @@ async function checkReady(h, selected) {
   assert.equal(check.status, 'available', JSON.stringify(check))
   assert.equal(check.current, '0.3.7')
   assert.equal(check.canAutoInstall, true, JSON.stringify(check))
-  assert.equal(check.info.version, '0.4.2')
+  assert.equal(check.info.version, targetVersion)
   assert.equal(check.info.assetName, selected.name, '旧版应选中正确平台、架构、安装形态')
   assert(!check.info.notes.includes('安装说明不应'))
   const ready = await h.api.downloadUpdate({ manual: true })
@@ -104,7 +104,7 @@ async function platformReady(name, config, assets = fixtures) {
     await checkReady(h, selected)
     assert(gh.requests.some((q) => requestIsDownload(q, suffix)), '实际 Range 下载正确附件')
     assert(!gh.requests.some((q) => q.method === 'GET' && q.range && q.path.endsWith('.dmg')), '绝不下载 DMG')
-    const updateDir = path.join(h.userData, 'updates', '0.4.2')
+    const updateDir = path.join(h.userData, 'updates', targetVersion)
     if (config.platform === 'win32') {
       assert(h.execs.filter((e) => e.args[0] === '--probe').length >= 2, 'check/download 都询问旧 helper 的安装形态')
       if (config.kind === 'installed') {
@@ -129,7 +129,7 @@ async function platformReady(name, config, assets = fixtures) {
       assert.equal(again.status, 'ready', '重查相同版本保持 ready')
       if (config.channel === 'web429') assert.equal(gh.requests.filter((q) => q.path.startsWith('/api/repos')).length, apiBefore, '限额恢复前不反复调用 API')
     }
-    r.assertions.push(`v0.3.7 -> 0.4.2 ${suffix} : available -> ready`, 'official SHA-256 accepted', 'no DMG/wrong-arch download')
+    r.assertions.push(`v0.3.7 -> ${targetVersion} ${suffix} : available -> ready`, 'official SHA-256 accepted', 'no DMG/wrong-arch download')
     r.selected = { name: selected.name, sha256: selected.sha, size: selected.size }
   })
 }
@@ -158,8 +158,8 @@ if (!args.includes('--real-only')) {
   await platformReady('fixture-mac-api-digest', { platform: 'darwin', arch: 'arm64', digest: true })
   await platformReady('fixture-mac-api-503-web-fallback', { platform: 'darwin', arch: 'arm64', channel: 'web503' })
   for (const channel of ['api', 'web429']) {
-    await runCase(`ready-040-manual-check-discovers-042-${channel}`, { platform: 'darwin', channel, digest: false }, async (h, gh, r) => {
-      const older = fixtures.map((a) => ({ ...a, name: a.name.replace('0.4.2', '0.4.0') }))
+    await runCase(`ready-040-manual-check-discovers-${targetVersion}-${channel}`, { platform: 'darwin', channel, digest: false }, async (h, gh, r) => {
+      const older = fixtures.map((a) => ({ ...a, name: a.name.replace(targetVersion, '0.4.0') }))
       gh.publish('0.4.0', older)
       const oldAvailable = await h.api.checkForUpdate({ manual: true })
       assert.equal(oldAvailable.info.version, '0.4.0')
@@ -167,20 +167,20 @@ if (!args.includes('--real-only')) {
       assert.equal(oldReady.status, 'ready'); assert.equal(oldReady.info.version, '0.4.0')
       const oldDir = path.join(h.userData, 'updates', '0.4.0')
       assert(fs.existsSync(path.join(oldDir, 'unpacked', 'DeskCode.app')))
-      gh.publish('0.4.2', fixtures)
+      gh.publish(targetVersion, fixtures)
       const before = gh.requests.length
       const background = await h.api.checkForUpdate({ manual: false })
       assert.equal(background.status, 'ready'); assert.equal(background.info.version, '0.4.0')
       assert.equal(gh.requests.length, before, '旧版后台检查不冲掉已 ready 状态')
       const newer = await h.api.checkForUpdate({ manual: true })
       assert.equal(newer.status, 'available', '手动检查应重新发现已发布的较新版本')
-      assert.equal(newer.info.version, '0.4.2')
+      assert.equal(newer.info.version, targetVersion)
       assert.equal(newer.info.assetName, assetFor(fixtures, 'mac-arm64.zip').name)
       const newReady = await h.api.downloadUpdate({ manual: true })
-      assert.equal(newReady.status, 'ready'); assert.equal(newReady.info.version, '0.4.2')
+      assert.equal(newReady.status, 'ready'); assert.equal(newReady.info.version, targetVersion)
       assert(!fs.existsSync(oldDir), '新版本下载会清理之前 ready 的 0.4.0 暂存')
       assert.equal(fs.readFileSync(h.execPath, 'utf8'), 'OLD 0.3.7\n', '检查和下载不提前覆盖原应用')
-      r.assertions.push('0.4.0 available -> ready; background check keeps ready; manual check discovers 0.4.2 available -> ready; old staging removed, installed app untouched')
+      r.assertions.push(`0.4.0 available -> ready; background check keeps ready; manual check discovers ${targetVersion} available -> ready; old staging removed, installed app untouched`)
     })
   }
   await runCase('official-sums-not-mirrored', { platform: 'darwin', mirror: true, digest: false }, async (h, gh, r) => {
@@ -202,7 +202,7 @@ if (!args.includes('--real-only')) {
     await h.api.checkForUpdate({ manual: true })
     const s = await h.api.downloadUpdate({ manual: true })
     assert.equal(s.status, 'error'); assert.match(s.error, /SHA-256 不一致/)
-    assert(!fs.existsSync(path.join(h.userData, 'updates', '0.4.2', assetFor(fixtures, 'mac-arm64.zip').name)), '坏文件删除')
+    assert(!fs.existsSync(path.join(h.userData, 'updates', targetVersion, assetFor(fixtures, 'mac-arm64.zip').name)), '坏文件删除')
     assert.equal(h.execs.length, 0, '哈希失败前不可解包')
     r.assertions.push('SHA mismatch -> error, discarded, no extraction/install')
   })
@@ -238,28 +238,28 @@ if (!args.includes('--real-only')) {
     const result = await h.api.installUpdate()
     assert.equal(result.ok, true, JSON.stringify(result))
     assert.equal(h.spawns.length, 1)
-    assert.equal(h.spawns[0].env.DC_NEW, path.join(h.userData, 'updates', '0.4.2', 'unpacked', 'DeskCode.app'))
+    assert.equal(h.spawns[0].env.DC_NEW, path.join(h.userData, 'updates', targetVersion, 'unpacked', 'DeskCode.app'))
     assert.equal(h.spawns[0].env.DC_TARGET, h.target)
     assert(!('DC_NO_OPEN' in h.spawns[0].env), '不是 DRYRUN：原脚本会请求 open，但 open 被安全桩拦截')
     await h.childrenDone()
-    assert.match(fs.readFileSync(h.execPath, 'utf8'), /NEW 0.4.2/)
+    assert.match(fs.readFileSync(h.execPath, 'utf8'), new RegExp(`NEW ${targetVersion.replaceAll(".", "\\.")}`))
     assert.equal(fs.readFileSync(path.join(`${h.target}.old`, 'Contents', 'MacOS', 'DeskCode'), 'utf8'), 'OLD 0.3.7\n')
     const current = path.join(h.target, 'Contents', 'Frameworks', 'Foo.framework', 'Versions', 'Current')
     assert(fs.lstatSync(current).isSymbolicLink()); assert.equal(fs.readlinkSync(current), 'A')
     const actions = fs.readFileSync(h.shellLog, 'utf8')
     assert(actions.includes(`xattr:-cr:${h.target}`)); assert(actions.includes(`open:${h.target}`))
     const pending = path.join(h.userData, 'updates', 'pending.json')
-    assert.equal(JSON.parse(fs.readFileSync(pending)).to, '0.4.2')
+    assert.equal(JSON.parse(fs.readFileSync(pending)).to, targetVersion)
     // Start another exact v0.3.7-source updater instance with the new app version:
     // this is the old afterRestartCheck protocol, not a hand-written equivalent.
-    const restarted = await loadLegacy({ root: h.root, github: gh, platform: 'darwin', arch: 'arm64', version: '0.4.2', existing: true })
+    const restarted = await loadLegacy({ root: h.root, github: gh, platform: 'darwin', arch: 'arm64', version: targetVersion, existing: true })
     try {
       restarted.init()
       await sleep(30)
       assert(!fs.existsSync(pending), '旧版重启确认删除 pending')
       assert(!fs.existsSync(`${h.target}.old`), '确认成功后清理备份')
-      assert(!fs.existsSync(path.join(h.userData, 'updates', '0.4.2')), '清理本次更新目录')
-      assert(restarted.notifications.some((n) => n.title === '已更新到 v0.4.2'))
+      assert(!fs.existsSync(path.join(h.userData, 'updates', targetVersion)), '清理本次更新目录')
+      assert(restarted.notifications.some((n) => n.title === `已更新到 v${targetVersion}`))
     } finally { await restarted.close() }
     r.assertions.push('original macScript executed; backup, copy, xattr/open intents; executable and framework symlink preserved; exact afterRestartCheck confirms and cleans')
   })
@@ -287,7 +287,7 @@ if (!args.includes('--real-only')) {
       hold.kill()
       await stopped
       await h.childrenDone()
-      assert.match(fs.readFileSync(h.execPath, 'utf8'), /NEW 0.4.2/)
+      assert.match(fs.readFileSync(h.execPath, 'utf8'), new RegExp(`NEW ${targetVersion.replaceAll(".", "\\.")}`))
       r.assertions.push('original kill -0 wait loop keeps old target intact until harmless probe process exits')
     })
   } finally { if (hold.exitCode === null) hold.kill(); await stopped }
@@ -299,7 +299,7 @@ async function realAssets(dir) {
   function walk(p, depth = 0) {
     for (const e of fs.readdirSync(p, { withFileTypes: true })) {
       if (e.isDirectory() && depth < 3 && !['node_modules', '.git', 'mac-arm64', 'win-unpacked', 'out'].includes(e.name)) walk(path.join(p, e.name), depth + 1)
-      else if (e.isFile() && (/^DeskCode-0\.4\.2-.*\.(zip|dmg|exe)$/i.test(e.name) || e.name === 'SHA256SUMS.txt')) files.push(path.join(p, e.name))
+      else if (e.isFile() && ((e.name.startsWith(`DeskCode-${targetVersion}-`) && /\.(zip|dmg|exe)$/i.test(e.name)) || e.name === 'SHA256SUMS.txt')) files.push(path.join(p, e.name))
     }
   }
   walk(root)

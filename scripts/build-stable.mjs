@@ -7,8 +7,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { snapshot, BUILD_MARKER } from './classic-build-state.mjs'
 import { identity } from './classic-packaging-tools.mjs'
+import { SOURCE_MARKER } from './stable-release-config.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-assert(existsSync('/tmp/dc042/source.ready'), '父代理尚未准许：缺少 /tmp/dc042/source.ready，拒绝生产 build')
+assert(existsSync(SOURCE_MARKER), `父代理尚未准许：缺少 ${SOURCE_MARKER}，拒绝生产 build`)
 identity(JSON.parse(readFileSync(join(root, 'package.json'))))
 const before = snapshot(root).inputs
 console.log('父代理已准许；唯一构建者开始正式生产 build。')

@@ -1,23 +1,81 @@
 #!/usr/bin/env node
-// 仅以已经通过的最终附件验证结果生成中文说明，不推断尚未执行的原生测试。
+// 只接受当前版本 PASS 证据；不沿用历史附件数量、文件数或测试数。
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { copyFileSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), out = resolve(root, '../deskcode-0.4.2')
-const r = JSON.parse(readFileSync(join(out, 'verification.json'))), legacy = JSON.parse(readFileSync(join(out, 'legacy-helper-contract.json'))), sig = JSON.parse(readFileSync(join(out, 'mac-signatures.json')))
-assert.equal(r.status, 'PASS'); assert.equal(legacy.status, 'PASS'); assert.equal(sig.status, 'PASS')
+import { join } from 'node:path'
+import { assertFrozen, contentState } from './classic-build-state.mjs'
+import { ROOT as root, DELIVERY as out, VERSION, PE_VERSION, RELEASE_WORK } from './stable-release-config.mjs'
+const r = JSON.parse(readFileSync(join(out, 'verification.json')))
+const legacy = JSON.parse(readFileSync(join(out, 'legacy-helper-contract.json')))
+const sig = JSON.parse(readFileSync(join(out, 'mac-signatures.json')))
+const provenance = JSON.parse(readFileSync(join(out, 'build-provenance.json')))
+assert.equal(r.status, 'PASS'); assert.equal(r.version, VERSION)
+assert.equal(legacy.status, 'PASS'); assert.equal(legacy.targetVersion, VERSION)
+assert.equal(sig.status, 'PASS'); assert.equal(provenance.version, VERSION)
+assertFrozen(root, contentState(provenance))
+const expected = [`DeskCode-${VERSION}-mac-arm64.zip`, `DeskCode-${VERSION}-mac-arm64.dmg`, `DeskCode-${VERSION}-win-x64.zip`, `DeskCode-${VERSION}-win-x64-setup.exe`].sort()
+assert.deepEqual(r.artifacts.map(a => a.name).sort(), expected)
+const asar = r.checks.filter(c => c.appAsarSha256)
+const dmg = r.checks.find(c => c.dmg)?.dmg
+const nsis = r.checks.find(c => c.archiveMetadata?.uninstallKey)?.archiveMetadata
+const comparison = r.checks.find(c => c.portableNsisPayloadComparison?.status === 'PASS')?.portableNsisPayloadComparison
+assert(dmg && nsis && comparison && asar.length === 4, '缺少四包完整验证数据')
+assert.equal(nsis.displayVersion, VERSION)
+const sums = readFileSync(join(out, 'SHA256SUMS'), 'utf8')
+assert.equal(sums, readFileSync(join(out, 'SHA256SUMS.txt'), 'utf8'))
+for (const a of r.artifacts) {
+  assert.equal(createHash('sha256').update(readFileSync(join(out, a.name))).digest('hex'), a.sha256, `验证后附件变化：${a.name}`)
+  assert(sums.includes(`${a.sha256}  ${a.name}\n`))
+}
+const log = readFileSync(join(RELEASE_WORK, 'packaging-tests.log'), 'utf8')
+assert.match(log, /# fail 0(?:\r?\n|$)/, '打包测试日志必须含 0 失败')
+const count = log.match(/# pass (\d+)/)?.[1]
+assert(count, '无法从当前日志取得实测通过数')
 const hashes = {}
-for (const name of readdirSync(join(root, 'scripts')).filter(n => /(?:stable|classic|macdmg|legacy-helper)/.test(n) && /\.(?:mjs|py)$/.test(n))) hashes[`scripts/${name}`] = createHash('sha256').update(readFileSync(join(root, 'scripts', name))).digest('hex')
+for (const name of readdirSync(join(root, 'scripts')).filter(n => /(?:stable|classic|macdmg|legacy-helper|packaging-report|prepare-stable)/.test(n) && /\.(?:mjs|py)$/.test(n))) hashes[`scripts/${name}`] = createHash('sha256').update(readFileSync(join(root, 'scripts', name))).digest('hex')
 for (const name of ['package.json', 'package-lock.json', 'build/afterPack.cjs']) hashes[name] = createHash('sha256').update(readFileSync(join(root, name))).digest('hex')
 writeFileSync(join(out, 'packaging-code-sha256.json'), JSON.stringify(hashes, null, 2) + '\n')
-copyFileSync('/tmp/dc042/packaging-tests.log', join(out, '打包测试记录.txt'))
-const artifactRows = r.artifacts.map(a => `| ${a.name} | ${(a.bytes / 1048576).toFixed(2)} MiB | \`${a.sha256}\` |`).join('\n')
-const asar = r.checks.filter(c => c.appAsarSha256), dmg = r.checks.find(c => c.dmg)?.dmg, nsis = r.checks.find(c => c.archiveMetadata?.uninstallKey)?.archiveMetadata
-const text = `# DeskCode v0.4.2 打包验收\n\n本地交付，未创建远端发布、未打标签、未提交推送。以下结论来自本目录最终附件的实际解包，而不是仅检查暂存目录或构建配置。\n\n## 附件与摘要\n\n| 附件 | 大小 | SHA-256 |\n| --- | ---: | --- |\n${artifactRows}\n\n\`SHA256SUMS\` 与 \`SHA256SUMS.txt\` 内容一致，覆盖以上四个附件。标准文件名保留旧更新器的精确匹配合同；Windows portable ZIP 根目录为 \`DeskCode.exe\`，Mac ZIP 根目录为 \`DeskCode.app\`。\n\n## 正式身份与旧安装兼容\n\n应用名及产品名为 \`DeskCode\`，ASAR 根包名为 \`deskcode\`，版本为 \`0.4.2\`。Mac Bundle ID 为 \`com.deskcode.app\`，ShortVersion 与 BundleVersion 均为 \`0.4.2\`。Windows 应用 EXE 与 NSIS 启动器的数值 FileVersion / ProductVersion 均为 \`0.4.2.0\`，字符串版本独立读取核验。\n\n从最终 NSIS 安装器真实脚本头解码确认：\n\n- 安装位置键：\`${nsis.installLocationKey}\\InstallLocation\`。\n- 卸载键：\`${nsis.uninstallKey}\`；DisplayVersion 为 \`${nsis.displayVersion}\`。\n- GUID：\`${nsis.guid}\`；EXE / 卸载程序及快捷方式使用正式 DeskCode 身份，非预览版 GUID。\n- 按旧配置保持当前用户、one-click、不可提权、不删除应用数据的卸载语义。\n\n\`legacy-helper-contract.json\` 证明 v0.3.7 与 v0.4.0 两个旧最终 ZIP 的实际内嵌 helper、标签内嵌 helper、历史源码按旧参数重编译后的字节完全相同。其 SHA-256 均为 \`78f65e800aafd4ef1c950be5b8b88fe09881baf0f07a346c9245edb9e373833e\`。\n\n旧 installed helper 验证安装器 SHA-256，并核对上述注册位置、DisplayVersion、\`resources/app.asar\` 根 \`package.json\` 的 \`name=deskcode\` 与目标版本。**它不要求额外版本侧文件，也不调用 EXE 版本资源 API**；本交付仍独立校验实际 EXE 的版本资源，以避免仅重命名 Electron 的假正式身份。旧 portable helper 则核对 EXE 和 ASAR 各自 SHA-256 及 ASAR name/version。SHA 清单的两个兼容名称均已提供，无需额外 latest.yml。\n\n## 最终附件真实回验\n\n四个附件的 app.asar 逐字节一致，SHA-256 为 \`${r.sharedAppAsarSha256}\`。每个 ASAR 中 ${asar[0].outFilesByteIdentical} 个生产 out 文件与唯一构建者冻结指纹、共享工作树 out 原文件逐字节一致。ASAR 根 manifest 和所有运行依赖清单均核对锁文件；生产导入 AST 和文件路径检查未发现模型 SDK、MCP SDK、zod、旧终端依赖、捆绑 Claude/Codex CLI 或原生绑定。\n\nMac ZIP 在签名后以保留链接的 Unix ZIP 方式生成；实际检查中心目录权限与链接内容，再解包与已签名 app 整树逐字节、逐权限、逐链接目标比较。Mac DMG 第 0 分区实际解码为 HFS+，只读 fsck 通过，${dmg.entries} 个 app 条目及 ${dmg.links} 个链接与同一签名基线一致；Applications 链接指向 /Applications。\n\n两个 Mac 附件解包后的 ${sig.machOCount} 个 arm64 Mach-O 的 CodeDirectory 页面哈希、特殊槽与 ${sig.codeResourceSeals} 个资源封印独立复验通过。主程序与 Helper 具有可执行权限，普通用户可读取/遍历，无组或其他用户写权限。\n\nWindows portable ZIP 与 NSIS 中 app-64.7z 均从最终附件解包，其全部负载文件树逐字节一致；不是仅比较 ASAR 或 EXE 文件名。应用为 x64，NSIS 为 x86 引导程序、内部 x64 负载。最终 EXE 和安装器的版本资源由 PE 资源解析器实际读取，真实 NSIS 脚本头的正式卸载键与 GUID 也已核验。\n\n## 证据文件与边界\n\n- \`verification.json\`：每个最终附件的 SHA、ASAR、生产依赖、真实元数据、PE 资源和身份检查。\n- \`build-provenance.json\`：最终输入与完整 out 冻结指纹、唯一构建完成标志及时间。\n- \`signed-app-tree.json\`、\`mac-signatures.json\`：完整签名树、代码页与资源封印证明。\n- \`legacy-helper-contract.json\`：旧实际最终附件、标签与历史源码确定性重编译证据。\n- \`packaging-code-sha256.json\`、\`打包测试记录.txt\`：本次打包验证脚本指纹与 7 项含负向测试的记录。\n\n这些是 Linux 上的实际归档解包和静态签名/版本合同验收，不冒充真实 macOS 挂载、Gatekeeper、Windows 安装或原生 GUI 运行验收。Mac 使用 ad-hoc 签名，非 Developer ID / 公证；Windows 无商业 Authenticode 签名。原生权限提示与手动安装方法见父代理维护的《安装说明》。运行时与旧会话迁移验收以主任务的独立报告为准。\n`
-const accurate = text
-  .replace('Windows portable ZIP 与 NSIS 中 app-64.7z 均从最终附件解包，其全部负载文件树逐字节一致；不是仅比较 ASAR 或 EXE 文件名。', 'Windows portable ZIP 与 NSIS 中 app-64.7z 均从最终附件解包，共有的 72 个负载文件逐字节一致；不是仅比较 ASAR 或 EXE 文件名。NSIS 唯一多出的 resources/elevate.exe 是 electron-builder 自带安装辅助程序，107520 字节，SHA-256 为 9b1fbf0c11c520ae714af8aa9af12cfd48503eedecd7398d8992ee94d1b4dc37，与只读 nsis-3.0.4.1 工具缓存一致；其固定字节、路径和唯一差异集合都有正反测试，未泛化忽略其他文件。')
-  .replace('与 7 项含负向测试的记录', '与 8 项含负向测试的记录')
-writeFileSync(join(out, '打包验收.md'), accurate)
+copyFileSync(join(RELEASE_WORK, 'packaging-tests.log'), join(out, '打包测试记录.txt'))
+const rows = r.artifacts.map(a => `| ${a.name} | ${(a.bytes / 1048576).toFixed(2)} MiB | \`${a.sha256}\` |`).join('\n')
+const extra = Object.entries(comparison.installerOnlyFiles).map(([path, v]) => `- \`${path}\`：${v.bytes} 字节，SHA-256 \`${v.sha256}\`；${v.origin}。`).join('\n')
+const text = `# DeskCode v${VERSION} 打包验收
+
+本地交付，未发布、未打标签、未提交推送。本说明仅在当前四附件验证 PASS 且字节仍匹配时生成，不把 0.4.2 的历史报告当作本版结论。
+
+## 附件与摘要
+
+| 附件 | 大小 | SHA-256 |
+| --- | ---: | --- |
+${rows}
+
+\`SHA256SUMS\` 与 \`SHA256SUMS.txt\` 内容一致，覆盖四个包；两个名称均保留。Mac 更新 ZIP 根为 \`DeskCode.app\`，Windows 免安装 ZIP 根为 \`DeskCode.exe\`。
+
+## 正式身份与历史合同
+
+产品名 \`DeskCode\`、包名 \`deskcode\`、版本 \`${VERSION}\`；Mac Bundle ID \`com.deskcode.app\`，ShortVersion/BundleVersion 都是 \`${VERSION}\`。Windows 应用与 NSIS 的 PE 数值 FileVersion/ProductVersion 均为 \`${PE_VERSION}\`，字符串版本分别读取核验。
+
+NSIS 真实脚本头核对 GUID \`${nsis.guid}\`、安装位置键 \`${nsis.installLocationKey}\\InstallLocation\`、卸载键 \`${nsis.uninstallKey}\`、DisplayVersion \`${nsis.displayVersion}\`。沿用当前用户 one-click 安装、不提权、不删除个人数据的配置。
+
+历史 helper 合同实际读取 ${legacy.historical.map(h => h.version).join('、')} 旧最终 ZIP 及对应历史源码，记录 commit 和摘要，再按历史参数确定性重编译。不要求额外版本侧文件或 EXE 版本 API；本版仍独立强制核验 PE 版本资源。这不等于旧客户端原生安装已通过。
+
+## 本版最终附件验证
+
+四个附件 ASAR SHA-256 相同：\`${r.sharedAppAsarSha256}\`。每个 ASAR 的 ${asar[0].outFilesByteIdentical} 个生产 out 文件与本次冻结指纹及工作树逐字节一致；根 manifest、生产依赖锁定、导入 AST 与禁止 SDK/捆绑 CLI/原生绑定规则均经过检查。
+
+Mac ZIP 的字节、权限、链接目标与签名基线一致；DMG 实际解码 HFS+、只读 fsck 通过，${dmg.entries} 条目、${dmg.links} 链接匹配。${sig.machOCount} 个 arm64 Mach-O 代码页和 ${sig.codeResourceSeals} 个资源封印复验通过。Mac 为 ad-hoc 签名，不是 Developer ID 或公证。
+
+Windows portable ZIP 和 NSIS app-64.7z 的 ${comparison.commonFileCount} 个共有负载文件逐字节一致。安装器唯一专用文件严格核对：
+
+${extra}
+
+应用为 x64；NSIS 为 x86 引导程序与 x64 内部负载。Windows 无商业 Authenticode 签名。
+
+## 证据与边界
+
+\`verification.json\`、\`build-provenance.json\`、\`signed-app-tree.json\`、\`mac-signatures.json\`、\`legacy-helper-contract.json\` 保存本次最终字节和历史合同证据；\`packaging-code-sha256.json\` 与 \`打包测试记录.txt\` 保存工具指纹及本次 ${count} 项通过、0 失败记录。
+
+上述是 Linux 的真实归档和静态合同验收，不冒充原生 macOS 挂载、Gatekeeper、Windows 注册表安装、GUI 运行、用户 Mac 端到端、真实鉴权或外部模型质量测试。更新通道与桌面对话验收必须查看本次独立报告；未执行的项目不得从本报告推断已通过。
+`
+writeFileSync(join(out, '打包验收.md'), text)
 console.log(join(out, '打包验收.md'))

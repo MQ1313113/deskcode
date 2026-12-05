@@ -50,6 +50,7 @@ export function TaskView() {
   const interrupt = useStore((s) => s.interrupt)
   const setMode = useStore((s) => s.setMode)
   const setModel = useStore((s) => s.setModel)
+  const modeChanging = useStore((s) => task ? !!s.modeChanging[task.id] : false)
   const refresh = useStore((s) => s.refreshTasks)
   const openMemory = useStore((s) => s.openMemory)
   const nPending = useStore((s) => s.perms.filter((p) => p.taskId === task?.id).length)
@@ -247,10 +248,12 @@ export function TaskView() {
               draftKey={task.id}
               cwd={task.cwd}
               mode={task.permissionMode}
+              fullAccessConfirmed={task.fullAccessConfirmed}
+              permissionBusy={modeChanging}
               model={task.model}
               running={running}
               autoFocus
-              onMode={(m) => void setMode(m)}
+              onMode={(m) => void setMode(m, task.id)}
               onModel={(m) => void setModel(m)}
               onSend={(text, images, files, signal) => send(text, images, files, task.id, signal)}
               onStop={() => void interrupt()}
