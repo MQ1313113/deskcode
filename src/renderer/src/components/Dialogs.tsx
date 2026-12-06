@@ -48,7 +48,7 @@ export function SettingsDialog() {
           </div>
           <div className="field">
             <label>新任务默认权限</label>
-            <Select value={settings.defaultPermissionMode} tip="设置以后新建任务默认使用的权限，不改变已有任务" items={MODE_OPTIONS.filter((m) => !m.danger).map((m) => ({ value: m.value, label: m.label, hint: m.hint }))} onChange={(v) => void save({ defaultPermissionMode: v as PermissionMode })} width={260} />
+            <Select value={settings.defaultPermissionMode} tip="设置以后新建任务默认使用的权限，不改变已有任务" items={MODE_OPTIONS.filter((m) => !m.danger && m.value !== 'queryConfirm').map((m) => ({ value: m.value, label: m.label, hint: m.hint }))} onChange={(v) => void save({ defaultPermissionMode: v as PermissionMode })} width={260} />
           </div>
           <div className="field">
             <label>新任务默认模型</label>

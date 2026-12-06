@@ -660,15 +660,26 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async respondPerm(requestId, d) {
-    set((s) => ({ perms: s.perms.filter((x) => x.requestId !== requestId) }))
-    await api.perm.respond(requestId, d)
+    try {
+      // 主进程成功后还会广播 perm:resolved。请求出错时不要先藏起卡片。
+      if (await api.perm.respond(requestId, d)) set((s) => ({ perms: s.perms.filter((x) => x.requestId !== requestId) }))
+      else get().toast('这次确认未生效。请查看当前待处理项。')
+    } catch {
+      get().toast('未能提交这次确认，请重试。')
+    }
   },
 
   async setMode(mode) {
     const id = get().activeId
     if (!id) return
-    patchTask(id, { permissionMode: mode })
-    await api.tasks.setMode(id, mode)
+    try {
+      await api.tasks.setMode(id, mode)
+      // 权限由主进程决定，以实际保存的模式为准，避免界面先显示已受保护。
+      await get().refreshTasks()
+    } catch (err) {
+      get().toast(err instanceof Error ? `未能切换权限：${err.message}` : '未能切换权限，请重试。')
+      await get().refreshTasks().catch(() => {})
+    }
   },
 
   async setModel(model) {

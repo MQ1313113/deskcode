@@ -1,6 +1,6 @@
 // 主进程 / 预加载 / 渲染进程共用的类型
 
-export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'
+export type PermissionMode = 'default' | 'queryConfirm' | 'acceptEdits' | 'plan' | 'bypassPermissions'
 
 export type TaskState = 'idle' | 'running' | 'waiting' | 'error'
 
@@ -212,6 +212,8 @@ export interface PermissionRequestInfo {
   decisionReason?: string
   blockedPath?: string
   canAlwaysAllow: boolean
+  /** 任务启用了查询放行：本请求须逐项确认，不接受会话规则或批量同意。 */
+  queryConfirm?: boolean
   createdAt: number
   /** ExitPlanMode：从计划文件读出的计划正文 */
   planText?: string
@@ -443,6 +445,7 @@ export interface ModelList {
 
 export const MODE_OPTIONS: { value: PermissionMode; label: string; hint: string; danger?: boolean }[] = [
   { value: 'default', label: '每次询问', hint: '编辑文件、运行命令前先问你' },
+  { value: 'queryConfirm', label: '查询自动允许，修改前确认', hint: '看代码、查日志不打断；变更和不能确定为只读的操作逐项确认' },
   { value: 'acceptEdits', label: '自动接受编辑', hint: '文件修改自动通过，命令仍需确认' },
   { value: 'plan', label: '计划模式', hint: '只读分析，先给方案再动手' },
   { value: 'bypassPermissions', label: '完全放行', hint: '不再询问任何操作，请谨慎使用', danger: true }

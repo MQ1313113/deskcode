@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
@@ -10,13 +10,15 @@ import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, dele
 import { carryProjectMemory, clearMemory, copyMemory, createTaskDir, listMemory, memoryZoneOf, projectMemoryDir, readMemoryFile, samePlace, taskMemoryDir } from './taskdir'
 import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
-import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
-import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools } from './serviceTools'
+import { bgEndForTask, bgRunningFor, bgUpsert, listServices, setBgStopper } from './services'
+import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools, serviceApprovalInput } from './serviceTools'
 import { updateFromSession } from './models'
 import { mapMoved, movesOf, onFolderMoved, replacePrefix, setTaskDirs, syncFolders } from './folders'
 import { PREVIEW_MARK, baseNameOf, isAbsPath, normalize, resolveIn } from '@shared/files'
 import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
 import type { ImageAttachment, LostPerm, MemScope, MemoryInfo, MemoryMode, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskSetup, TaskState } from '@shared/types'
+import { classifyQueryTool } from './queryPolicy'
+import { QUERY_APPROVAL_MS, QueryGuardRuntime, queryDeny, querySignature } from './queryGuardRuntime'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -70,6 +72,9 @@ interface PendingPerm {
   suggestions?: PermissionUpdate[]
   resolve: (r: any) => void
   notifId?: string
+  cleanup?: () => void
+  signal?: AbortSignal
+  expires?: number
 }
 
 interface Runtime {
@@ -95,6 +100,10 @@ interface Runtime {
   memDir?: string // 记忆文件夹（按项目 / 按任务时；default 与 off 为空）
   env: Record<string, string> // 启动这个会话时用的环境变量（找 Claude Code 配置文件夹用）
   notes?: Note[] // 下一条用户消息里要捎给 Claude 的说明（文件夹改过名、移进了项目……）
+  mode: PermissionMode
+  queryGuard: QueryGuardRuntime
+  serviceActions: number // 正在内部服务 handler 中，不可切模式而让旧动作继续
+  retired?: boolean // 旧 runtime 退出后不能删掉/污染同任务新 runtime
 }
 /** 捎给 Claude 的说明；送出后把 patch 写进任务记录（记下已经说过，下次不再重复） */
 interface Note {
@@ -103,6 +112,7 @@ interface Note {
 }
 
 const runtimes = new Map<string, Runtime>()
+const modeSwitching = new Set<string>()
 let lastCommands: SlashCommandInfo[] = []
 export const getKnownCommands = () => lastCommands
 
@@ -558,6 +568,8 @@ async function findSession(id: string) {
 }
 
 function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: FileAttachment[] = []) {
+  if (modeSwitching.has(rt.taskId)) throw new Error('权限模式正在切换，请稍后重试发送。')
+  if (rt.retired || rt.abort.signal.aborted) throw new Error('会话已关闭，请重新发送消息以续接任务。')
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   rt.idleTimer = null
   rt.interrupted = false
@@ -735,15 +747,119 @@ function taskDirPrompt(meta: TaskMeta | undefined, cwd: string): string {
     `Other tasks in the project have their own folders next to this one; do not modify them. The project folder is available as an additional directory: read shared material from it, follow the project's CLAUDE.md, and only write there when the user explicitly asks you to.`
   ].join('\n')
 }
+
+const QUERY_PROMPT = 'This task uses DeskCode queryConfirm: prefer Read/Glob/Grep and dedicated local read-only tools within the working or user-attached scope. Terminal commands (including Git), network, file previews and changes require separate one-time user confirmation. Delegation, skills, permission/config changes and scheduled/background delegation are not supported. AskUserQuestion remains available. A denial/cancellation is not permission to use another route.'
+const QUERY_DELEGATION_TOOLS = ['Agent', 'Task', 'Skill', 'SlashCommand', 'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'ExitWorktree', 'TeamCreate', 'TeamDelete', 'SendMessage', 'CronCreate', 'CronDelete', 'ScheduleWakeup', 'Computer', 'computer', 'ToolSearch'] as const
+const queryUnsupported = (tool: string) => QUERY_DELEGATION_TOOLS.includes(tool as any) || /(?:permission|set_?mode|settings?_?(?:update|write|edit)|config_?(?:update|write|edit))/i.test(tool)
+const runtimeActive = (rt: Runtime) => !rt.retired && !rt.abort.signal.aborted && !rt.interrupted && runtimes.get(rt.taskId) === rt
+const preDeny = (message: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: message } })
+
+/** 不关闭 SDK hooks 来规避配置 hooks；仅此模式拒绝无法保证副作用次序的 hooks/插件配置。 */
+async function assertQuerySettings(sdk: Sdk, cwd: string, env?: Record<string, string>) {
+  if (typeof sdk.resolveSettings !== 'function') throw new Error('当前环境不支持「查询自动允许，修改前确认」的执行前检查，可继续使用原有权限档。')
+  const resolved = await sdk.resolveSettings({ cwd, settingSources: ['user', 'project', 'local'] })
+  if (resolved.machinePolicy?.didNotLoad !== false) throw new Error('「查询自动允许，修改前确认」无法完整读取当前管理策略，此权限档暂不可用；可继续使用原有权限档。')
+  const check = (settings: Record<string, any>) => {
+    if (settings.disableAllHooks === true || settings.allowManagedHooksOnly === true || settings.strictPluginOnlyCustomization === true) throw new Error('当前管理策略不支持「查询自动允许，修改前确认」所需的执行前检查；可继续使用原有权限档。')
+    if (settings.hooks && Object.values(settings.hooks).some((v) => !Array.isArray(v) || v.some((m: any) => !Array.isArray(m?.hooks) || m.hooks.length > 0))) throw new Error('当前配置含额外的自动执行步骤，「查询自动允许，修改前确认」暂不可用；可继续使用原有权限档。普通凭据配置不受此限制。')
+    if (settings.enabledPlugins && Object.values(settings.enabledPlugins).some((v) => v !== false)) throw new Error('当前配置含可能自动执行操作的插件，「查询自动允许，修改前确认」暂不可用；可继续使用原有权限档。')
+  }
+  check(resolved.effective)
+  // CC Switch/登录 shell 可以指定另一配置目录。保留其凭据，不用主进程的
+  // resolveSettings 结果假装已覆盖那份文件。另检查实际路径及项目祖先的 hooks。
+  const paths = new Set([join(env?.CLAUDE_CONFIG_DIR || join(env?.HOME || homedir(), '.claude'), 'settings.json')])
+  for (let d = cwd; ; d = dirname(d)) {
+    paths.add(join(d, '.claude', 'settings.json')); paths.add(join(d, '.claude', 'settings.local.json'))
+    if (dirname(d) === d) break
+  }
+  for (const path of paths) {
+    if (!existsSync(path)) continue
+    let settings: Record<string, any>
+    try { settings = JSON.parse(readFileSync(path, 'utf8')) } catch { throw new Error(`「查询自动允许，修改前确认」无法读取配置：${path}`) }
+    check(settings)
+  }
+}
+
+/** SDK 的 /hooks 列表不列 SDK 回调；init 两个 capability 字段验证回调，
+ * 列表则验证有效配置没禁用 hooks 或另挂能产生副作用的执行 hooks。 */
+async function assertQueryRuntimeHooks(rt: Runtime) {
+  const inspect = rt.q as Query & { getHooksListing?: () => Promise<{ hooks: { disabled?: boolean }[]; policy?: { allDisabled?: boolean; disabledByPolicy?: boolean; managedOnly?: boolean; pluginOnly?: boolean } }> }
+  if (!inspect.getHooksListing) throw new Error('当前 Claude Code 版本不支持此权限档的执行前检查，操作未执行；可继续使用原有权限档。')
+  const listing = await inspect.getHooksListing()
+  if (!Array.isArray(listing.hooks) || !listing.policy || listing.policy.allDisabled || listing.policy.disabledByPolicy || listing.policy.managedOnly || listing.policy.pluginOnly || listing.hooks.some((h) => !h.disabled)) throw new Error('当前环境无法保证「查询自动允许，修改前确认」的执行前检查生效，操作未执行；可继续使用原有权限档。')
+}
+
+function queryMemoryDenied(rt: Runtime, tool: string, input: Record<string, any>): string | undefined {
+  if (!['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool) || !rt.memKey || rt.memKey === 'default') return undefined
+  const target = input.file_path ?? input.notebook_path
+  if (typeof target !== 'string') return undefined
+  const zone = memoryZoneOf(resolveIn(rt.cwd, target, homedir()), rt.env)
+  if (!zone || (rt.memDir && samePlace(zone, rt.memDir))) return undefined
+  return rt.memKey === 'off' ? '这个任务已关闭记忆，不能写入记忆文件。' : `不能写入其它任务/项目记忆；当前记忆目录：${rt.memDir}`
+}
+
+function queryConfigDenied(rt: Runtime, tool: string, input: Record<string, any>): string | undefined {
+  if (!['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)) return undefined
+  const target = resolveIn(rt.cwd, String(input.file_path ?? input.notebook_path ?? ''), homedir())
+  const candidates = [target]
+  // 新文件也解析最近现存父目录，避免 symlink 名字不含 .claude 的配置改写。
+  try {
+    let ancestor = target
+    const suffix: string[] = []
+    while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) { suffix.unshift(basename(ancestor)); ancestor = dirname(ancestor) }
+    candidates.push(join(realpathSync.native(ancestor), ...suffix))
+  } catch { return '无法验证写入目标不是权限配置，未执行。' }
+  // 这不是脚本沙箱：不声称能分析任意已明确批准命令的所有后果；但专用文件
+  // 工具不能直接重写权限配置、项目指令或应用本地守门实现。
+  if (candidates.some((raw) => {
+    const p = raw.replace(/\\/g, '/').toLowerCase()
+    return /(?:^|\/)\.claude(?:\/|\.json$)|(?:^|\/)claude\.md$|(?:^|\/)(?:deskcode|deskcode-classic)\/data\/(?:settings|tasks)\.json$/.test(p) || /\/src\/main\/(?:querypolicy|queryguardruntime|engine|servicetools)\.ts$/.test(p)
+  })) return '「查询自动允许，修改前确认」不允许模型修改权限、指令配置或执行前检查策略；请由用户在设置中修改。'
+  return undefined
+}
+
+async function queryPreTool(rt: Runtime, hook: any, toolUseId: string | undefined, signal: AbortSignal) {
+  const id = String(hook?.tool_use_id ?? toolUseId ?? '')
+  const tool = String(hook?.tool_name ?? '')
+  if (!runtimeActive(rt) || signal.aborted || !id || !hook?.tool_input || typeof hook.tool_input !== 'object' || Array.isArray(hook.tool_input)) return preDeny('本地执行前校验无效或任务已取消，未执行。')
+  const input = structuredClone(hook.tool_input) as Record<string, any>
+  const memory = queryMemoryDenied(rt, tool, input) || queryConfigDenied(rt, tool, input)
+  if (memory) return preDeny(memory)
+  if (queryUnsupported(tool) || hook.agent_id || hook.parent_tool_use_id) return preDeny('「查询自动允许，修改前确认」不支持任意委派、技能或权限变更；请在本任务逐项使用专用工具。')
+  if (tool === 'AskUserQuestion') return { continue: true }
+  const classification = tool === 'mcp__deskcode__show_file' ? 'ask' : classifyQueryTool(tool, input, { cwd: rt.cwd, attached: rt.attached, extraDir: rt.extraDir })
+  if (classification === 'deny') return preDeny('此权限档的执行前检查拒绝该操作，不能通过本次批准绕过。')
+  if (classification === 'read') return { continue: true } // 让 SDK 继续执行原有 deny/ask；绝不 unconditional allow。
+  const display = serviceApprovalInput({ cwd: () => rt.cwd, also: () => getTaskMeta(rt.taskId)?.workDirFrom }, tool, input)
+  const binding = display !== input ? querySignature(tool, display) : undefined
+  const d = await rt.queryGuard.begin(id, tool, input, () => handleCanUse(rt, tool, display, { signal, toolUseID: id, queryLocal: true, decisionReason: '查询自动允许，修改前确认：仅批准本次动作，不支持始终允许或更改原请求内容。' }), binding)
+  if (!runtimeActive(rt) || signal.aborted || d.behavior !== 'allow') return preDeny(d.behavior === 'deny' ? d.message : '许可已失效。')
+  // 强制 SDK 再检查 deny；canUseTool 仅复用同一动作批准，不再弹第二张卡。
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'ask' as const, permissionDecisionReason: '本地已明确批准本次原始动作；仍须遵守 SDK 拒绝规则。' } }
+}
+
+function retireRuntime(rt: Runtime, why: string) {
+  rt.retired = true
+  rt.queryGuard.close()
+  dropPending(rt, 'ended', why)
+  if (rt.idleTimer) clearTimeout(rt.idleTimer)
+  rt.input.close()
+  rt.abort.abort()
+  try { rt.q?.close() } catch { /* 已退出 */ }
+  if (runtimes.get(rt.taskId) === rt) runtimes.delete(rt.taskId)
+}
+
 async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: PermissionMode, model: string): Promise<Runtime> {
   const sdk = await loadSdk()
+  const strict = mode === 'queryConfirm'
   const loc = await findClaude()
   if (!loc) throw new Error('未找到 Claude Code。请打开「环境检测」完成一键安装。')
   const env = await buildSpawnEnv()
+  if (strict) await assertQuerySettings(sdk, cwd, env)
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map() }
+  const rt: Runtime = { taskId, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, queryGuard: new QueryGuardRuntime(), serviceActions: 0 }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
   // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
   const meta0 = getTaskMeta(taskId)
@@ -766,7 +882,11 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
         'show_file',
         'Show a local file to the user in the DeskCode built-in previewer (images, charts, PDF, HTML, Markdown, code/text, CSV/Excel, Word, PowerPoint, audio, video). Use this instead of `open`/`start`/`xdg-open` whenever the user should look at a file.',
         { path: z.string().describe('Absolute path, or a path relative to the current working directory'), title: z.string().optional().describe('Optional short caption shown to the user') },
-        async (args) => {
+        async (args, extra: any) => {
+          if (rt.mode === 'queryConfirm') {
+            const d = await rt.queryGuard.internal('mcp__deskcode__show_file', args)
+            if (!runtimeActive(rt) || extra?.signal?.aborted || d.behavior !== 'allow') return { content: [{ type: 'text', text: d.behavior === 'deny' ? d.message : '预览已取消。' }], isError: true }
+          }
           const p = resolveIn(rt.cwd, args.path, homedir())
           if (!isExistingFile(p)) return { content: [{ type: 'text', text: `File not found: ${p}` }], isError: true }
           showFile(rt, p, args.title)
@@ -778,7 +898,21 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
         taskId,
         cwd: () => rt.cwd,
         also: () => getTaskMeta(taskId)?.workDirFrom,
-        confirm: (toolName, toolInput, signal) => {
+        strict: () => rt.mode === 'queryConfirm',
+        active: () => !rt.retired && !rt.abort.signal.aborted && !rt.interrupted,
+        action: (delta) => { rt.serviceActions += delta },
+        authorize: (toolName, toolInput, signal) => {
+          if (!runtimeActive(rt) || signal?.aborted) return Promise.resolve(queryDeny('任务已取消，未执行服务操作。'))
+          const display = serviceApprovalInput({ cwd: () => rt.cwd, also: () => getTaskMeta(taskId)?.workDirFrom }, toolName, toolInput)
+          return rt.mode === 'queryConfirm' ? rt.queryGuard.internal(toolName, toolInput, querySignature(toolName, display)) : Promise.resolve({ behavior: 'allow', updatedInput: toolInput })
+        },
+        confirm: (toolName, toolInput, signal, originalInput) => {
+          if (rt.mode === 'queryConfirm') {
+            if (!runtimeActive(rt) || signal?.aborted) return Promise.resolve(queryDeny('任务已取消，未执行服务操作。'))
+            const original = originalInput ?? toolInput
+            const display = serviceApprovalInput({ cwd: () => rt.cwd, also: () => getTaskMeta(taskId)?.workDirFrom }, toolName, original)
+            return rt.queryGuard.internal(toolName, original, querySignature(toolName, display))
+          }
           const id = rt.toolIds.get(toolKey(toolName, toolInput))?.shift() ?? rt.toolIds.get(toolName)?.pop() ?? randomUUID()
           return handleCanUse(rt, toolName, toolInput, { signal: signal ?? new AbortController().signal, toolUseID: id, forced: true })
         }
@@ -790,16 +924,21 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     cwd,
     env,
     pathToClaudeCodeExecutable: loc.path,
-    permissionMode: mode,
-    allowDangerouslySkipPermissions: true,
+    permissionMode: strict ? 'default' : mode,
+    allowDangerouslySkipPermissions: !strict,
     includePartialMessages: true,
-    systemPrompt: { type: 'preset', preset: 'claude_code', append: [DESK_PROMPT, resume ? '' : taskDirPrompt(meta0, cwd)].filter(Boolean).join('\n') },
+    systemPrompt: { type: 'preset', preset: 'claude_code', append: [DESK_PROMPT, strict ? QUERY_PROMPT : '', resume ? '' : taskDirPrompt(meta0, cwd)].filter(Boolean).join('\n') },
     settingSources: ['user', 'project', 'local'],
     mcpServers: { deskcode: deskServer },
     // service_add 在工具内部自己弹确认卡片（任何权限模式下都要用户确认），所以这里放行，避免问两次
-    allowedTools: ['mcp__deskcode__show_file', ...SERVICE_READONLY, 'mcp__deskcode__service_add'],
+    // 严格模式仅放 SDK 自身默认不自动允许的两个精确本地查询工具；已有 ask/deny
+    // 仍由 SDK 优先处理，不能从 canUseTool 再无条件覆盖。
+    allowedTools: strict ? [...SERVICE_READONLY] : ['mcp__deskcode__show_file', ...SERVICE_READONLY, 'mcp__deskcode__service_add'],
     hooks: {
       PreToolUse: [
+        // 无 matcher：覆盖内置、MCP 和子代理工具。ask 不会被已有 allow 规则跳过；
+        // 绝不返回 allow，以免覆盖原有 deny/ask 或记忆隔离拒绝。
+        ...(strict ? [{ timeout: QUERY_APPROVAL_MS / 1000 + 15, onFailure: 'block' as const, hooks: [async (input: any, id: string | undefined, o: { signal: AbortSignal }) => queryPreTool(rt, input, id, o.signal)] }] : []),
         {
           // 记忆隔离的兜底：续接的会话系统提示里可能还是旧的记忆位置，Claude 要是照着写进去就会串。写进“不是这个任务的记忆文件夹”的一律拦下
           matcher: 'Write|Edit|MultiEdit|NotebookEdit',
@@ -824,6 +963,9 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
           matcher: 'Bash|PowerShell',
           hooks: [
             async (input: any) => {
+              // queryConfirm 的 Bash 先确认且仍交给 SDK deny/ask；不在 hooks 中
+              // 提前 showFile（HTML 预览可能产生外部请求）。专用 show_file 另有守门。
+              if (rt.mode === 'queryConfirm') return { continue: true }
               const files = openTargets(String(input?.tool_input?.command ?? ''), rt.cwd)
               if (!files) return { continue: true }
               files.forEach((f, i) => (i === 0 ? showFile(rt, f) : addOutputs(rt.taskId, [{ path: f, ts: Date.now(), src: 'show' }])))
@@ -838,7 +980,15 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
             }
           ]
         }
-      ]
+      ],
+      ...(strict ? {
+        PostToolUse: [{ onFailure: 'block' as const, hooks: [async (i: any) => { rt.queryGuard.finish(String(i.tool_use_id ?? '')); return { continue: true } }] }],
+        PostToolUseFailure: [{ onFailure: 'block' as const, hooks: [async (i: any) => { rt.queryGuard.finish(String(i.tool_use_id ?? '')); return { continue: true } }] }],
+        // 委派和 skill 内插 shell 不能把一次授权扩张成后续的任意动作。
+        PreSkillShellCommand: [{ onFailure: 'block' as const, hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreSkillShellCommand' as const, permissionDecision: 'deny' as const, permissionDecisionReason: '此权限档不支持技能或命令内嵌脚本，请逐项使用专用工具。' } })] }],
+        SubagentStart: [{ onFailure: 'block' as const, hooks: [async () => ({ continue: false, stopReason: '此权限档不支持任意委派，请在本任务逐项执行。' })] }],
+        ConfigChange: [{ onFailure: 'block' as const, hooks: [async () => { retireRuntime(rt, '权限或技能配置发生变化，本轮已停止；请重新发送消息。'); return { continue: false, stopReason: '此权限档的配置发生变化，需要重新开启任务并完成执行前检查。' } }] }]
+      } : {})
     },
     abortController: abort,
     stderr: (d: string) => {
@@ -853,8 +1003,25 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   if (resume) options.resume = taskId
   else options.sessionId = taskId
 
+  if (strict) {
+    options.settings = { ...(mem.settings ?? {}), disableSkillShellExecution: true, permissions: { defaultMode: 'default', disableBypassPermissionsMode: 'disable' } } as Options['settings']
+    options.disallowedTools = [...QUERY_DELEGATION_TOOLS]
+    // 只允许显式 deskcode server，避免启动任意项目 MCP 子进程。
+    options.strictMcpConfig = true
+  }
   rt.q = sdk.query({ prompt: input, options })
   runtimes.set(taskId, rt)
+  if (strict) {
+    try {
+      const initialized = await rt.q.initializationResult()
+      if (initialized.hooks_applied !== true || initialized.hook_on_failure_supported !== true) throw new Error('当前 Claude Code 版本无法确认此权限档的执行前检查已生效；可继续使用原有权限档。')
+      await assertQueryRuntimeHooks(rt)
+    } catch (e) {
+      retireRuntime(rt, '此权限档的执行前检查未通过，任务未执行。')
+      console.warn('[engine] 执行前检查初始化失败', e)
+      throw new Error('当前环境无法启用「查询自动允许，修改前确认」的执行前检查，任务未执行；可继续使用原有权限档。')
+    }
+  }
   emit('task:state', { taskId, state: 'idle', pendingCount: 0 })
   void consume(rt)
   return rt
@@ -869,7 +1036,9 @@ async function consume(rt: Runtime) {
   }
   // 进程结束：清理
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
+  rt.queryGuard.close()
   dropPending(rt, 'ended', '会话已结束')
+  if (rt.retired || runtimes.get(rt.taskId) !== rt) return
   runtimes.delete(rt.taskId)
   bgEndForTask(rt.taskId)
   if (failed) {
@@ -918,6 +1087,8 @@ function dropPending(rt: Runtime, reason: LostPerm['reason'], deny: string) {
   for (const [id, p] of rt.pending) {
     const t = permTexts(p.info.toolName, p.info.input ?? {})
     items.push({ title: t.title, detail: t.detail.slice(0, 200) })
+    p.cleanup?.()
+    rt.queryGuard.cancel(p.info.toolUseId ?? '')
     p.resolve({ behavior: 'deny', message: deny })
     emit('perm:resolved', { taskId: rt.taskId, requestId: id })
   }
@@ -1025,6 +1196,7 @@ function trackBackground(rt: Runtime, msg: any) {
 }
 
 function onMessage(rt: Runtime, msg: any) {
+  if (rt.retired || runtimes.get(rt.taskId) !== rt) return
   emit('task:event', { taskId: rt.taskId, msg })
   try {
     trackBackground(rt, msg)
@@ -1038,7 +1210,7 @@ function onMessage(rt: Runtime, msg: any) {
       rt.commands = cmds
       lastCommands = cmds
     }
-    emit('task:init', { taskId: rt.taskId, model: msg.model, tools: msg.tools, permissionMode: msg.permissionMode, commands: cmds, mcp: msg.mcp_servers })
+    emit('task:init', { taskId: rt.taskId, model: msg.model, tools: msg.tools, permissionMode: rt.mode === 'queryConfirm' ? rt.mode : msg.permissionMode, commands: cmds, mcp: msg.mcp_servers })
     oplog('system', 'session.init', { taskId: rt.taskId, cwd: rt.cwd, detail: `model=${msg.model}` })
     // 真实会话加载了全部设置：用它的模型列表校正下拉框（不产生 API 请求）
     rt.q
@@ -1058,6 +1230,11 @@ function onMessage(rt: Runtime, msg: any) {
   }
 
   if (msg.type === 'result') {
+    // 已发出但没有走到 PostToolUse 的拒绝/挂起动作不能跨轮保留许可。
+    if (rt.mode === 'queryConfirm') {
+      rt.queryGuard.finishTurn()
+      if (rt.pending.size) dropPending(rt, 'ended', '这一轮已结束，未处理的确认已取消。')
+    }
     void collectTurnOutputs(rt)
     const rawText = Array.isArray(msg.errors) ? msg.errors.join('; ') : typeof msg.result === 'string' ? msg.result : ''
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)
@@ -1091,8 +1268,11 @@ export function closeRuntime(taskId: string) {
     return
   }
   try {
+    rt.queryGuard.close()
+    rt.retired = true
     rt.input.close()
     rt.q.close()
+    if (runtimes.get(taskId) === rt) runtimes.delete(taskId)
   } catch {
     /* ignore */
   }
@@ -1186,7 +1366,10 @@ export async function setTaskMemory(id: string, mode: MemoryMode): Promise<{ ok:
 export function shutdownAll() {
   for (const rt of runtimes.values()) {
     try {
+      rt.retired = true
+      rt.queryGuard.close()
       dropPending(rt, 'quit', '应用退出')
+      rt.input.close()
       rt.abort.abort()
       rt.q.close()
     } catch {
@@ -1211,12 +1394,26 @@ export function reloadProjectNote(dir: string): number {
 }
 
 // ---------- 审批 ----------
-function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>, o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string; toolUseID: string; requestId?: string; suppressAlwaysAllowRule?: boolean; forced?: boolean }): Promise<any> {
+function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>, o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string; toolUseID: string; requestId?: string; suppressAlwaysAllowRule?: boolean; forced?: boolean; queryLocal?: boolean; agentID?: string }): Promise<any> {
+  if (!runtimeActive(rt) || o.signal?.aborted) return Promise.resolve(queryDeny('任务或请求已取消，未执行。'))
+  const strict = rt.mode === 'queryConfirm'
+  if (strict) {
+    const denied = queryMemoryDenied(rt, toolName, input) || queryConfigDenied(rt, toolName, input)
+    if (denied || queryUnsupported(toolName) || o.agentID) return Promise.resolve(queryDeny(denied || '此权限档不支持任意委派或权限变更。'))
+    if (!o.queryLocal && toolName !== 'AskUserQuestion') {
+      if (rt.queryGuard.has(o.toolUseID, toolName, input)) return rt.queryGuard.sdk(o.toolUseID, toolName, input)
+      const classification = classifyQueryTool(toolName, input, { cwd: rt.cwd, attached: rt.attached, extraDir: rt.extraDir })
+      if (classification !== 'read' || o.forced) return Promise.resolve(queryDeny('没有本次动作的有效执行前许可，未执行；请重新发起。'))
+      // 即使本地分类为 read，SDK 到了 ask 路径说明现有规则/范围需要确认，
+      // 不可用 queryConfirm 的客户端 allow 覆盖它。
+    }
+  }
   const pick = ATTACH_READ_TOOLS[toolName]
-  if (pick && !o.forced && isAttachedPath(rt, pick(input ?? {}))) {
+  if (!strict && pick && !o.forced && isAttachedPath(rt, pick(input ?? {}))) {
     oplog('system', 'permission.auto', { taskId: rt.taskId, cwd: rt.cwd, detail: `${toolName} ${summarizeToolInput(toolName, input)}（用户附上的文件）` })
     return Promise.resolve({ behavior: 'allow', updatedInput: input })
   }
+  if (o.requestId && rt.pending.has(o.requestId)) return Promise.resolve(queryDeny('该请求已经在等待处理，不接受重复请求。'))
   return new Promise((resolve) => {
     const requestId = o.requestId ?? randomUUID()
     const info: PermissionRequestInfo = {
@@ -1224,10 +1421,11 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
       taskId: rt.taskId,
       toolName,
       toolUseId: o.toolUseID,
-      input,
+      input: structuredClone(input),
       decisionReason: o.decisionReason,
       blockedPath: o.blockedPath,
-      canAlwaysAllow: !!o.suggestions?.length && !o.suppressAlwaysAllowRule,
+      canAlwaysAllow: !strict && !!o.suggestions?.length && !o.suppressAlwaysAllowRule,
+      ...(strict ? { queryConfirm: true } : {}),
       createdAt: Date.now()
     }
     if (toolName === 'ExitPlanMode' && !String(input.plan ?? '').trim() && typeof input.planFilePath === 'string') {
@@ -1237,16 +1435,25 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
         /* 计划文件不可读，交给渲染进程从时间线兜底 */
       }
     }
-    const pend: PendingPerm = { info, suggestions: o.suggestions, resolve }
+    const pend: PendingPerm = { info, suggestions: strict ? undefined : o.suggestions, resolve, signal: o.signal, ...(strict ? { expires: info.createdAt + QUERY_APPROVAL_MS } : {}) }
     rt.pending.set(requestId, pend)
-    o.signal?.addEventListener('abort', () => {
+    let timer: NodeJS.Timeout | undefined
+    const cancel = (message = '已取消') => {
       if (rt.pending.delete(requestId)) {
+        pend.cleanup?.()
+        rt.queryGuard.cancel(o.toolUseID)
         emit('perm:resolved', { taskId: rt.taskId, requestId })
-        resolveForTask(rt.taskId, ['approval', 'question'], requestId, '这项请求已被取消')
+        resolveForTask(rt.taskId, ['approval', 'question'], requestId, message)
         if (rt.pending.size === 0 && rt.state === 'waiting') setState(rt, 'running')
-        resolve({ behavior: 'deny', message: '已取消' })
+        resolve({ behavior: 'deny', message })
       }
-    })
+    }
+    const abortRequest = () => cancel('这项请求已被取消')
+    o.signal?.addEventListener('abort', abortRequest, { once: true })
+    rt.abort.signal.addEventListener('abort', abortRequest, { once: true })
+    if (strict) timer = setTimeout(() => cancel('确认已过期，未执行；请重新发起。'), QUERY_APPROVAL_MS)
+    pend.cleanup = () => { if (timer) clearTimeout(timer); o.signal?.removeEventListener('abort', abortRequest); rt.abort.signal.removeEventListener('abort', abortRequest) }
+    if (o.signal?.aborted || rt.abort.signal.aborted) { cancel(); return }
     setState(rt, 'waiting')
     emit('perm:request', info)
     const kind = toolName === 'AskUserQuestion' ? 'question' : 'approval'
@@ -1261,18 +1468,29 @@ export function respondPermission(requestId: string, d: PermissionDecision) {
     const p = rt.pending.get(requestId)
     if (!p) continue
     rt.pending.delete(requestId)
+    p.cleanup?.()
     const { info } = p
+    if (info.queryConfirm && d.behavior === 'allow') {
+      const raw = d as Record<string, any>
+      const unchangedQuestion = info.toolName === 'AskUserQuestion' && d.updatedInput && querySignature('question', { ...d.updatedInput, answers: undefined }) === querySignature('question', { ...info.input, answers: undefined }) && d.updatedInput.answers && typeof d.updatedInput.answers === 'object' && !Array.isArray(d.updatedInput.answers) && Object.values(d.updatedInput.answers).every((v) => typeof v === 'string')
+      if (!runtimeActive(rt) || p.signal?.aborted || !p.expires || p.expires <= Date.now() || raw.always || raw.allowAlways || raw.switchMode || (d.updatedInput !== undefined && !unchangedQuestion)) {
+        d = { behavior: 'deny', message: '本次许可已失效，或包含不支持的始终允许、权限切换或更改原请求内容，操作未执行。' }
+      }
+    }
     if (d.behavior === 'allow') {
       const updatedPermissions: PermissionUpdate[] = []
-      if (d.always && p.suggestions?.length) for (const s of p.suggestions) updatedPermissions.push({ ...(s as any), destination: 'session' })
-      if (d.switchMode) updatedPermissions.push({ type: 'setMode', mode: d.switchMode as any, destination: 'session' })
+      if (!info.queryConfirm && d.always && p.suggestions?.length) for (const s of p.suggestions) updatedPermissions.push({ ...(s as any), destination: 'session' })
+      // 新自定义模式不能作为 SDK setMode update 发送；从旧卡片也不能偷偷切入。
+      if (!info.queryConfirm && d.switchMode && d.switchMode !== 'queryConfirm') updatedPermissions.push({ type: 'setMode', mode: d.switchMode as any, destination: 'session' })
       p.resolve({ behavior: 'allow', updatedInput: d.updatedInput ?? info.input, ...(updatedPermissions.length ? { updatedPermissions } : {}) })
-      if (d.switchMode) {
+      if (!info.queryConfirm && d.switchMode && d.switchMode !== 'queryConfirm') {
+        rt.mode = d.switchMode
         upsertTaskMeta(rt.taskId, { permissionMode: d.switchMode })
         emit('tasks:changed', null)
       }
       oplog('user', d.always ? 'permission.allow_always' : 'permission.allow', { taskId: rt.taskId, cwd: rt.cwd, detail: `${info.toolName} ${summarizeToolInput(info.toolName, info.input)}` })
     } else {
+      rt.queryGuard.cancel(info.toolUseId ?? '')
       p.resolve({ behavior: 'deny', message: d.message || '用户拒绝了这次操作，请换一种方式或先询问用户。' })
       oplog('user', 'permission.deny', { taskId: rt.taskId, cwd: rt.cwd, detail: `${info.toolName} ${summarizeToolInput(info.toolName, info.input)}${d.message ? ' · ' + d.message : ''}` })
     }
@@ -1296,7 +1514,9 @@ export async function interrupt(taskId: string) {
   const rt = runtimes.get(taskId)
   if (!rt) return
   rt.interrupted = true
+  rt.queryGuard.close()
   for (const [id, p] of rt.pending) {
+    p.cleanup?.()
     p.resolve({ behavior: 'deny', message: '用户中断了任务', interrupt: true })
     emit('perm:resolved', { taskId, requestId: id })
   }
@@ -1308,14 +1528,38 @@ export async function interrupt(taskId: string) {
   } catch (e) {
     console.warn('[engine] interrupt 失败', e)
   }
+  if (rt.mode === 'queryConfirm') {
+    // 停止后的旧 hooks/挂起 MCP 不能被下一条用户消息重新激活。
+    retireRuntime(rt, '用户中断了任务，本轮许可已取消。')
+  }
   setState(rt, 'idle')
 }
 
 export async function setPermissionMode(taskId: string, mode: PermissionMode) {
-  const prev = getTaskMeta(taskId)?.permissionMode
-  upsertTaskMeta(taskId, { permissionMode: mode })
+  if (!['default', 'queryConfirm', 'acceptEdits', 'plan', 'bypassPermissions'].includes(mode)) throw new Error('无效的权限模式。')
+  if (modeSwitching.has(taskId)) throw new Error('权限模式正在切换，请稍后重试。')
   const rt = runtimes.get(taskId)
-  if (rt) await rt.q.setPermissionMode(mode as any)
+  const prev = rt?.mode ?? getTaskMeta(taskId)?.permissionMode ?? getSettings().defaultPermissionMode
+  if (prev === mode) return
+  if (prev === 'queryConfirm' || mode === 'queryConfirm') {
+    const busy = () => !!bgRunningFor(taskId) || listServices().some((s) => s.taskId === taskId && ['starting', 'running', 'stopping'].includes(s.run.status)) || (!!rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size > 0 || rt.serviceActions > 0))
+    if (busy()) throw new Error('任务正在运行、等待确认或有后台动作，不能安全切换「查询自动允许，修改前确认」。请先停止任务和后台动作，再切换；已开始的操作不能撤回。')
+    modeSwitching.add(taskId)
+    try {
+      if (mode === 'queryConfirm' && rt) await assertQuerySettings(await loadSdk(), rt.cwd, rt.env)
+      if (busy()) throw new Error('任务已开始执行，权限模式未切换。请先停止任务再试。')
+      if (rt) retireRuntime(rt, '权限模式改变，旧许可已取消。')
+      upsertTaskMeta(taskId, { permissionMode: mode })
+      emit('task:state', { taskId, state: 'idle', pendingCount: 0 })
+    } finally { modeSwitching.delete(taskId) }
+  } else {
+    // SDK 原有四模式仍使用 SDK 原生切换；保存实际成功后的模式。
+    const reply = rt ? await rt.q.setPermissionMode(mode) : undefined
+    const effective = reply?.mode ?? mode
+    if (!['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(effective)) throw new Error('Claude Code 返回了此客户端不支持的权限模式，请停止后重新开启任务。')
+    if (rt) rt.mode = effective as PermissionMode
+    upsertTaskMeta(taskId, { permissionMode: effective as PermissionMode })
+  }
   oplog('user', 'task.mode', { taskId, detail: `${prev ?? '?'} → ${mode}` })
   emit('tasks:changed', null)
 }
@@ -1353,12 +1597,7 @@ export function patchTask(taskId: string, p: Partial<Pick<TaskMeta, 'pinned' | '
 export async function deleteTask(taskId: string) {
   const rt = runtimes.get(taskId)
   if (rt) {
-    rt.abort.abort()
-    try {
-      rt.q.close()
-    } catch {
-      /* ignore */
-    }
+    retireRuntime(rt, '任务已删除，未处理许可已取消。')
   }
   try {
     const sdk = await loadSdk()

@@ -336,7 +336,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
             items={modeItems}
             width={250}
             onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
-            render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{c?.label}</>}
+            render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{mode === 'queryConfirm' ? '查询放行，变更确认' : c?.label}</>}
           />
           <ModelSelect up value={model} onChange={onModel} cwd={cwd} />
         </div>
