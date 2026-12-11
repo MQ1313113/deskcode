@@ -28,6 +28,7 @@ import type { FileAttachment } from '@shared/attachments'
 import { FALLBACK_MODELS } from '@shared/models'
 import { effortLevelsFor, effortModelFor, type TaskEffort } from '@shared/effort'
 import { api, errMsg, type AppInfo, type SettingsPatch } from './api'
+import { normalizePermissionMode } from '@shared/permissions'
 import { STATUS_LABEL, projectKey, type BgTaskView, type ServiceView } from '@shared/services'
 import { beep, baseName } from './utils'
 
@@ -114,7 +115,7 @@ interface State {
   draft: { cwd: string; mode: PermissionMode; model: string; effort?: TaskEffort; dir?: DirMode; memory?: MemoryMode }
   rightOpen: boolean
   rightTab: RightTab
-  trustPrompt: { cwd: string; onOk: () => void } | null
+  trustPrompt: { cwd: string; onOk: () => void; onCancel?: () => void } | null
   toastMsg: string | null
   commands: SlashCommandInfo[]
 
@@ -173,8 +174,8 @@ interface State {
   openTask(id: string): Promise<void>
   openNew(cwd?: string): void
   setView(v: View): void
-  startTask(p: StartParams): Promise<void>
-  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[]): Promise<void>
+  startTask(p: StartParams): Promise<boolean>
+  sendMessage(text: string, images: (ImageAttachment & { preview?: string })[], files?: FileAttachment[]): Promise<boolean>
   loadModels(cwd?: string, force?: boolean): Promise<void>
   interrupt(): Promise<void>
   respondPerm(requestId: string, d: PermissionDecision): Promise<void>
@@ -219,6 +220,12 @@ const FALLBACK_LIST: ModelList = { models: FALLBACK_MODELS, source: 'fallback', 
 // 仅成功删除后记住 id，防止删除之前发出的列表回包 / 旧事件把消息带回来。
 const removedNotifIds = new Set<string>()
 const removingNotifs = new Map<string, Promise<boolean>>()
+const respondingPerms = new Set<string>()
+
+async function ensureTrusted(cwd: string): Promise<boolean> {
+  if (await api.projects.isTrusted(cwd)) return true
+  return new Promise((resolve) => useStore.setState({ trustPrompt: { cwd, onOk: () => resolve(true), onCancel: () => resolve(false) } }))
+}
 
 function builderFor(id: string): TimelineBuilder {
   let b = builders.get(id)
@@ -311,6 +318,7 @@ export const useStore = create<State>((set, get) => ({
     inited = true
     const [app, settings] = await Promise.all([api.app.info(), api.settings.get()])
     document.documentElement.dataset.platform = app.platform
+    settings.defaultPermissionMode = normalizePermissionMode(settings.defaultPermissionMode)
     set({ app, settings, draft: { cwd: '', mode: settings.defaultPermissionMode, model: settings.defaultModel } })
 
     // ---- 事件接线 ----
@@ -448,7 +456,7 @@ export const useStore = create<State>((set, get) => ({
 
   async refreshTasks() {
     const tasks = await api.tasks.list()
-    set({ tasks })
+    set({ tasks: tasks.map((t) => ({ ...t, permissionMode: normalizePermissionMode(t.permissionMode) })) })
   },
 
   async refreshProjects() {
@@ -576,7 +584,7 @@ export const useStore = create<State>((set, get) => ({
   openNew(cwd) {
     void api.ui.setActiveTask(null)
     // 目录沿用上次；权限模式 / 模型每次回到默认值，避免「完全放行」之类的高风险选择被带到下一个任务
-    set((s) => ({ view: 'new', activeId: null, draft: { cwd: cwd ?? s.draft.cwd, mode: s.settings.defaultPermissionMode, model: s.settings.defaultModel } }))
+    set((s) => ({ view: 'new', activeId: null, draft: { cwd: cwd ?? s.draft.cwd, mode: normalizePermissionMode(s.settings.defaultPermissionMode), model: s.settings.defaultModel } }))
   },
 
   setView(v) {
@@ -585,76 +593,69 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async startTask(p) {
-    if (!p.cwd) return get().toast('请先选择工作目录')
-    if (!(await api.projects.isTrusted(p.cwd))) {
-      set({ trustPrompt: { cwd: p.cwd, onOk: () => void get().startTask(p) } })
-      return
-    }
+    if (!p.cwd) return get().toast('请先选择工作目录'), false
+    if (!(await ensureTrusted(p.cwd))) return false
     const id = crypto.randomUUID()
+    const mode = normalizePermissionMode(p.mode)
+    // IPC 返回之前 SDK 已可能发出事件；预先登记构建器，但成功前不跳转或清空输入。
     const b = new TimelineBuilder()
     b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
     builders.set(id, b)
+    let r: Awaited<ReturnType<typeof api.tasks.create>>
+    try {
+      r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: mode, model: p.model, effort: p.effort || '', setup: p.setup })
+    } catch (error) {
+      builders.delete(id)
+      get().toast(`未能创建任务：${errMsg(error)}`)
+      return false
+    }
+    if (!r.ok) {
+      builders.delete(id)
+      get().toast(r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
+      return false
+    }
     loaded.add(id)
     scheduleFlush(id)
-    const now = Date.now()
-    const item: TaskListItem = {
-      id,
-      cwd: p.cwd,
-      group: p.cwd,
-      home: p.cwd,
-      title: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || p.files.filter((f) => !f.inline).map((f) => f.name).slice(0, 3).join('、').slice(0, 60) || (p.images.length ? '图片任务' : '新任务'),
-      pinned: false,
-      archived: false,
-      createdAt: now,
-      updatedAt: now,
-      permissionMode: p.mode,
-      model: p.model,
-      effort: p.effort || '',
-      source: 'desk',
-      unread: false,
-      state: 'running',
-      pendingCount: 0
-    }
-    set((s) => ({ tasks: [item, ...s.tasks], view: 'task', activeId: id }))
+    const item = { ...r.task, permissionMode: normalizePermissionMode(r.task.permissionMode) }
+    set((s) => ({ tasks: [item, ...s.tasks.filter((t) => t.id !== id)], view: 'task', activeId: id }))
     void api.ui.setActiveTask(id)
-    void get().refreshGit(p.cwd)
-    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, effort: p.effort || '', setup: p.setup })
-    if (r.ok && r.warning) {
+    void get().refreshGit(item.cwd)
+    if (r.warning) {
       b.addNotice('warn', r.warning)
       scheduleFlush(id)
       get().toast(r.warning)
     }
-    if (!r.ok) {
-      b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
-      scheduleFlush(id)
-      patchTask(id, { state: 'error' })
-    }
     void get().refreshTasks()
     void get().refreshProjects()
+    return true
   },
 
   async sendMessage(text, images, files = []) {
     const id = get().activeId
-    if (!id) return
-    if (get().taskSettingsBusy[id]) return get().toast('正在保存本任务设置，请稍候再发送')
+    if (!id) return false
+    if (get().taskSettingsBusy[id]) return get().toast('正在保存本任务设置，请稍候再发送'), false
     const t = get().tasks.find((x) => x.id === id)
-    if (!t) return
+    if (!t) return false
     // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续
     const dir = await api.tasks.runDir(id).catch(() => t.cwd)
-    if (dir && !(await api.projects.isTrusted(dir))) {
-      set({ trustPrompt: { cwd: dir, onOk: () => void get().sendMessage(text, images, files) } })
-      return
-    }
+    if (dir && !(await ensureTrusted(dir))) return false
     const b = builderFor(id)
+    const insertionAt = b.items.length
+    let r: Awaited<ReturnType<typeof api.tasks.send>>
+    try {
+      r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
+    } catch (error) {
+      get().toast(`未能发送消息：${errMsg(error)}`)
+      return false
+    }
+    if (!r.ok) return get().toast(r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败')), false
+    const preceding = b.items
     b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
+    // 真实 SDK 在 IPC 回包前可能已开始输出，用户消息仍须排在该轮输出之前。
+    b.items = [...preceding.slice(0, insertionAt), b.items[b.items.length - 1], ...preceding.slice(insertionAt)]
     scheduleFlush(id)
     patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
-    const r = await api.tasks.send(id, text, images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files)
-    if (!r.ok) {
-      b.addNotice('error', r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败'))
-      scheduleFlush(id)
-      patchTask(id, { state: 'error' })
-    }
+    return true
   },
 
   async loadModels(cwd, force) {
@@ -685,12 +686,16 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async respondPerm(requestId, d) {
+    if (respondingPerms.has(requestId)) return
+    respondingPerms.add(requestId)
     try {
       // 主进程成功后还会广播 perm:resolved。请求出错时不要先藏起卡片。
       if (await api.perm.respond(requestId, d)) set((s) => ({ perms: s.perms.filter((x) => x.requestId !== requestId) }))
       else get().toast('这次确认未生效。请查看当前待处理项。')
     } catch {
       get().toast('未能提交这次确认，请重试。')
+    } finally {
+      respondingPerms.delete(requestId)
     }
   },
 
@@ -698,7 +703,7 @@ export const useStore = create<State>((set, get) => ({
     const id = get().activeId
     if (!id) return
     try {
-      await api.tasks.setMode(id, mode)
+      await api.tasks.setMode(id, normalizePermissionMode(mode))
       // 权限由主进程决定，以实际保存的模式为准，避免界面先显示已受保护。
       await get().refreshTasks()
     } catch (err) {
@@ -745,7 +750,7 @@ export const useStore = create<State>((set, get) => ({
 
   async saveSettings(p) {
     const settings = await api.settings.set(p)
-    set({ settings })
+    set({ settings: { ...settings, defaultPermissionMode: normalizePermissionMode(settings.defaultPermissionMode) } })
     if (['proxy', 'apiBaseUrl', 'extraEnv', 'claudePath', 'apiKeyPlain'].some((key) => key in p)) {
       modelRequests.clear()
       set({ models: FALLBACK_LIST, modelsByCwd: {} })
@@ -813,7 +818,7 @@ export const useStore = create<State>((set, get) => ({
         get().toast('新项目或模型未确认支持原推理强度，已恢复默认')
       }
     }
-    set((s) => ({ draft: { ...s.draft, ...(changedCwd ? { dir: undefined, memory: undefined } : {}), ...p, effort } }))
+    set((s) => ({ draft: { ...s.draft, ...(changedCwd ? { dir: undefined, memory: undefined } : {}), ...p, ...(p.mode !== undefined ? { mode: normalizePermissionMode(p.mode) } : {}), effort } }))
     if (changedCwd) void get().loadModels(p.cwd)
   },
 

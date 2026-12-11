@@ -14,7 +14,7 @@ const seedApproval = {
     if (id.replaceAll('\\', '/') !== resolve(repo, 'src/main/engine.ts').replaceAll('\\', '/')) return
     return code + `\nexport function __inboxSeedApproval(taskId, kind = 'approval') {
       const abort = new AbortController()
-      const rt = { taskId, cwd: process.env.DC_INBOX_ROOT, mode: 'default', queryGuard: new QueryGuardRuntime(), serviceActions: 0, state: 'idle', pending: new Map(), attached: new Map(), abort, q: { close() {} }, input: { close() {} }, bgCmds: new Map(), toolIds: new Map(), env: {}, stderrTail: [], commands: [], turnFiles: new Set() }
+      const rt = { taskId, cwd: process.env.DC_INBOX_ROOT, mode: 'default', serviceActions: 0, state: 'idle', pending: new Map(), attached: new Map(), abort, q: { close() {} }, input: { close() {} }, bgCmds: new Map(), toolIds: new Map(), env: {}, stderrTail: [], commands: [], turnFiles: new Set() }
       runtimes.set(taskId, rt)
       let settled = false
       let outcome = null

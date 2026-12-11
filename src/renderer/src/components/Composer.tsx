@@ -33,7 +33,7 @@ interface Props {
   big?: boolean
   placeholder?: string
   autoFocus?: boolean
-  onSend: (text: string, images: Img[], files: FileAttachment[]) => void
+  onSend: (text: string, images: Img[], files: FileAttachment[]) => Promise<boolean>
   onStop?: () => void
 }
 
@@ -47,6 +47,8 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
   const [sel, setSel] = useState(0)
   const [bypassAsk, setBypassAsk] = useState(false)
   const [drag, setDrag] = useState(false)
+  const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
   const ta = useRef<HTMLTextAreaElement>(null)
   const root = useRef<HTMLDivElement>(null)
   const [narrow, setNarrow] = useState<0 | 1 | 2>(0) // 1：放不下快捷键提示；2：模型名也要缩短
@@ -206,15 +208,26 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
   }
 
   const canSend = !!(text.trim() || images.length || files.length)
-  const send = () => {
-    if (!canSend || settingsBusy) return
+  const send = async () => {
+    if (!canSend || settingsBusy || sendingRef.current) return
+    sendingRef.current = true
+    setSending(true)
+    const submitted = { text, images, files }
     const out: FileAttachment[] = [...files.map(({ kind: _k, ...f }) => f), ...images.filter((i) => i.path).map((i) => ({ path: i.path!, name: i.name || baseNameOf(i.path!), inline: true }))]
-    onSend(text.trim(), images, out)
-    setText('')
-    setImages([])
-    setFiles([])
-    setMention(null)
-    drafts.delete(draftKey)
+    try {
+      if (!(await onSend(text.trim(), images, out))) return
+      // 只清除已成功提交的内容；等待回包时新输入的内容不能一起消失。
+      if (latest.current.text === submitted.text) latest.current.text = '', setText('')
+      if (latest.current.images === submitted.images) latest.current.images = [], setImages([])
+      if (latest.current.files === submitted.files) latest.current.files = [], setFiles([])
+      setMention(null)
+      drafts.set(draftKey, latest.current)
+    } catch {
+      toast('未能发送消息，请重试。')
+    } finally {
+      sendingRef.current = false
+      setSending(false)
+    }
   }
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -342,7 +355,7 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
             items={modeItems}
             width={250}
             onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
-            render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{mode === 'queryConfirm' ? '查询放行，变更确认' : c?.label}</>}
+            render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{c?.label}</>}
           />
           <ModelSelect up value={model} onChange={onModel} cwd={cwd} disabled={settingsBusy} />
           <EffortSelect value={effort} model={model} cwd={cwd} onChange={onEffort} busy={settingsBusy} />
@@ -354,7 +367,7 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button className="send" disabled={!canSend || settingsBusy} onClick={send} data-tip={settingsBusy ? '正在保存任务设置，请稍候再发送' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
+            <button className="send" disabled={!canSend || settingsBusy || sending} onClick={() => void send()} data-tip={sending ? '正在提交消息，请稍候' : settingsBusy ? '正在保存任务设置，请稍候再发送' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
               <ArrowUp size={17} />
             </button>
           )}

@@ -237,7 +237,7 @@ export function TaskView() {
               autoFocus
               onMode={(m) => void setMode(m)}
               onModel={(m) => void setModel(m, task.id)}
-              onSend={(text, images) => void send(text, images)}
+              onSend={(text, images, files) => send(text, images, files)}
               onStop={() => void interrupt()}
               placeholder={running ? 'Claude 正在工作，你可以继续补充要求…' : '继续对话…  @ 引用文件，/ 使用命令'}
             />

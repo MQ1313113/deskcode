@@ -116,7 +116,31 @@ export function Sidebar() {
   const checkEnv = useStore((s) => s.checkEnv)
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  // 普通视图只记住本次打开后手动展开的项目；刷新任务不会改变它们，新出现的项目也默认收起。
+  const [openedProjects, setOpenedProjects] = useState<Set<string>>(() => new Set())
+  const [closedResults, setClosedResults] = useState<Set<string>>(() => new Set())
+  const filtering = filter !== 'all' || q.trim() !== ''
+  const isProjectOpen = (cwd: string) => filtering ? !closedResults.has(cwd) : openedProjects.has(cwd)
+  const changeProjectOpen = (cwd: string, action: 'toggle' | 'open') => {
+    // 查找结果默认展开，手动收起仅影响当前结果，不污染返回「全部」后的项目列表。
+    const update = filtering ? setClosedResults : setOpenedProjects
+    update((prev) => {
+      const include = action === 'toggle' ? !prev.has(cwd) : !filtering
+      if (prev.has(cwd) === include) return prev
+      const next = new Set(prev)
+      if (include) next.add(cwd)
+      else next.delete(cwd)
+      return next
+    })
+  }
+  const changeQuery = (next: string) => {
+    if (next.trim().toLowerCase() !== q.trim().toLowerCase()) setClosedResults(new Set())
+    setQ(next)
+  }
+  const changeFilter = (next: Filter) => {
+    if (next !== filter) setClosedResults(new Set())
+    setFilter(next)
+  }
   const [more, setMore] = useState<Record<string, boolean>>({})
   const [showArchived, setShowArchived] = useState(false)
   const [menu, setMenu] = useState<{ x: number; y: number; ts: TaskListItem[]; move?: boolean } | null>(null)
@@ -174,7 +198,7 @@ export function Sidebar() {
   const moveTo = async (ts: TaskListItem[], group: string) => {
     const list = ts.filter((t) => t.group !== group)
     if (!list.length) return
-    setCollapsed((c) => ({ ...c, [group]: false }))
+    changeProjectOpen(group, 'open')
     const n = await moveTasksTo(list.map((t) => t.id), group)
     if (!n) return
     clearSel()
@@ -271,7 +295,7 @@ export function Sidebar() {
   // 侧栏里看得见的任务（按显示顺序）：Shift 选一段时用
   const shown: string[] = []
   for (const t of pinned) shown.push(t.id)
-  for (const g of groups) if (!collapsed[g.cwd]) for (const t of g.list.slice(0, more[g.cwd] ? 999 : 8)) shown.push(t.id)
+  for (const g of groups) if (isProjectOpen(g.cwd)) for (const t of g.list.slice(0, more[g.cwd] ? 999 : 8)) shown.push(t.id)
   if (showArchived) for (const t of archived) shown.push(t.id)
 
   const clickRow = (e: React.MouseEvent | React.KeyboardEvent, t: TaskListItem) => {
@@ -540,11 +564,11 @@ export function Sidebar() {
             placeholder="搜索任务、对话内容…"
             aria-label="筛选任务，按 Enter 搜索全部对话历史"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => changeQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return
               if (e.key === 'Enter') (e.preventDefault(), useStore.getState().openSearch(q.trim()))
-              else if (e.key === 'Escape') setQ('')
+              else if (e.key === 'Escape') changeQuery('')
             }}
           />
           <button className="kbd" data-tip={`搜索全部任务与对话历史（${modKey()}K）`} aria-label="打开全局历史搜索" onClick={() => useStore.getState().openSearch(q.trim())}>{modKey()}K</button>
@@ -575,9 +599,9 @@ export function Sidebar() {
           </div>
         ) : (
           <div className="filters">
-            <button className={cx(filter === 'all' && 'on')} aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部</button>
-            <button className={cx(filter === 'active' && 'on')} aria-pressed={filter === 'active'} data-tip="只看正在运行或等待确认的未归档任务" onClick={() => setFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
-            <button className={cx(filter === 'todo' && 'on')} aria-pressed={filter === 'todo'} data-tip="只看待确认、出错或有未读结果的未归档任务" onClick={() => setFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
+            <button className={cx(filter === 'all' && 'on')} aria-pressed={filter === 'all'} onClick={() => changeFilter('all')}>全部</button>
+            <button className={cx(filter === 'active' && 'on')} aria-pressed={filter === 'active'} data-tip="只看正在运行或等待确认的未归档任务" onClick={() => changeFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
+            <button className={cx(filter === 'todo' && 'on')} aria-pressed={filter === 'todo'} data-tip="只看待确认、出错或有未读结果的未归档任务" onClick={() => changeFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
           </div>
         )}
       </div>
@@ -604,7 +628,7 @@ export function Sidebar() {
           </div>
         )}
         {groups.map((g) => {
-          const isCol = collapsed[g.cwd]
+          const isCol = !isProjectOpen(g.cwd)
           const lim = more[g.cwd] ? 999 : 8
           const isRen = renamingProj === g.cwd
           const isPin = pinnedProj.has(g.cwd)
@@ -672,16 +696,16 @@ export function Sidebar() {
                   pdrag.current = null
                   setPdrop(null)
                 }}
-                onClick={() => !isRen && setCollapsed((c) => ({ ...c, [g.cwd]: !c[g.cwd] }))}
+                onClick={() => !isRen && changeProjectOpen(g.cwd, 'toggle')}
                 onKeyDown={(e) => {
                   if (isRen || e.target !== e.currentTarget || e.nativeEvent.isComposing) return
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    setCollapsed((c) => ({ ...c, [g.cwd]: !c[g.cwd] }))
+                    changeProjectOpen(g.cwd, 'toggle')
                   }
                 }}
                 onContextMenu={(e) => (e.preventDefault(), setPmenu({ x: e.clientX, y: e.clientY, cwd: g.cwd }))}
-                data-tip={isRen ? undefined : `${isCol ? '展开' : '收起'}项目任务；拖动可调整项目顺序`}
+                data-tip={isRen ? undefined : `${isCol ? '展开' : '收起'}此项目的任务列表；拖动可调整项目顺序`}
               >
                 {isCol ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 {isRen ? (

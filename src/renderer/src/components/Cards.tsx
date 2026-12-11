@@ -159,7 +159,7 @@ export function PermissionCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
       <div className="ask-head">
         <ShieldAlert size={16} />
         <b>Claude 想要{verb}</b>
-        <span className="ask-tag">{req.queryConfirm ? '仅限本次' : '需要你确认'}</span>
+        <span className="ask-tag">需要你确认</span>
       </div>
       <AskBody>
         <Preview req={req} cwd={cwd} />
@@ -192,7 +192,7 @@ export function PermissionCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
           <button className="btn primary" onClick={() => void respond(req.requestId, { behavior: 'allow' })}>
             <Check size={14} /> 允许一次
           </button>
-          {!req.queryConfirm && req.canAlwaysAllow && (
+          {req.canAlwaysAllow && (
             <button className="btn" data-tip="本会话内同类操作不再询问" onClick={() => void respond(req.requestId, { behavior: 'allow', always: true })}>
               本会话内始终允许
             </button>
@@ -222,7 +222,7 @@ export function ServiceAddCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
       <div className="ask-head">
         <Server size={16} />
         <b>{replaces ? 'Claude 想更新服务' : 'Claude 想添加服务'}</b>
-        <span className="ask-tag">{req.queryConfirm ? '仅限本次' : '需要你确认'}</span>
+        <span className="ask-tag">需要你确认</span>
       </div>
       <AskBody>
         <div className="svc-add-grid">
@@ -275,20 +275,12 @@ export function ServiceAddCard({ req, cwd }: { req: PermissionRequestInfo; cwd?:
         </div>
       ) : (
         <div className="ask-foot">
-          {req.queryConfirm ? (
-            <button className="btn primary" onClick={() => void respond(req.requestId, { behavior: 'allow' })}>
-              <Check size={13} /> 允许一次：{replaces ? '更新' : '添加'}{i.start === false ? '，不启动' : replaces ? '并启动或重启' : '并启动'}
-            </button>
-          ) : (
-            <>
-              <button className="btn primary" data-tip={replaces ? '替换服务配置并启动，运行中的会重启' : '保存服务配置并立即启动'} onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: true } })}>
-                <Play size={13} /> {replaces ? '更新并启动' : '添加并启动'}
-              </button>
-              <button className="btn" data-tip={replaces ? '只替换配置，不主动启动服务' : '保存服务配置，稍后可手动启动'} onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: false } })}>
-                {replaces ? '只更新，不启动' : '只添加，不启动'}
-              </button>
-            </>
-          )}
+          <button className="btn primary" data-tip={replaces ? '替换服务配置并启动，运行中的会重启' : '保存服务配置并立即启动'} onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: true } })}>
+            <Play size={13} /> {replaces ? '更新并启动' : '添加并启动'}
+          </button>
+          <button className="btn" data-tip={replaces ? '只替换配置，不主动启动服务' : '保存服务配置，稍后可手动启动'} onClick={() => void respond(req.requestId, { behavior: 'allow', updatedInput: { ...i, start: false } })}>
+            {replaces ? '只更新，不启动' : '只添加，不启动'}
+          </button>
           <button className="btn ghost" onClick={() => setDenying(true)}>
             拒绝
           </button>
@@ -479,7 +471,7 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
   const n = perms.length
   // 只有“命令 / 文件操作”这类审批可以批量处理；提问和计划必须逐个回答
   // 添加服务需要选“添加并启动 / 只添加”，也不参与批量
-  const batchable = perms.filter((p) => !p.queryConfirm && p.toolName !== 'AskUserQuestion' && p.toolName !== 'ExitPlanMode' && p.toolName !== SVC_ADD)
+  const batchable = perms.filter((p) => p.toolName !== 'AskUserQuestion' && p.toolName !== 'ExitPlanMode' && p.toolName !== SVC_ADD)
   const [armed, setArmed] = useState(false)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [dir, setDir] = useState<'l' | 'r'>('r')
@@ -580,7 +572,7 @@ export function PendingCards({ taskId, cwd }: { taskId: string; cwd?: string }) 
           <div key={p.requestId} className={cx('stack-card', i === idx && 'active')} hidden={i !== idx}>
             {p.toolName === 'AskUserQuestion' ? (
               <QuestionCard req={p} />
-            ) : p.toolName === 'ExitPlanMode' && !p.queryConfirm ? (
+            ) : p.toolName === 'ExitPlanMode' ? (
               <PlanCard req={p} />
             ) : p.toolName === SVC_ADD ? (
               <ServiceAddCard req={p} cwd={cwd} />

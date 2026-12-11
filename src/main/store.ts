@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { DEFAULT_PREFS, DEFAULT_SETTINGS, type AppNotification, type OrganizeBatch, type OutputFile, type ProjectPrefs, type Settings, type TaskMeta } from '@shared/types'
 import { normalize } from '@shared/files'
+import { normalizePermissionMode } from '@shared/permissions'
 
 function dataDir(): string {
   const dir = join(app.getPath('userData'), 'data')
@@ -66,6 +67,7 @@ class JsonFile<T> {
 
 let settingsFile: JsonFile<Settings>
 let tasksFile: JsonFile<Record<string, TaskMeta>>
+let normalizedTasks: Record<string, TaskMeta> | undefined
 export interface MyProject {
   path: string
   addedAt: number
@@ -107,13 +109,38 @@ let outputsFile: JsonFile<Record<string, OutputFile[]>>
 export function initStore() {
   settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
+  normalizeStoredPermissions()
   projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [], prefs: {} })
   notifFile = new JsonFile<AppNotification[]>('notifications.json', [])
   organizeFile = new JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>('organize.json', { batches: [], dismissed: '' })
   outputsFile = new JsonFile<Record<string, OutputFile[]>>('outputs.json', {})
 }
 
+/** 只迁移权限字段，不扫描工作目录，也不触碰历史、通知、模型或其它任务元数据。 */
+function normalizeSettingsPermission() {
+  const mode = normalizePermissionMode(settingsFile.data.defaultPermissionMode)
+  if (settingsFile.data.defaultPermissionMode !== mode) {
+    settingsFile.data.defaultPermissionMode = mode
+    settingsFile.save()
+  }
+}
+function normalizeTaskPermission(meta: TaskMeta | undefined): boolean {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+  const permissionMode = normalizePermissionMode(meta.permissionMode)
+  if (meta.permissionMode === permissionMode) return false
+  meta.permissionMode = permissionMode
+  return true
+}
+function normalizeStoredPermissions() {
+  normalizeSettingsPermission()
+  let changed = false
+  for (const meta of Object.values(tasksFile.data)) if (normalizeTaskPermission(meta)) changed = true
+  normalizedTasks = tasksFile.data
+  if (changed) tasksFile.save()
+}
+
 export function flushStore() {
+  if (settingsFile && tasksFile) normalizeStoredPermissions()
   settingsFile?.save(true)
   tasksFile?.save(true)
   projectsFile?.save(true)
@@ -123,9 +150,13 @@ export function flushStore() {
 }
 
 // ---------- 设置 ----------
-export const getSettings = (): Settings => settingsFile.data
+export const getSettings = (): Settings => {
+  normalizeSettingsPermission()
+  return settingsFile.data
+}
 export function patchSettings(p: Partial<Settings>): Settings {
   settingsFile.data = { ...settingsFile.data, ...p }
+  settingsFile.data.defaultPermissionMode = normalizePermissionMode(settingsFile.data.defaultPermissionMode)
   settingsFile.save()
   return settingsFile.data
 }
@@ -151,12 +182,21 @@ export function decryptSecret(stored: string): string {
 }
 
 // ---------- 任务元数据 ----------
-export const allTaskMeta = () => tasksFile.data
-export const getTaskMeta = (id: string) => tasksFile.data[id]
+export const allTaskMeta = () => {
+  // JsonFile 当前仅初始化时加载；数据对象整体替换/将来重载时再执行整批迁移。
+  if (normalizedTasks !== tasksFile.data) normalizeStoredPermissions()
+  return tasksFile.data
+}
+export const getTaskMeta = (id: string) => {
+  const meta = allTaskMeta()[id]
+  if (normalizeTaskPermission(meta)) tasksFile.save()
+  return meta
+}
 export function upsertTaskMeta(id: string, p: Partial<TaskMeta>): TaskMeta {
   const prev = tasksFile.data[id]
   const base: TaskMeta = { id, cwd: '', title: '', pinned: false, archived: false, createdAt: Date.now(), updatedAt: Date.now(), permissionMode: 'default', model: '', source: 'terminal', unread: false }
   const next: TaskMeta = Object.assign(base, prev, p)
+  next.permissionMode = normalizePermissionMode(next.permissionMode)
   tasksFile.data[id] = next
   tasksFile.save()
   return next

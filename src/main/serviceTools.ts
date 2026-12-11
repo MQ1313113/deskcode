@@ -5,7 +5,6 @@
 import { z } from 'zod'
 import { addService, findService, getLogs, isServiceLive, listBgTasks, listServices, restartService, startService, stopService, updateService, waitSettled } from './services'
 import { STATUS_LABEL, parseEnvText, projectKey, readyFromToolInput, readyLabel, type ServiceView } from '@shared/services'
-import { querySignature } from './queryGuardRuntime'
 
 export const SERVICE_TOOL_NAMES = ['service_list', 'service_logs', 'service_add', 'service_start', 'service_stop', 'service_restart'] as const
 /** 不需要询问的只读工具 */
@@ -16,41 +15,18 @@ export interface ServiceToolCtx {
   cwd: () => string
   /** 整理前任务共用的旧文件夹（该文件夹里已有的服务整理后仍可见） */
   also?: () => string | undefined
-  strict?: () => boolean
   active?: () => boolean
   action?: (delta: number) => void
-  /** 严格模式在执行点消费同一 SDK 调用的许可，原模式不另询问。 */
-  authorize?: (toolName: string, input: Record<string, any>, signal?: AbortSignal) => Promise<{ behavior: 'allow' | 'deny'; message?: string }>
   /** 在界面上弹出确认卡片，等用户决定 */
-  confirm: (toolName: string, input: Record<string, any>, signal?: AbortSignal, originalInput?: Record<string, any>) => Promise<{ behavior: 'allow' | 'deny'; updatedInput?: Record<string, any>; message?: string }>
+  confirm: (toolName: string, input: Record<string, any>, signal?: AbortSignal) => Promise<{ behavior: 'allow' | 'deny'; updatedInput?: Record<string, any>; message?: string }>
 }
 
 const text = (t: string, isError = false) => ({ content: [{ type: 'text' as const, text: t }], ...(isError ? { isError: true } : {}) })
-
-/** 只读快照供卡片和执行点签名核对；不调用 start/update 等外部副作用。 */
-export function serviceApprovalInput(ctx: Pick<ServiceToolCtx, 'cwd' | 'also'>, tool: string, input: Record<string, any>): Record<string, any> {
-  if (!['mcp__deskcode__service_add', 'mcp__deskcode__service_start', 'mcp__deskcode__service_stop', 'mcp__deskcode__service_restart'].includes(tool)) return input
-  const adding = tool === 'mcp__deskcode__service_add'
-  const found = findService(ctx.cwd(), String(adding ? input.name ?? '' : input.service ?? ''), ctx.also?.())
-  const exact = found && (!adding || found.name.toLowerCase() === String(input.name ?? '').trim().toLowerCase()) ? found : undefined
-  const snapshot = exact ? { id: exact.id, name: exact.name, command: exact.command, cwd: exact.cwd, env: exact.env, ready: exact.ready, updatedAt: exact.updatedAt, project: exact.project } : null
-  return { ...input, ...(adding ? { start: input.start !== false, ...(exact ? { replaces: { id: exact.id, command: exact.command } } : {}) } : exact ? { command: exact.command, cwd: exact.cwd } : {}), serviceSnapshot: snapshot }
-}
 
 async function serviceAction(ctx: ServiceToolCtx, extra: any, run: () => Promise<ReturnType<typeof text>>): Promise<ReturnType<typeof text>> {
   if (extra?.signal?.aborted || ctx.active?.() === false) return text('Task/request cancelled; the service action did not run.', true)
   ctx.action?.(1)
   try { return await run() } finally { ctx.action?.(-1) }
-}
-
-async function authorize(ctx: ServiceToolCtx, tool: string, input: Record<string, any>, extra: any): Promise<string | undefined> {
-  if (extra?.signal?.aborted || ctx.active?.() === false) return 'Task/request cancelled; the service action did not run.'
-  if (!ctx.strict?.()) return undefined
-  if (!ctx.authorize) return 'No local one-time service authorization is available.'
-  const before = querySignature(tool, serviceApprovalInput(ctx, tool, input))
-  const d = await ctx.authorize(tool, input, extra?.signal)
-  if (before !== querySignature(tool, serviceApprovalInput(ctx, tool, input))) return 'The service definition changed after approval; please request this action again.'
-  return d.behavior !== 'allow' || extra?.signal?.aborted || ctx.active?.() === false ? d.message || 'The service action was not authorized.' : undefined
 }
 
 function tailOf(v: ServiceView, n: number, errorsOnly = false): string {
@@ -143,13 +119,10 @@ export function buildServiceTools(sdk: any, ctx: ServiceToolCtx) {
         const existing = findService(ctx.cwd(), String(a.name ?? ''), ctx.also?.())
         const exact = existing && existing.name.toLowerCase() === String(a.name ?? '').trim().toLowerCase() ? existing : undefined
         const ask: Record<string, any> = { ...a, start: a.start !== false, ...(exact ? { replaces: { id: exact.id, command: exact.command } } : {}) }
-        const before = querySignature('mcp__deskcode__service_add', serviceApprovalInput(ctx, 'mcp__deskcode__service_add', a))
-        const d = await ctx.confirm('mcp__deskcode__service_add', ask, extra?.signal, a)
+        const d = await ctx.confirm('mcp__deskcode__service_add', ask, extra?.signal)
         if (d.behavior !== 'allow') return text(`The user declined to add this service.${d.message ? ' Reason: ' + d.message : ''} Do not start it another way unless the user asks.`, true)
-        if (ctx.strict?.() && before !== querySignature('mcp__deskcode__service_add', serviceApprovalInput(ctx, 'mcp__deskcode__service_add', a))) return text('The service definition changed after approval; please request this action again.', true)
         if (extra?.signal?.aborted || ctx.active?.() === false) return text('Task/request cancelled; this service was not added or started.', true)
-        // queryConfirm 只执行模型所列动作，不接受 renderer 改命令/添加启动操作。
-        const i: Record<string, any> = ctx.strict?.() ? ask : { ...ask, ...(d.updatedInput ?? {}) }
+        const i: Record<string, any> = { ...ask, ...(d.updatedInput ?? {}) }
         const env = typeof i.env === 'string' ? parseEnvText(i.env) : i.env && typeof i.env === 'object' ? i.env : undefined
         const input = { name: String(i.name || '服务'), command: String(i.command || ''), cwd: String(i.cwd ?? ''), env, ready: readyFromToolInput(i) }
         let v: ServiceView
@@ -176,8 +149,6 @@ export function buildServiceTools(sdk: any, ctx: ServiceToolCtx) {
       'Start a service from the DeskCode Services panel (no-op if it is already running). Waits until it is ready (up to 60 s) and returns status and recent output.',
       { service: z.string().describe('Service name or id') },
       async (a: { service: string }, extra: any) => serviceAction(ctx, extra, async () => {
-        const denied = await authorize(ctx, 'mcp__deskcode__service_start', a, extra)
-        if (denied) return text(denied, true)
         const v = resolve(ctx, a.service)
         if (typeof v === 'string') return text(v, true)
         try {
@@ -194,8 +165,6 @@ export function buildServiceTools(sdk: any, ctx: ServiceToolCtx) {
       'Stop a running service in the DeskCode Services panel (its child processes are stopped too).',
       { service: z.string().describe('Service name or id') },
       async (a: { service: string }, extra: any) => serviceAction(ctx, extra, async () => {
-        const denied = await authorize(ctx, 'mcp__deskcode__service_stop', a, extra)
-        if (denied) return text(denied, true)
         const v = resolve(ctx, a.service)
         if (typeof v === 'string') return text(v, true)
         const after = (await stopService(v.id, 'agent', false, ctx.taskId)) ?? v
@@ -207,8 +176,6 @@ export function buildServiceTools(sdk: any, ctx: ServiceToolCtx) {
       'Restart a service in the DeskCode Services panel (stop, then start again) and return status and recent output.',
       { service: z.string().describe('Service name or id') },
       async (a: { service: string }, extra: any) => serviceAction(ctx, extra, async () => {
-        const denied = await authorize(ctx, 'mcp__deskcode__service_restart', a, extra)
-        if (denied) return text(denied, true)
         const v = resolve(ctx, a.service)
         if (typeof v === 'string') return text(v, true)
         try {

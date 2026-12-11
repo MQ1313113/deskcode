@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const { expandProjectForTask } = require('../helpers/sidebar.cjs')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 async function runSuite(win, reports, { fixture: f }) {
   const wc = win.webContents, tests = [], errors = [], geometries = []
@@ -62,6 +63,7 @@ async function runSuite(win, reports, { fixture: f }) {
   await test('已有任务鼠标保存与任务B隔离；切换任务不串草稿', async () => {
     await seed(); await choose('低'); assert.equal(f.tasks[0].effort, 'low'); assert.equal(f.tasks[1].effort, 'medium')
     await click('textarea'); await wc.insertText('A 未发送草稿')
+    await expandProjectForTask({ evaluate, click, taskId: 'b', storeKey: '__effortStore' })
     await click('.task-row[aria-label="任务：测试任务 b"]'); await until(async () => (await current()).id === 'b', 'task B')
     assert.equal(await evaluate(() => document.querySelector('textarea').value), '')
     await choose('最高（max）'); assert.equal(f.tasks.find((t) => t.id === 'b').effort, 'max')
@@ -77,6 +79,7 @@ async function runSuite(win, reports, { fixture: f }) {
   await test('保存中禁止发送；保存期间点击另一个任务不误改目标', async () => {
     await seed(); f.delay = 900; await click('textarea'); await wc.insertText('等待设置保存')
     await choose('高'); assert.equal(await evaluate(() => document.querySelector('.composer .send').disabled), true)
+    await expandProjectForTask({ evaluate, click, taskId: 'b', storeKey: '__effortStore' })
     await click('.task-row[aria-label="任务：测试任务 b"]'); assert.equal((await current()).id, 'b')
     await sleep(900); assert.equal(f.tasks[0].effort, 'high'); assert.equal(f.tasks[1].effort, 'medium'); assert.equal(f.calls.some((c) => c.channel === 'send'), false)
   })
