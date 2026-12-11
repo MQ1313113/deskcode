@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { PenLine, RefreshCw } from 'lucide-react'
 import { entryFor } from '@shared/models'
 import type { ModelEntry } from '@shared/types'
-import { useStore } from '../store'
+import { selectModelsFor, useStore } from '../store'
 import { ago } from '../utils'
 import { Modal, Select, type MenuItem } from './ui'
 
@@ -19,8 +19,8 @@ function Label({ m }: { m: ModelEntry }) {
 }
 
 /** 模型下拉框：列表来自 Claude Code（与终端里 /model 一致），换 Key / 环境变量后自动更新 */
-export function ModelSelect({ value, onChange, cwd, up, width = 330, align, className }: { value: string; onChange: (v: string) => void; cwd?: string; up?: boolean; width?: number; align?: 'left' | 'right'; className?: string }) {
-  const models = useStore((s) => s.models)
+export function ModelSelect({ value, onChange, cwd, up, width = 330, align, className, disabled }: { value: string; onChange: (v: string) => void; cwd?: string; up?: boolean; width?: number; align?: 'left' | 'right'; className?: string; disabled?: boolean }) {
+  const models = useStore((s) => cwd === undefined ? s.models : selectModelsFor(s, cwd))
   const loading = useStore((s) => s.modelsLoading)
   const load = useStore((s) => s.loadModels)
   const toast = useStore((s) => s.toast)
@@ -47,7 +47,8 @@ export function ModelSelect({ value, onChange, cwd, up, width = 330, align, clas
       setAsk(true)
     } else if (v === REFRESH) {
       void load(cwd, true).then(() => {
-        const m = useStore.getState().models
+        const state = useStore.getState()
+        const m = cwd === undefined ? state.models : selectModelsFor(state, cwd)
         toast(m.source === 'cli' ? `已刷新：${m.models.length} 个模型` : `读取失败${m.error ? `：${m.error}` : ''}`)
       })
     } else if (v !== '__div') onChange(v)
@@ -65,6 +66,7 @@ export function ModelSelect({ value, onChange, cwd, up, width = 330, align, clas
         up={up}
         align={align}
         className={className}
+        disabled={disabled}
         value={value}
         tip={`切换 Claude 模型；当前 ${cur.label}${cur.hint ? `（${cur.hint}）` : ''}${loading ? '，正在读取模型列表' : ''}`}
         items={items}

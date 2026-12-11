@@ -1,5 +1,8 @@
 // 主进程 / 预加载 / 渲染进程共用的类型
 
+import type { EffortLevel, TaskEffort } from './effort'
+export type { EffortLevel, TaskEffort, SetEffortResult } from './effort'
+
 export type PermissionMode = 'default' | 'queryConfirm' | 'acceptEdits' | 'plan' | 'bypassPermissions'
 
 export type TaskState = 'idle' | 'running' | 'waiting' | 'error'
@@ -65,6 +68,8 @@ export interface TaskMeta {
   updatedAt: number
   permissionMode: PermissionMode
   model: string
+  /** 下一条输入的推理强度；缺省/空字符串完全继承本机 Claude Code。 */
+  effort?: TaskEffort
   source: 'desk' | 'terminal' // 在本客户端创建 / 来自终端的历史会话
   gitBranch?: string
   unread: boolean
@@ -434,12 +439,17 @@ export interface ModelEntry {
   custom?: boolean // 第三方 / 自定义模型
   displayName: string // Claude Code 原始名称
   description: string // Claude Code 原始说明
+  /** undefined = CLI 未报告，false = 明确不支持；不根据模型名猜测。 */
+  supportsEffort?: boolean
+  supportedEffortLevels?: EffortLevel[]
 }
 
 export interface ModelList {
   models: ModelEntry[]
   source: 'cli' | 'fallback' // 从 Claude Code 读取 / 读取失败时的内置列表
   updatedAt: number
+  /** 此结果对应的绝对工作目录；跨任务监听 models:update 时须过滤。 */
+  cwd?: string
   error?: string
 }
 

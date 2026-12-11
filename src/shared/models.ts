@@ -1,11 +1,14 @@
 // Claude Code 返回的模型信息（英文）→ 界面上显示的中文名称 / 说明 / 版本号
 import type { ModelEntry } from './types'
+import { EFFORT_LEVELS, isEffortLevel } from './effort'
 
 export interface RawModel {
   value: string
   resolvedModel?: string
   displayName?: string
   description?: string
+  supportsEffort?: boolean
+  supportedEffortLevels?: string[]
 }
 
 const PHRASES: [RegExp, string][] = [
@@ -97,7 +100,10 @@ export function toEntries(raw: RawModel[], opts: { settingsModel?: string } = {}
     const hintParts = rest.map(zhSegment)
     if (resolved && resolved !== value && !label.includes(resolved)) hintParts.push(resolved)
     else if (!isDefault && value && value !== label && !hintParts.includes(value)) hintParts.push(value)
-    out.push({ value, label, short, hint: hintParts.join(' · '), resolved, version: version || undefined, custom: custom || undefined, displayName, description })
+    const supportsEffort = typeof r.supportsEffort === 'boolean' ? r.supportsEffort : undefined
+    const reportedLevels = Array.isArray(r.supportedEffortLevels) ? r.supportedEffortLevels.filter(isEffortLevel) : undefined
+    const supportedEffortLevels = reportedLevels ? EFFORT_LEVELS.filter((level) => reportedLevels.includes(level)) : undefined
+    out.push({ value, label, short, hint: hintParts.join(' · '), resolved, version: version || undefined, custom: custom || undefined, displayName, description, supportsEffort, supportedEffortLevels })
   }
   if (!seen.has('')) out.unshift({ value: '', label: '默认模型', short: '默认模型', hint: '使用 Claude Code 的默认模型', displayName: 'Default', description: '' })
   return out
@@ -113,5 +119,9 @@ export const FALLBACK_MODELS: ModelEntry[] = [
 
 /** 不在列表里的模型（例如手动填写的模型 ID）显示成什么 */
 export function entryFor(value: string, list: ModelEntry[]): ModelEntry {
-  return list.find((m) => m.value === value) ?? { value, label: value, short: value, hint: '手动指定的模型', custom: true, displayName: value, description: '', version: versionOf(value) || undefined }
+  const exact = list.find((m) => m.value === value)
+  if (exact) return exact
+  const mapped = list.find((m) => m.resolved === value)
+  if (mapped) return { ...mapped, value }
+  return { value, label: value, short: value, hint: '手动指定的模型', custom: true, displayName: value, description: '', version: versionOf(value) || undefined }
 }

@@ -2307,3 +2307,19 @@ html[data-platform='win32'] .task-view .pv-head { height: 96px; padding-top: 50p
   html[data-platform='win32'] .task-view .right-head { padding-top: 8px; }
   html[data-platform='win32'] .task-view > .preview:not(.full) .pv-head { height: 46px; padding-top: 0; }
 }
+
+/* 任务级推理强度：菜单脱离输入区裁剪，窄输入区保留所有控件和发送按钮。 */
+.effort-pop { position: fixed; width: min(304px, calc(100vw - 16px)); min-width: 0; z-index: 95; animation: none; }
+.effort-pop .pop-hint { white-space: normal; line-height: 1.5; }
+.effort-pop .pop-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--hover); }
+.effort-explain { padding: 7px 10px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
+.effort-foot { border-top: 1px solid var(--border); margin-top: 4px; }
+.effort-warning { display: block; color: var(--warn); margin-top: 5px; }
+.effort-unconfirmed { color: var(--warn); }
+.composer-left { flex-wrap: wrap; }
+.composer-left > .icon-btn, .composer-left > .pop-wrap { flex: none; }
+.composer-left .chip:disabled { opacity: 0.55; cursor: wait; }
+.composer.narrower .composer-bar { align-items: flex-end; }
+.composer.narrower .model-chip { max-width: 96px; }
+.composer-setting-status { padding: 0 14px 9px; color: var(--text-3); font-size: 12px; line-height: 1.5; }
+.composer-setting-status.error { color: var(--err); user-select: text; }

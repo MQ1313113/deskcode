@@ -26,6 +26,7 @@ import {
 } from '@shared/types'
 import type { FileAttachment } from '@shared/attachments'
 import { FALLBACK_MODELS } from '@shared/models'
+import { effortLevelsFor, effortModelFor, type TaskEffort } from '@shared/effort'
 import { api, errMsg, type AppInfo, type SettingsPatch } from './api'
 import { STATUS_LABEL, projectKey, type BgTaskView, type ServiceView } from '@shared/services'
 import { beep, baseName } from './utils'
@@ -78,6 +79,7 @@ export interface StartParams {
   files: FileAttachment[]
   mode: PermissionMode
   model: string
+  effort?: TaskEffort
   /** 这次新建任务时选的工作文件夹方式 / 记忆方式（没选 = 用项目里设好的默认） */
   setup?: TaskSetup
 }
@@ -109,7 +111,7 @@ interface State {
   projectDialog: ProjectDialogState | null
   git: Record<string, { branch: string; dirty: number } | null>
 
-  draft: { cwd: string; mode: PermissionMode; model: string; dir?: DirMode; memory?: MemoryMode }
+  draft: { cwd: string; mode: PermissionMode; model: string; effort?: TaskEffort; dir?: DirMode; memory?: MemoryMode }
   rightOpen: boolean
   rightTab: RightTab
   trustPrompt: { cwd: string; onOk: () => void } | null
@@ -132,6 +134,9 @@ interface State {
   svcEdit: SvcEditState | null
   svcDetect: string | null // 正在识别服务的项目目录
   models: ModelList // Claude Code 当前可用的模型（与 /model 一致）
+  modelsByCwd: Record<string, ModelList>
+  taskSettingsBusy: Record<string, boolean>
+  taskSettingsError: Record<string, string | undefined>
   /** 一键整理：哪些项目里的任务共用同一个文件夹 */
   organize: OrganizeState | null
   /** 一键整理对话框（only：只整理这个项目） */
@@ -174,7 +179,8 @@ interface State {
   interrupt(): Promise<void>
   respondPerm(requestId: string, d: PermissionDecision): Promise<void>
   setMode(mode: PermissionMode): Promise<void>
-  setModel(model: string): Promise<void>
+  setModel(model: string, taskId?: string): Promise<void>
+  setEffort(effort: TaskEffort, taskId?: string): Promise<void>
   saveSettings(p: SettingsPatch): Promise<void>
   checkEnv(): Promise<EnvReport>
   runAutoFix(): Promise<void>
@@ -207,6 +213,9 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
 let jumpSeq = 0
 let notifRefreshSeq = 0
+const modelRequests = new Map<string, number>()
+let modelRequestSeq = 0
+const FALLBACK_LIST: ModelList = { models: FALLBACK_MODELS, source: 'fallback', updatedAt: 0 }
 // 仅成功删除后记住 id，防止删除之前发出的列表回包 / 旧事件把消息带回来。
 const removedNotifIds = new Set<string>()
 const removingNotifs = new Map<string, Promise<boolean>>()
@@ -287,7 +296,10 @@ export const useStore = create<State>((set, get) => ({
   svcSel: null,
   svcEdit: null,
   svcDetect: null,
-  models: { models: FALLBACK_MODELS, source: 'fallback', updatedAt: 0 },
+  models: FALLBACK_LIST,
+  modelsByCwd: {},
+  taskSettingsBusy: {},
+  taskSettingsError: {},
   modelsLoading: false,
   organize: null,
   organizeOpen: null,
@@ -408,7 +420,13 @@ export const useStore = create<State>((set, get) => ({
     // 服务面板
     api.on('services:changed', ({ services, bg }) => set({ services, bgTasks: bg }))
     // 模型列表（换了 Key / 环境变量后由主进程推送）
-    api.on('models:update', (m) => set({ models: m }))
+    api.on('models:update', (m) => {
+      const cwd = (m as ModelList & { cwd?: string }).cwd
+      // 没有来源目录的推送不能作能力依据，更不能覆盖另一个项目。
+      if (cwd === undefined) return
+      modelRequests.set(cwd, ++modelRequestSeq)
+      set((s) => ({ modelsByCwd: { ...s.modelsByCwd, [cwd]: m }, ...(modelCwd(s) === cwd ? { models: m, modelsLoading: false } : {}) }))
+    })
 
     // ---- 初始数据 ----
     const [perms, , commands, svc] = await Promise.all([api.tasks.pending(), get().refreshNotifs(), api.tasks.commands(), api.services.list()])
@@ -591,6 +609,7 @@ export const useStore = create<State>((set, get) => ({
       updatedAt: now,
       permissionMode: p.mode,
       model: p.model,
+      effort: p.effort || '',
       source: 'desk',
       unread: false,
       state: 'running',
@@ -599,7 +618,7 @@ export const useStore = create<State>((set, get) => ({
     set((s) => ({ tasks: [item, ...s.tasks], view: 'task', activeId: id }))
     void api.ui.setActiveTask(id)
     void get().refreshGit(p.cwd)
-    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, setup: p.setup })
+    const r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: p.mode, model: p.model, effort: p.effort || '', setup: p.setup })
     if (r.ok && r.warning) {
       b.addNotice('warn', r.warning)
       scheduleFlush(id)
@@ -617,6 +636,7 @@ export const useStore = create<State>((set, get) => ({
   async sendMessage(text, images, files = []) {
     const id = get().activeId
     if (!id) return
+    if (get().taskSettingsBusy[id]) return get().toast('正在保存本任务设置，请稍候再发送')
     const t = get().tasks.find((x) => x.id === id)
     if (!t) return
     // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续
@@ -638,16 +658,21 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async loadModels(cwd, force) {
-    set({ modelsLoading: true })
+    const key = cwd || ''
+    const seq = ++modelRequestSeq
+    modelRequests.set(key, seq)
+    if (modelCwd(get()) === key) set({ modelsLoading: true, models: get().modelsByCwd[key] ?? FALLBACK_LIST })
     try {
       const m = await api.models.list(cwd || undefined, force)
-      // 读取失败时保留已有的真实列表，只在还没有任何列表时用内置列表
-      if (m.source === 'cli' || get().models.source !== 'cli') set({ models: m })
-      else set((s) => ({ models: { ...s.models, error: m.error } }))
-    } catch {
-      /* 保持原样 */
+      if (modelRequests.get(key) !== seq) return
+      // 失败不能沿用旧能力：环境或项目配置可能已经改变。
+      set((s) => ({ modelsByCwd: { ...s.modelsByCwd, [key]: m }, ...(modelCwd(s) === key ? { models: m } : {}) }))
+    } catch (error) {
+      if (modelRequests.get(key) !== seq) return
+      const m = { ...FALLBACK_LIST, error: errMsg(error) }
+      set((s) => ({ modelsByCwd: { ...s.modelsByCwd, [key]: m }, ...(modelCwd(s) === key ? { models: m } : {}) }))
     } finally {
-      set({ modelsLoading: false })
+      if (modelRequests.get(key) === seq && modelCwd(get()) === key) set({ modelsLoading: false })
     }
   },
 
@@ -682,16 +707,50 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  async setModel(model) {
-    const id = get().activeId
-    if (!id) return
-    patchTask(id, { model })
-    await api.tasks.setModel(id, model)
+  async setModel(model, taskId) {
+    const id = taskId ?? get().activeId
+    if (!id || get().taskSettingsBusy[id]) return
+    const previous = get().tasks.find((t) => t.id === id)?.effort
+    set((s) => ({ taskSettingsBusy: { ...s.taskSettingsBusy, [id]: true }, taskSettingsError: { ...s.taskSettingsError, [id]: undefined } }))
+    try {
+      await api.tasks.setModel(id, model)
+      await get().refreshTasks()
+      if (previous && !get().tasks.find((t) => t.id === id)?.effort) get().toast('新模型未确认支持原推理强度，本任务已恢复默认')
+    } catch (error) {
+      const message = `未能切换本任务模型：${errMsg(error)}`
+      set((s) => ({ taskSettingsError: { ...s.taskSettingsError, [id]: message } }))
+      get().toast(message)
+    } finally {
+      set((s) => ({ taskSettingsBusy: { ...s.taskSettingsBusy, [id]: false } }))
+    }
+  },
+
+  async setEffort(effort, taskId) {
+    const id = taskId ?? get().activeId
+    if (!id || get().taskSettingsBusy[id]) return
+    set((s) => ({ taskSettingsBusy: { ...s.taskSettingsBusy, [id]: true }, taskSettingsError: { ...s.taskSettingsError, [id]: undefined } }))
+    try {
+      const result = await api.tasks.setEffort(id, effort)
+      if (!result.ok) throw new Error(result.error || '保存失败，请重试')
+      patchTask(id, { effort: result.effort ?? effort })
+      await get().refreshTasks()
+    } catch (error) {
+      const message = `未能保存本任务推理强度：${errMsg(error)}`
+      set((s) => ({ taskSettingsError: { ...s.taskSettingsError, [id]: message } }))
+      get().toast(message)
+    } finally {
+      set((s) => ({ taskSettingsBusy: { ...s.taskSettingsBusy, [id]: false } }))
+    }
   },
 
   async saveSettings(p) {
     const settings = await api.settings.set(p)
     set({ settings })
+    if (['proxy', 'apiBaseUrl', 'extraEnv', 'claudePath', 'apiKeyPlain'].some((key) => key in p)) {
+      modelRequests.clear()
+      set({ models: FALLBACK_LIST, modelsByCwd: {} })
+      void get().loadModels(modelCwd(get()), true)
+    }
   },
 
   async checkEnv() {
@@ -743,7 +802,19 @@ export const useStore = create<State>((set, get) => ({
 
   patchDraft(p) {
     // 换了项目：工作文件夹、记忆方式的临时选择作废（回到新项目里设好的默认）
-    set((s) => ({ draft: { ...s.draft, ...(p.cwd !== undefined && p.cwd !== s.draft.cwd ? { dir: undefined, memory: undefined } : {}), ...p } }))
+    const current = get().draft
+    const changedCwd = p.cwd !== undefined && p.cwd !== current.cwd
+    const changedModel = p.model !== undefined && p.model !== current.model
+    let effort = p.effort ?? current.effort ?? ''
+    if (effort && (changedCwd || changedModel)) {
+      const list = get().modelsByCwd[p.cwd ?? current.cwd]
+      if (list?.source !== 'cli' || !effortLevelsFor(effortModelFor(p.model ?? current.model, list.models)).includes(effort)) {
+        effort = ''
+        get().toast('新项目或模型未确认支持原推理强度，已恢复默认')
+      }
+    }
+    set((s) => ({ draft: { ...s.draft, ...(changedCwd ? { dir: undefined, memory: undefined } : {}), ...p, effort } }))
+    if (changedCwd) void get().loadModels(p.cwd)
   },
 
   toggleRight(tab) {
@@ -869,6 +940,10 @@ export const useStore = create<State>((set, get) => ({
 }))
 
 // ---------- 选择器 ----------
+function modelCwd(s: State): string {
+  return s.view === 'task' ? s.tasks.find((t) => t.id === s.activeId)?.cwd ?? '' : s.draft.cwd
+}
+export const selectModelsFor = (s: State, cwd: string): ModelList => s.modelsByCwd[cwd] ?? FALLBACK_LIST
 export const selectActiveTask = (s: State) => s.tasks.find((t) => t.id === s.activeId) ?? null
 export const projectNameOf = (cwd: string) => baseName(cwd)
 export const EMPTY_ITEMS: TItem[] = []

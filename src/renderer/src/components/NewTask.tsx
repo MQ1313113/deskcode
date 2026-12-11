@@ -13,8 +13,10 @@ export function NewTask() {
   const refreshProjects = useStore((s) => s.refreshProjects)
   const openProjectDialog = useStore((s) => s.openProjectDialog)
   const addExisting = useStore((s) => s.addExistingProject)
+  const loadModels = useStore((s) => s.loadModels)
 
   useEffect(() => void refreshProjects(), [refreshProjects])
+  useEffect(() => { if (draft.cwd) void loadModels(draft.cwd) }, [draft.cwd, loadModels])
 
   const nameOf = (p: string) => proj.names[p] || baseName(p)
   const items = [
@@ -75,10 +77,12 @@ export function NewTask() {
           cwd={draft.cwd}
           mode={draft.mode}
           model={draft.model}
+          effort={draft.effort}
+          onEffort={(effort) => patch({ effort })}
           onMode={(mode) => patch({ mode })}
           onModel={(model) => patch({ model })}
           placeholder={draft.cwd ? '描述你的任务…  @ 引用文件，/ 使用命令，可拖入或粘贴图片、表格、文档' : '请先在上方新建或选择一个项目'}
-          onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model, setup: { dir: draft.dir, memory: draft.memory } })}
+          onSend={(text, images, files) => void start({ cwd: draft.cwd, text, images, files, mode: draft.mode, model: draft.model, effort: draft.effort, setup: { dir: draft.dir, memory: draft.memory } })}
         />
         {projects.length > 0 && (
           <div className="recent">

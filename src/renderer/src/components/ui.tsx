@@ -29,18 +29,18 @@ export interface MenuItem {
 }
 
 /** 下拉选择：用于模式 / 模型 / 项目等 */
-export function Select({ value, items, onChange, up, align = 'left', className, render, width, tip }: { value: string; items: MenuItem[]; onChange: (v: string) => void; up?: boolean; align?: 'left' | 'right'; className?: string; render?: (cur: MenuItem | undefined) => ReactNode; width?: number; tip?: string }) {
+export function Select({ value, items, onChange, up, align = 'left', className, render, width, tip, disabled }: { value: string; items: MenuItem[]; onChange: (v: string) => void; up?: boolean; align?: 'left' | 'right'; className?: string; render?: (cur: MenuItem | undefined) => ReactNode; width?: number; tip?: string; disabled?: boolean }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   useOutside(ref, () => setOpen(false), open)
   const cur = items.find((i) => i.value === value)
   return (
     <div className={cx('pop-wrap', className)} ref={ref}>
-      <button type="button" data-tip={open ? undefined : tip} aria-expanded={open} className={cx('chip', open && 'on', cur?.danger && 'danger')} onClick={() => setOpen((o) => !o)}>
+      <button type="button" disabled={disabled} data-tip={open ? undefined : tip} aria-expanded={open && !disabled} className={cx('chip', open && !disabled && 'on', cur?.danger && 'danger')} onClick={() => setOpen((o) => !o)}>
         {render ? render(cur) : cur?.label}
         <ChevronDown size={13} className="chip-caret" />
       </button>
-      {open && (
+      {open && !disabled && (
         <div className={cx('pop', up && 'up', align === 'right' && 'right')} style={width ? { minWidth: width } : undefined}>
           {items.map((it, i) =>
             it.divider ? (

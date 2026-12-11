@@ -47,6 +47,10 @@ export function TaskView() {
   const interrupt = useStore((s) => s.interrupt)
   const setMode = useStore((s) => s.setMode)
   const setModel = useStore((s) => s.setModel)
+  const setEffort = useStore((s) => s.setEffort)
+  const loadModels = useStore((s) => s.loadModels)
+  const settingsBusy = useStore((s) => task ? s.taskSettingsBusy[task.id] : false)
+  const settingsError = useStore((s) => task ? s.taskSettingsError[task.id] : undefined)
   const refresh = useStore((s) => s.refreshTasks)
   const openMemory = useStore((s) => s.openMemory)
   const nPending = useStore((s) => s.perms.filter((p) => p.taskId === task?.id).length)
@@ -60,6 +64,9 @@ export function TaskView() {
   const [showJump, setShowJump] = useState(false)
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState('')
+
+  // 新建任务可能实际使用专属目录；目录改变后不能沿用父项目的能力。
+  useEffect(() => { if (task?.cwd) void loadModels(task.cwd) }, [task?.cwd, loadModels])
 
   // 切换任务：回到底部
   useLayoutEffect(() => {
@@ -217,14 +224,19 @@ export function TaskView() {
             <PendingCards key={task.id} taskId={task.id} cwd={task.cwd} />
             {task.lostPerm && nPending === 0 && <LostBanner key={task.id} taskId={task.id} lost={task.lostPerm} />}
             <Composer
+              key={task.id}
               draftKey={task.id}
               cwd={task.cwd}
               mode={task.permissionMode}
               model={task.model}
+              effort={task.effort}
+              onEffort={(effort) => void setEffort(effort, task.id)}
+              settingsBusy={settingsBusy}
+              settingsError={settingsError}
               running={running}
               autoFocus
               onMode={(m) => void setMode(m)}
-              onModel={(m) => void setModel(m)}
+              onModel={(m) => void setModel(m, task.id)}
               onSend={(text, images) => void send(text, images)}
               onStop={() => void interrupt()}
               placeholder={running ? 'Claude 正在工作，你可以继续补充要求…' : '继续对话…  @ 引用文件，/ 使用命令'}

@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { SetEffortResult, TaskEffort } from '@shared/effort'
 
 const invoke = (ch: string, ...args: any[]) => ipcRenderer.invoke(ch, ...args)
 
@@ -45,6 +46,7 @@ const api = {
     history: (id: string) => invoke('tasks:history', id),
     setMode: (id: string, m: string) => invoke('tasks:setMode', id, m),
     setModel: (id: string, m: string) => invoke('tasks:setModel', id, m),
+    setEffort: (id: string, effort: TaskEffort): Promise<SetEffortResult> => invoke('tasks:setEffort', id, effort),
     rename: (id: string, t: string) => invoke('tasks:rename', id, t),
     patch: (id: string | string[], p: any) => invoke('tasks:patch', id, p),
     move: (id: string | string[], project: string) => invoke('tasks:move', id, project),

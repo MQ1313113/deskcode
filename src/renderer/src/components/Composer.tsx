@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp, FileText, Folder, Paperclip, Square, X } from 'lucide-react'
 import { MODE_OPTIONS, type FileHit, type FileKind, type ImageAttachment, type PermissionMode } from '@shared/types'
+import type { TaskEffort } from '@shared/effort'
 import { INLINE_IMAGE_MAX, INLINE_MIME, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
 import { baseNameOf, fmtSize, kindOf } from '@shared/files'
 import { api } from '../api'
 import { Modal, Select } from './ui'
 import { KindBadge } from './Files'
 import { ModelSelect } from './ModelSelect'
+import { EffortSelect } from './EffortSelect'
 import { useStore } from '../store'
 import { cx, fileToAttachment } from '../utils'
 
@@ -21,6 +23,10 @@ interface Props {
   cwd: string
   mode: PermissionMode
   model: string
+  effort?: TaskEffort
+  onEffort: (effort: TaskEffort) => void
+  settingsBusy?: boolean
+  settingsError?: string
   onMode: (m: PermissionMode) => void
   onModel: (m: string) => void
   running?: boolean
@@ -31,7 +37,7 @@ interface Props {
   onStop?: () => void
 }
 
-export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
+export function Composer({ draftKey, cwd, mode, model, effort, onEffort, settingsBusy, settingsError, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
   const init = drafts.get(draftKey)
   const [text, setText] = useState(init?.text ?? '')
   const [images, setImages] = useState<Img[]>(init?.images ?? [])
@@ -54,7 +60,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
     if (!el || typeof ResizeObserver === 'undefined') return
     const upd = () => {
       const w = el.clientWidth
-      setNarrow(w < 470 ? 2 : w < 640 ? 1 : 0)
+      setNarrow(w < 570 ? 2 : w < 780 ? 1 : 0)
     }
     upd()
     const ro = new ResizeObserver(upd)
@@ -201,7 +207,7 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
 
   const canSend = !!(text.trim() || images.length || files.length)
   const send = () => {
-    if (!canSend) return
+    if (!canSend || settingsBusy) return
     const out: FileAttachment[] = [...files.map(({ kind: _k, ...f }) => f), ...images.filter((i) => i.path).map((i) => ({ path: i.path!, name: i.name || baseNameOf(i.path!), inline: true }))]
     onSend(text.trim(), images, out)
     setText('')
@@ -338,7 +344,8 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
             onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
             render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{mode === 'queryConfirm' ? '查询放行，变更确认' : c?.label}</>}
           />
-          <ModelSelect up value={model} onChange={onModel} cwd={cwd} />
+          <ModelSelect up value={model} onChange={onModel} cwd={cwd} disabled={settingsBusy} />
+          <EffortSelect value={effort} model={model} cwd={cwd} onChange={onEffort} busy={settingsBusy} />
         </div>
         <div className="composer-right">
           <span className="kbd-hint">{isMac ? '⏎ 发送 · ⇧⏎ 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
@@ -347,12 +354,14 @@ export function Composer({ draftKey, cwd, mode, model, onMode, onModel, running,
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button className="send" disabled={!canSend} onClick={send} data-tip={!canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
+            <button className="send" disabled={!canSend || settingsBusy} onClick={send} data-tip={settingsBusy ? '正在保存任务设置，请稍候再发送' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
               <ArrowUp size={17} />
             </button>
           )}
         </div>
       </div>
+      {settingsBusy && <div className="composer-setting-status" role="status">正在保存本任务设置…</div>}
+      {settingsError && <div className="composer-setting-status error" role="alert">{settingsError}</div>}
       {bypassAsk && (
         <Modal
           title="启用「完全放行」？"

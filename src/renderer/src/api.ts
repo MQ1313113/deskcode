@@ -35,6 +35,7 @@ import type {
   ModelList
 } from '@shared/types'
 import type { FileAttachment } from '@shared/attachments'
+import type { TaskEffort } from '@shared/effort'
 import type { BgTaskView, DetectedService, ServiceInput, ServiceLogLine, ServiceView } from '@shared/services'
 
 export interface AppInfo {
@@ -101,7 +102,7 @@ export interface Api {
   settings: { get(): Promise<Settings>; set(p: SettingsPatch): Promise<Settings> }
   tasks: {
     list(): Promise<TaskListItem[]>
-    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
+    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
     send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
     /** 下一条消息会在哪个文件夹里运行；原文件夹已不在、也没法在项目文件夹里继续时为 null */
     runDir(id: string): Promise<string | null>
@@ -111,6 +112,7 @@ export interface Api {
     history(id: string): Promise<any[]>
     setMode(id: string, m: PermissionMode): Promise<void>
     setModel(id: string, m: string): Promise<void>
+    setEffort(id: string, effort: TaskEffort): Promise<{ ok: boolean; effort?: TaskEffort; error?: string }>
     rename(id: string, t: string): Promise<void>
     /** 置顶 / 归档 / 已读：可一次传多个任务 */
     patch(id: string | string[], p: Partial<Pick<TaskMeta, 'pinned' | 'archived' | 'unread'>>): Promise<void>

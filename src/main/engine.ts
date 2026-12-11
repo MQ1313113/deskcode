@@ -12,10 +12,12 @@ import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, listServices, setBgStopper } from './services'
 import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools, serviceApprovalInput } from './serviceTools'
-import { updateFromSession } from './models'
+import { captureModelContext, listModels, updateFromSession, type ModelContext } from './models'
 import { mapMoved, movesOf, onFolderMoved, replacePrefix, setTaskDirs, syncFolders } from './folders'
 import { PREVIEW_MARK, baseNameOf, isAbsPath, normalize, resolveIn } from '@shared/files'
 import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
+import { effortError, effortModelFor, isTaskEffort, type SetEffortResult, type TaskEffort } from '@shared/effort'
+import { toEntries } from '@shared/models'
 import type { ImageAttachment, LostPerm, MemScope, MemoryInfo, MemoryMode, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskSetup, TaskState } from '@shared/types'
 import { classifyQueryTool } from './queryPolicy'
 import { QUERY_APPROVAL_MS, QueryGuardRuntime, queryDeny, querySignature } from './queryGuardRuntime'
@@ -103,6 +105,10 @@ interface Runtime {
   mode: PermissionMode
   queryGuard: QueryGuardRuntime
   serviceActions: number // 正在内部服务 handler 中，不可切模式而让旧动作继续
+  model: string // 这个进程创建时的模型；用户的新选择只作用于下一条输入
+  effort: TaskEffort
+  modelContext: ModelContext
+  queuedInputs: number // 已交给 SDK、尚未收到 result 的输入，不能在中间重建
   retired?: boolean // 旧 runtime 退出后不能删掉/污染同任务新 runtime
 }
 /** 捎给 Claude 的说明；送出后把 patch 写进任务记录（记下已经说过，下次不再重复） */
@@ -113,6 +119,15 @@ interface Note {
 
 const runtimes = new Map<string, Runtime>()
 const modeSwitching = new Set<string>()
+const inputLocks = new Map<string, Promise<unknown>>()
+/** 同任务的发送与选择按 IPC 到达顺序执行，不能在异步启动间隙偷换已发输入的配置。 */
+function withTaskInput<T>(taskId: string, action: () => Promise<T>): Promise<T> {
+  const previous = inputLocks.get(taskId) ?? Promise.resolve()
+  const next = previous.catch(() => undefined).then(action)
+  inputLocks.set(taskId, next)
+  void next.finally(() => { if (inputLocks.get(taskId) === next) inputLocks.delete(taskId) }).catch(() => undefined)
+  return next
+}
 let lastCommands: SlashCommandInfo[] = []
 export const getKnownCommands = () => lastCommands
 
@@ -213,6 +228,7 @@ export async function listTasks(): Promise<TaskListItem[]> {
       updatedAt: Math.max(s.lastModified, meta?.updatedAt ?? 0),
       permissionMode: meta?.permissionMode ?? defaults.defaultPermissionMode,
       model: meta?.model ?? '',
+      effort: isTaskEffort(meta?.effort) ? meta.effort : '',
       source: meta?.source ?? 'terminal',
       gitBranch: s.gitBranch,
       unread: meta?.unread ?? false,
@@ -430,9 +446,27 @@ export const isBroadDir = (dir: string) => {
   const k = pathKey(dir)
   return k === pathKey(homedir()) || k.split('/').filter(Boolean).length < 2
 }
-export async function createTask(p: { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }): Promise<{ task: TaskListItem; warning?: string }> {
+type CreateTaskParams = { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }
+export function createTask(p: CreateTaskParams): Promise<{ task: TaskListItem; warning?: string }> {
+  const id = p.id || randomUUID()
+  return withTaskInput(id, () => createTaskUnlocked({ ...p, id }))
+}
+function taskEffort(value: unknown): TaskEffort {
+  if (value === undefined) return ''
+  if (!isTaskEffort(value)) throw new Error('无效的推理强度，请选择默认或当前模型支持的档位。')
+  return value
+}
+async function validateEffortChoice(cwd: string, model: string, effort: TaskEffort) {
+  if (!effort) return
+  const list = await listModels({ cwd })
+  const error = effortError(effort, list.source === 'cli' ? effortModelFor(model, list.models) : undefined)
+  if (error) throw new Error(error)
+}
+async function createTaskUnlocked(p: CreateTaskParams): Promise<{ task: TaskListItem; warning?: string }> {
   assertDir(p.cwd)
   if (!isTrusted(p.cwd)) throw new Error('UNTRUSTED')
+  const effort = taskEffort(p.effort)
+  await validateEffortChoice(p.cwd, p.model, effort)
   const id = p.id || randomUUID()
   const files = sanitizeFiles(p.files)
   const named = files.filter((f) => !f.inline).map((f) => f.name)
@@ -453,11 +487,15 @@ export async function createTask(p: { id?: string; cwd: string; text: string; im
     oplog('system', 'task.dir', { taskId: id, cwd, detail: `${r.mode === 'worktree' ? `独立副本（分支 ${r.branch}）` : '专属文件夹'}：${cwd}${warning ? '｜' + warning : ''}` })
   }
   if (want === 'shared') patch.dirShared = true
-  upsertTaskMeta(id, { cwd, title, source: 'desk', permissionMode: p.permissionMode, model: p.model, memory, createdAt: Date.now(), updatedAt: Date.now(), ...patch })
+  upsertTaskMeta(id, { cwd, title, source: 'desk', permissionMode: p.permissionMode, model: p.model, effort, memory, createdAt: Date.now(), updatedAt: Date.now(), ...patch })
   touchProject(p.cwd)
-  oplog('user', 'task.create', { taskId: id, cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''} · 记忆${MEMORY_LABEL[memory]}${cwd !== p.cwd ? '' : ' · 直接在项目文件夹里'}` })
+  oplog('user', 'task.create', { taskId: id, cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''}${effort ? ' · 推理强度 ' + effort : ''} · 记忆${MEMORY_LABEL[memory]}${cwd !== p.cwd ? '' : ' · 直接在项目文件夹里'}` })
   const rt = await startRuntime(id, cwd, false, p.permissionMode, p.model)
-  pushUser(rt, p.text, p.images, files)
+  try { await pushUser(rt, p.text, p.images, files) } catch (error) {
+    retireRuntime(rt, '首条消息未通过发送前检查。')
+    emit('tasks:changed', null)
+    throw error
+  }
   return { task: taskItem(id)!, warning }
 }
 const MEMORY_LABEL: Record<MemoryMode, string> = { project: '按项目', task: '按任务', off: '不记' }
@@ -477,10 +515,20 @@ export async function runDirOf(taskId: string): Promise<string | null> {
   return null
 }
 
-export async function sendMessage(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
+export function sendMessage(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
+  return withTaskInput(taskId, () => sendMessageUnlocked(taskId, text, images, rawFiles))
+}
+async function sendMessageUnlocked(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
   const files = sanitizeFiles(rawFiles)
   let rt = runtimes.get(taskId)
   const meta = getTaskMeta(taskId)
+  const effort = taskEffort(meta?.effort)
+  if (rt && (rt.effort !== effort || rt.model !== (meta?.model ?? ''))) {
+    if (rt.queuedInputs > 0 || isTaskBusy(taskId) || rt.serviceActions > 0) throw new Error('模型或推理强度已保存，将在下一条消息生效。请等当前输入与后台动作完成后再发送，以免改变在途输入。')
+    // 不能用 effortLevel:null 恢复“跟随本机”（它只恢复模型默认）。全新启动配置才能继承 env/settings。
+    retireRuntime(rt, '下一条消息采用新的模型或推理强度。')
+    rt = undefined
+  }
   if (!rt) {
     const info = await findSession(taskId)
     let cwd = meta?.cwd || mapMoved(info?.cwd ?? '', info?.createdAt)
@@ -512,7 +560,7 @@ export async function sendMessage(taskId: string, text: string, images: ImageAtt
     if (rt.memKey && rt.memKey !== (fresh?.memoryNotedFor ?? 'default')) notes.push({ text: memoryNote(rt, cwd, rt.env), patch: { memoryNotedFor: rt.memKey } })
     if (notes.length) rt.notes = notes
   }
-  pushUser(rt, text, images, files)
+  await pushUser(rt, text, images, files)
 }
 
 /** 任务被移进了别的项目：告诉 Claude 项目文件夹在哪、项目说明在哪 */
@@ -567,9 +615,35 @@ async function findSession(id: string) {
   }
 }
 
-function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: FileAttachment[] = []) {
+async function verifyAppliedEffort(rt: Runtime) {
+  if (!rt.effort) return // 默认完全不覆盖原配置，也不要求老 CLI 支持核验接口。
+  const inspect = rt.q as Query & { getSettings?: () => Promise<{ applied?: { effort?: unknown } }> }
+  if (typeof inspect.getSettings !== 'function') throw new Error('当前 Claude Code 无法核验实际推理强度，本条消息未发送；请升级 Claude Code 或选择默认。')
+  let timer: NodeJS.Timeout | undefined
+  try {
+    const [raw, settings] = await Promise.race([
+      Promise.all([rt.q.supportedModels(), inspect.getSettings()]),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('推理强度核验超时，本条消息未发送；请稍后重试或选择默认。')), 15000) })
+    ])
+    const error = effortError(rt.effort, effortModelFor(rt.model, toEntries(raw)))
+    if (error) throw new Error(`${error}本条消息未发送。`)
+    const applied = settings?.applied?.effort
+    if (applied !== rt.effort) {
+      const actual = isTaskEffort(applied) && applied ? applied : '未确认/未启用'
+      throw new Error(`已选推理强度 ${rt.effort}，但 Claude Code 实际应用 ${actual}（可能受环境、模型或组织限档影响）。本条消息未发送；请检查本机配置或选择默认。`)
+    }
+  } catch (error) {
+    // 只暴露受控说明，不把 getSettings 的完整配置、凭据或底层协议错误送到日志/UI。
+    if (error instanceof Error && /本条消息未发送/.test(error.message)) throw error
+    throw new Error('无法核验 Claude Code 实际推理强度，本条消息未发送；请刷新环境或选择默认。')
+  } finally { clearTimeout(timer) }
+}
+async function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: FileAttachment[] = []) {
   if (modeSwitching.has(rt.taskId)) throw new Error('权限模式正在切换，请稍后重试发送。')
   if (rt.retired || rt.abort.signal.aborted) throw new Error('会话已关闭，请重新发送消息以续接任务。')
+  await verifyAppliedEffort(rt)
+  if (modeSwitching.has(rt.taskId)) throw new Error('权限模式正在切换，请稍后重试发送。')
+  if (rt.retired || rt.abort.signal.aborted || runtimes.get(rt.taskId) !== rt) throw new Error('会话已关闭，本条消息未发送，请重试。')
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   rt.idleTimer = null
   rt.interrupted = false
@@ -591,6 +665,7 @@ function pushUser(rt: Runtime, text: string, images: ImageAttachment[], files: F
     upsertTaskMeta(rt.taskId, Object.assign({}, ...rt.notes.map((n) => n.patch ?? {})))
     rt.notes = undefined
   }
+  rt.queuedInputs += 1
   rt.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null } as SDKUserMessage)
 }
 
@@ -856,10 +931,12 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   if (!loc) throw new Error('未找到 Claude Code。请打开「环境检测」完成一键安装。')
   const env = await buildSpawnEnv()
   if (strict) await assertQuerySettings(sdk, cwd, env)
+  const effort = taskEffort(getTaskMeta(taskId)?.effort)
+  const modelContext = captureModelContext(cwd, env, loc)
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, queryGuard: new QueryGuardRuntime(), serviceActions: 0 }
+  const rt: Runtime = { taskId, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, queryGuard: new QueryGuardRuntime(), serviceActions: 0, model, effort, modelContext, queuedInputs: 0 }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
   // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
   const meta0 = getTaskMeta(taskId)
@@ -998,6 +1075,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     canUseTool: (toolName, toolInput, o) => handleCanUse(rt, toolName, toolInput as Record<string, any>, o as any)
   }
   if (model) options.model = model
+  if (effort) options.effort = effort
   if (rt.extraDir) options.additionalDirectories = [rt.extraDir]
   if (mem.settings) options.settings = mem.settings as Options['settings']
   if (resume) options.resume = taskId
@@ -1215,7 +1293,7 @@ function onMessage(rt: Runtime, msg: any) {
     // 真实会话加载了全部设置：用它的模型列表校正下拉框（不产生 API 请求）
     rt.q
       .supportedModels()
-      .then((m) => updateFromSession(m as any, rt.cwd))
+      .then((m) => { if (!rt.retired) return updateFromSession(m, rt.modelContext) })
       .catch(() => undefined)
     return
   }
@@ -1240,9 +1318,10 @@ function onMessage(rt: Runtime, msg: any) {
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)
     const failed = !diagnostic && (msg.is_error || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error') && msg.subtype !== 'error_during_execution'))
     upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: true })
-    if (rt.pending.size === 0) setState(rt, 'idle')
+    rt.queuedInputs = Math.max(0, rt.queuedInputs - 1)
+    if (rt.pending.size === 0 && rt.queuedInputs === 0) setState(rt, 'idle')
     // 这一轮进行中项目文件夹被改了名 / 项目归属或项目说明变了：稍后关掉进程，下次按新的设置继续
-    rt.idleTimer = setTimeout(() => closeRuntime(rt.taskId), rt.restartSoon ? 1500 : IDLE_CLOSE_MS)
+    if (rt.queuedInputs === 0) rt.idleTimer = setTimeout(() => closeRuntime(rt.taskId), rt.restartSoon ? 1500 : IDLE_CLOSE_MS)
     if (rt.interrupted || diagnostic) {
       oplog('system', 'turn.interrupted', { taskId: rt.taskId })
     } else if (failed) {
@@ -1260,7 +1339,7 @@ function onMessage(rt: Runtime, msg: any) {
 export function closeRuntime(taskId: string) {
   const rt = runtimes.get(taskId)
   if (!rt) return
-  if (rt.state === 'running' || rt.pending.size) return // 忙碌中不关闭
+  if (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size || rt.queuedInputs > 0) return // 忙碌中不关闭
   if (bgRunningFor(taskId)) {
     // 还有后台命令在跑：关掉会话进程会把它们一起结束，晚点再看
     if (rt.idleTimer) clearTimeout(rt.idleTimer)
@@ -1283,7 +1362,7 @@ export const tasksChanged = () => emit('tasks:changed', null)
 /** 任务现在忙不忙：正在运行、等你确认、还有后台命令在跑 */
 export function isTaskBusy(id: string): boolean {
   const rt = runtimes.get(id)
-  return !!rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size > 0 || !!bgRunningFor(id))
+  return !!rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size > 0 || rt.queuedInputs > 0 || !!bgRunningFor(id))
 }
 /** 关掉任务空闲着的会话进程，下一条消息按最新的设置重新启动；忙着的不关，返回 false */
 export async function releaseRuntime(id: string): Promise<boolean> {
@@ -1542,7 +1621,7 @@ export async function setPermissionMode(taskId: string, mode: PermissionMode) {
   const prev = rt?.mode ?? getTaskMeta(taskId)?.permissionMode ?? getSettings().defaultPermissionMode
   if (prev === mode) return
   if (prev === 'queryConfirm' || mode === 'queryConfirm') {
-    const busy = () => !!bgRunningFor(taskId) || listServices().some((s) => s.taskId === taskId && ['starting', 'running', 'stopping'].includes(s.run.status)) || (!!rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size > 0 || rt.serviceActions > 0))
+    const busy = () => !!bgRunningFor(taskId) || listServices().some((s) => s.taskId === taskId && ['starting', 'running', 'stopping'].includes(s.run.status)) || (!!rt && (rt.state === 'running' || rt.state === 'waiting' || rt.pending.size > 0 || rt.queuedInputs > 0 || rt.serviceActions > 0))
     if (busy()) throw new Error('任务正在运行、等待确认或有后台动作，不能安全切换「查询自动允许，修改前确认」。请先停止任务和后台动作，再切换；已开始的操作不能撤回。')
     modeSwitching.add(taskId)
     try {
@@ -1564,12 +1643,44 @@ export async function setPermissionMode(taskId: string, mode: PermissionMode) {
   emit('tasks:changed', null)
 }
 
-export async function setModel(taskId: string, model: string) {
-  upsertTaskMeta(taskId, { model })
-  const rt = runtimes.get(taskId)
-  if (rt) await rt.q.setModel(model || undefined)
-  oplog('user', 'task.model', { taskId, detail: model || '默认' })
-  emit('tasks:changed', null)
+export function setModel(taskId: string, model: string) {
+  return withTaskInput(taskId, async () => {
+    if (typeof model !== 'string' || model.length > 500 || /[\r\n\0]/.test(model)) throw new Error('无效的模型。')
+    const meta = await metaOf(taskId)
+    const cwd = await runDirOf(taskId)
+    if (!meta || !cwd) throw new Error('找不到这个任务的工作目录，模型未修改。')
+    const previous = isTaskEffort(meta.effort) ? meta.effort : ''
+    let effort = previous
+    if (effort) {
+      const list = await listModels({ cwd })
+      if (effortError(effort, list.source === 'cli' ? effortModelFor(model, list.models) : undefined)) effort = ''
+    }
+    // 不在运行中 setModel：新模型可能不支持旧 effort，且不能改变已入队的输入。
+    upsertTaskMeta(taskId, { cwd, model, effort })
+    if (previous !== effort) oplog('system', 'task.effort', { taskId, cwd, detail: `${previous} → 默认（新模型未明确支持原档位）；下一条消息生效` })
+    oplog('user', 'task.model', { taskId, cwd, detail: `${model || '默认'}；下一条消息生效` })
+    emit('tasks:changed', null)
+  })
+}
+
+export function setEffort(taskId: string, value: TaskEffort): Promise<SetEffortResult> {
+  return withTaskInput(taskId, async () => {
+    try {
+      if (!isTaskEffort(value)) return { ok: false, error: '无效的推理强度。' }
+      const meta = await metaOf(taskId)
+      const cwd = await runDirOf(taskId)
+      if (!meta || !cwd) return { ok: false, error: '找不到这个任务的工作目录，推理强度未修改。' }
+      await validateEffortChoice(cwd, meta.model ?? '', value)
+      const previous = isTaskEffort(meta.effort) ? meta.effort : ''
+      upsertTaskMeta(taskId, { cwd, effort: value })
+      if (previous !== value) oplog('user', 'task.effort', { taskId, cwd, detail: `${previous || '默认'} → ${value || '默认'}；下一条消息生效` })
+      emit('tasks:changed', null)
+      return { ok: true, effort: value }
+    } catch (error) {
+      const message = error instanceof Error && /推理强度|当前模型|当前环境/.test(error.message) ? error.message : '推理强度未修改，请刷新环境后重试。'
+      return { ok: false, error: message }
+    }
+  })
 }
 
 // ---------- 管理 ----------

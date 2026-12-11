@@ -18,6 +18,7 @@ import * as projects from './projects'
 import * as folders from './folders'
 import * as organize from './organize'
 import { INLINE_IMAGE, INLINE_IMAGE_MAX, MAX_ATTACHMENTS, type FileAttachment } from '@shared/attachments'
+import type { TaskEffort } from '@shared/effort'
 import type { CreateProjectInput, EnvLogLine, FileHit, ImageAttachment, MemScope, MemoryMode, PermissionDecision, PermissionMode, ProjectInfo, ProjectPrefs, SearchQuery, Settings, ShareTarget, TaskSetup, UpdateInstallResult, UpdateState } from '@shared/types'
 import type { ServiceInput } from '@shared/services'
 
@@ -278,7 +279,7 @@ function registerIpc() {
 
   // 任务
   h('tasks:list', () => engine.listTasks())
-  h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string; setup?: TaskSetup }) => {
+  h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }) => {
     try {
       const r = await engine.createTask(p)
       return { ok: true, task: r.task, warning: r.warning }
@@ -298,6 +299,7 @@ function registerIpc() {
   h('tasks:history', (id: string) => engine.loadHistory(id))
   h('tasks:setMode', (id: string, m: PermissionMode) => engine.setPermissionMode(id, m))
   h('tasks:setModel', (id: string, m: string) => engine.setModel(id, m))
+  h('tasks:setEffort', (id: string, effort: TaskEffort) => engine.setEffort(id, effort))
   h('tasks:rename', (id: string, t: string) => engine.renameTask(id, t))
   // 拖到其他项目分组（只改归属，不动工作文件夹和会话记录）
   h('tasks:runDir', (id: string) => engine.runDirOf(id))
