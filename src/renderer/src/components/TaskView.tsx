@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, PanelRight } from 'lucide-react'
 import { api } from '../api'
 import { EMPTY_ITEMS, selectActiveTask, useStore } from '../store'
@@ -15,6 +15,14 @@ import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
 import { MEM_SHORT } from './TaskSetup'
 import { ActiveSessionTerminal, SessionMenu } from './SessionControls'
+
+// 面板只读取工具与会话分隔线；文字和思考增量不应反复计算历史文件差异。
+const TaskPanel = memo(function TaskPanel({ preview, ...props }: { preview: boolean } & Parameters<typeof RightPanel>[0]) {
+  return preview ? <PreviewPane {...props} /> : <RightPanel {...props} />
+}, (a, b) => {
+  if (a.preview !== b.preview || a.taskId !== b.taskId || a.cwd !== b.cwd || a.items.length !== b.items.length) return false
+  return a.items.every((it, i) => it === b.items[i] || (it.kind !== 'tool' && it.kind !== 'session' && b.items[i].kind === it.kind))
+})
 
 const STATE_LABEL: Record<string, string> = { idle: '空闲', running: '运行中', waiting: '等待你确认', error: '出错' }
 
@@ -61,6 +69,10 @@ export function TaskView() {
   const openPreview = useStore((s) => s.openPreview)
   const sessionJump = useStore((s) => s.sessionJump)
   const operation = useStore((s) => task ? s.taskOperation[task.id] : undefined)
+  // Provider 的引用变化会穿透 memo，导致每个旧回复重新跑 Markdown 与语法高亮。
+  const taskId = task?.id
+  const base = task?.cwd
+  const mdContext = useMemo(() => ({ base, home: app.home, openFile: (path: string) => openPreview(path, { taskId }) }), [base, app.home, openPreview, taskId])
   const compacting = items.some((x) => x.kind === 'compact' && x.phase === 'running')
 
   const scroller = useRef<HTMLDivElement>(null)
@@ -228,7 +240,7 @@ export function TaskView() {
                 </div>
               )}
               {!loading && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
-              <MdCtx.Provider value={{ base: task.cwd, home: app.home, openFile: (p) => openPreview(p, { taskId: task.id }) }}>
+              <MdCtx.Provider value={mdContext}>
                 <TimelineList items={items} cwd={task.cwd} taskId={task.id} />
               </MdCtx.Provider>
               {showWorking && (
@@ -280,7 +292,7 @@ export function TaskView() {
           </div>
         </div>
       </div>
-      {preview ? <PreviewPane taskId={task.id} cwd={task.cwd} items={items} /> : rightOpen && <RightPanel taskId={task.id} items={items} cwd={task.cwd} />}
+      {(preview || rightOpen) && <TaskPanel preview={!!preview} taskId={task.id} items={items} cwd={task.cwd} />}
     </div>
   )
 }

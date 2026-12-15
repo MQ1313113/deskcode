@@ -1,5 +1,5 @@
 // 服务面板：右侧「服务」页 + 输入框上方的服务条 + 添加 / 编辑 / 识别对话框
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AppWindow, Copy, Download, Ellipsis, ExternalLink, FolderOpen, History, Pencil, Play, Plus, RotateCw, ScanSearch, Search, Server, Sparkles, Square, Trash2, X } from 'lucide-react'
 import {
   ORIGIN_LABEL,
@@ -22,9 +22,11 @@ import { projectServices, useStore, type SvcEditState } from '../store'
 import { ago, copyText, cx, fmtTime, homeShort } from '../utils'
 import { ContextMenu, Modal, Segmented, Spinner } from './ui'
 
-function useNow(ms: number) {
+function useNow(ms: number | null) {
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
+    if (ms === null) return
+    setNow(Date.now())
     const t = setInterval(() => setNow(Date.now()), ms)
     return () => clearInterval(t)
   }, [ms])
@@ -189,13 +191,14 @@ export function ServicesTab({ cwd }: { taskId: string; cwd: string }) {
   const all = useStore((s) => s.services)
   const bgAll = useStore((s) => s.bgTasks)
   const sel = useStore((s) => s.svcSel)
-  const now = useNow(5000)
   const list = useMemo(() => projectServices(all, cwd), [all, cwd])
   const bg = useMemo(() => {
     const key = projectKey(cwd)
     const mine = bgAll.filter((b) => b.project === key)
     return [...mine.filter((b) => b.status === 'running'), ...mine.filter((b) => b.status !== 'running').slice(0, 4)]
   }, [bgAll, cwd])
+  // 运行时保留原刷新频率；只有历史相对时间时按分钟刷新，空列表/未运行配置无需时钟。
+  const now = useNow(list.some((v) => isLive(v.run.status)) ? 5000 : list.some((v) => v.run.endedAt) || bg.length ? 60_000 : null)
   const has = (id: string | null) => !!id && (list.some((v) => v.id === id) || bg.some((b) => 'bg:' + b.id === id))
   const selId = has(sel) ? sel : ((list.find((v) => isLive(v.run.status)) ?? list.find((v) => v.run.runId))?.id ?? (bg[0] ? 'bg:' + bg[0].id : null))
   const select = (id: string) => useStore.setState({ svcSel: id })
@@ -245,7 +248,7 @@ export function ServicesTab({ cwd }: { taskId: string; cwd: string }) {
 // ---------- 输出控制台 ----------
 const URL_RE = /(https?:\/\/[^\s'"<>)\]]+)/g
 
-function Line({ l, q }: { l: ServiceLogLine; q: string }) {
+const Line = memo(function Line({ l, q }: { l: ServiceLogLine; q: string }) {
   const parts = l.text.split(URL_RE)
   const mark = (s: string, k: number): ReactNode => {
     if (!q) return s
@@ -273,7 +276,7 @@ function Line({ l, q }: { l: ServiceLogLine; q: string }) {
       )}
     </div>
   )
-}
+})
 
 function ServiceConsole({ id }: { id: string }) {
   const isBg = id.startsWith('bg:')

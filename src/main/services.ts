@@ -311,13 +311,13 @@ function matchPattern(p: string, text: string): boolean {
   return text.toLowerCase().includes(p.toLowerCase())
 }
 
-function readTail(l: Live, t: Tail | undefined, s: 'out' | 'err', final = false) {
-  if (!t) return
+function readTail(l: Live, t: Tail | undefined, s: 'out' | 'err', final = false): boolean {
+  if (!t) return false
   let size = 0
   try {
     size = fs.statSync(t.path).size
   } catch {
-    return
+    return false
   }
   if (size < t.off) t.off = 0 // 文件被截断
   let budget = 4 * 1024 * 1024
@@ -329,7 +329,7 @@ function readTail(l: Live, t: Tail | undefined, s: 'out' | 'err', final = false)
       fd = fs.openSync(t.path, 'r')
       fs.readSync(fd, buf, 0, len, t.off)
     } catch {
-      return
+      return false
     } finally {
       if (fd !== null) fs.closeSync(fd)
     }
@@ -350,6 +350,7 @@ function readTail(l: Live, t: Tail | undefined, s: 'out' | 'err', final = false)
     t.carry = Buffer.alloc(0)
     t.carryTicks = 0
   }
+  const pending = t.off < size
   // 原始输出文件太大：读完后截断（子进程以追加方式写入，截断后从头继续写）
   if (t.off > RAW_ROTATE && t.off >= size) {
     try {
@@ -359,6 +360,7 @@ function readTail(l: Live, t: Tail | undefined, s: 'out' | 'err', final = false)
       /* ignore */
     }
   }
+  return pending
 }
 
 function flushLog(l: Live) {
@@ -421,6 +423,7 @@ export function getLogs(id: string, runId?: string): { runId?: string; lines: Se
 export function setWatched(ids: string[]) {
   watched.clear()
   for (const i of ids) watched.add(i)
+  ensureLoops()
 }
 
 export function logText(id: string, runId?: string, errorsOnly = false): string {
@@ -858,6 +861,7 @@ function onExit(l: Live, code: number | null, signal: NodeJS.Signals | string | 
   saveDb()
   changed()
   settle(l)
+  ensureLoops()
 }
 
 // ---------- 停止 / 重启 / 输入 ----------
@@ -955,73 +959,96 @@ let tailTimer: NodeJS.Timeout | null = null
 let statTimer: NodeJS.Timeout | null = null
 let portTimer: NodeJS.Timeout | null = null
 let portBusy = false
+let statBusy = false
 
 function ensureLoops() {
-  if (!tailTimer) tailTimer = setInterval(tailTick, 250)
-  if (!statTimer) statTimer = setInterval(() => void statTick(), isWin ? 5000 : 3000)
-  schedulePorts(1200)
+  const live = [...lives.values()].some((l) => isLive(l.run.status))
+  // 后台命令的状态由会话事件更新；只有正在查看它的运行日志时才需要轮询。
+  const tail = live || [...bg.values()].some((b) => (b.status === 'running' || b.tailPending) && b.tail && watched.has('bg:' + b.id))
+  if (tail) {
+    if (!tailTimer) tailTimer = setInterval(tailTick, 250)
+  } else {
+    if (tailTimer) clearInterval(tailTimer)
+    tailTimer = null
+  }
+  if (live) {
+    if (!statTimer) statTimer = setInterval(() => void statTick(), isWin ? 5000 : 3000)
+    if (!portTimer && !portBusy) schedulePorts(1200)
+  } else {
+    if (statTimer) clearInterval(statTimer)
+    if (portTimer) clearTimeout(portTimer)
+    statTimer = portTimer = null
+  }
 }
 
 function tailTick() {
-  let any = false
   for (const l of lives.values()) {
     if (isLive(l.run.status)) {
-      any = true
       readTail(l, l.out, 'out')
       readTail(l, l.err, 'err')
     }
     flushLog(l)
   }
-  for (const b of bg.values()) if (b.tail && watched.has('bg:' + b.id)) bgReadTail(b)
-  if (!any && ![...bg.values()].some((b) => b.status === 'running')) {
-    if (tailTimer) clearInterval(tailTimer)
-    if (statTimer) clearInterval(statTimer)
-    tailTimer = statTimer = null
-  }
+  for (const b of bg.values()) if ((b.status === 'running' || b.tailPending) && b.tail && watched.has('bg:' + b.id)) bgReadTail(b, b.status !== 'running')
+  ensureLoops()
 }
 
 async function statTick() {
-  const live = [...lives.values()].filter((l) => isLive(l.run.status) && l.run.pid)
+  if (statBusy) return
+  const live = [...lives.values()].filter((l) => isLive(l.run.status) && l.run.pid).map((l) => ({ l, run: l.run }))
   if (!live.length) return
-  let rows: PsRow[] = []
+  statBusy = true
   try {
-    rows = await psTable()
-  } catch {
-    return
-  }
-  const present = new Set(rows.map((r) => r.pid))
-  for (const l of live) {
-    const pid = l.run.pid!
-    if ((l.run.adopted || !l.child) && rows.length && !present.has(pid) && !alive(pid)) {
-      onExit(l, null, null, '在 DeskCode 关闭期间已经结束')
-      continue
+    const rows = await psTable()
+    const present = new Set(rows.map((r) => r.pid))
+    let updated = false
+    for (const { l, run } of live) {
+      // 查询期间服务可能已停止或重启，不把旧进程的采样写入新的一次运行。
+      if (l.run !== run || !isLive(run.status)) continue
+      const pid = run.pid!
+      if ((run.adopted || !l.child) && rows.length && !present.has(pid) && !alive(pid)) {
+        onExit(l, null, null, '在 DeskCode 关闭期间已经结束')
+        continue
+      }
+      const tree = treeOf(rows, pid)
+      let cpu = 0
+      let kb = 0
+      for (const r of rows) if (tree.has(r.pid)) (cpu += r.cpu, (kb += r.rssKB))
+      const nextCpu = Math.round(cpu * 10) / 10
+      const nextMem = Math.round(kb / 1024)
+      if (run.cpu !== nextCpu || run.memMB !== nextMem) {
+        run.cpu = nextCpu
+        run.memMB = nextMem
+        updated = true
+      }
     }
-    const tree = treeOf(rows, pid)
-    let cpu = 0
-    let kb = 0
-    for (const r of rows) if (tree.has(r.pid)) (cpu += r.cpu, (kb += r.rssKB))
-    l.run.cpu = Math.round(cpu * 10) / 10
-    l.run.memMB = Math.round(kb / 1024)
+    if (updated) changed()
+  } catch {
+    /* 本轮采样失败，保留上次结果 */
+  } finally {
+    statBusy = false
   }
-  changed()
 }
 
 function schedulePorts(ms: number) {
   if (portTimer) clearTimeout(portTimer)
+  portTimer = null
+  if (![...lives.values()].some((l) => isLive(l.run.status) && l.run.pid)) return
   portTimer = setTimeout(() => void portTick(), ms)
 }
 
 async function portTick() {
   portTimer = null
-  const live = [...lives.values()].filter((l) => isLive(l.run.status) && l.run.pid)
+  const live = [...lives.values()].filter((l) => isLive(l.run.status) && l.run.pid).map((l) => ({ l, run: l.run }))
   if (!live.length || portBusy) return
   portBusy = true
   try {
     const [rows, ports] = await Promise.all([psTable(), listeningPorts()])
     // 子进程可能继承 DeskCode 自己的监听 socket（例如调试端口），这些端口不属于服务
     const own = new Set(ports.get(process.pid) ?? [])
-    for (const l of live) {
-      const tree = treeOf(rows, l.run.pid!)
+    for (const { l, run } of live) {
+      if (l.run !== run || !isLive(run.status)) continue
+      const tree = treeOf(rows, run.pid!)
       const set = new Set<number>()
       for (const p of tree) for (const port of ports.get(p) ?? []) if (!own.has(port)) set.add(port)
       const next = [...set].sort((a, b) => a - b).slice(0, 8)
@@ -1032,9 +1059,11 @@ async function portTick() {
       // 端口在启动前被占用时：等端口出现在自己的进程树里再算就绪
       if (l.run.status === 'starting' && l.def.ready.kind === 'port' && l.portBusyAtStart && set.has(l.def.ready.port)) markReady(l)
     }
+  } catch {
+    /* 本轮查询失败，保留下轮重试 */
   } finally {
     portBusy = false
-    if (live.length) schedulePorts(6000)
+    schedulePorts(6000)
   }
 }
 
@@ -1167,6 +1196,7 @@ export function logDirOf(id: string) {
 // ---------- Claude 的后台命令（只读：看输出、停止） ----------
 interface Bg extends BgTaskView {
   tail?: Tail
+  tailPending?: boolean // 已结束，但本轮 4 MB 读取预算内尚未读完
   lines: ServiceLogLine[]
   seq: number
 }
@@ -1180,7 +1210,7 @@ export function listBgTasks(): BgTaskView[] {
   return [...bg.values()]
     .sort((a, b) => b.startedAt - a.startedAt)
     .slice(0, 40)
-    .map(({ tail: _t, lines: _l, seq: _s, ...v }) => ({ ...v }))
+    .map(({ tail: _t, tailPending: _p, lines: _l, seq: _s, ...v }) => ({ ...v }))
 }
 
 export function bgUpsert(p: Partial<BgTaskView> & { id: string; taskId: string }) {
@@ -1203,7 +1233,7 @@ export function bgUpsert(p: Partial<BgTaskView> & { id: string; taskId: string }
       oplog('system', 'service.bg.end', { taskId: b.taskId, detail: `${b.command || b.description} · ${b.status}` })
     }
   }
-  if (b.status === 'running') ensureLoops()
+  ensureLoops()
   changed()
 }
 
@@ -1215,7 +1245,7 @@ export const bgRunningFor = (taskId: string) => [...bg.values()].some((b) => b.t
 
 function bgReadTail(b: Bg, final = false) {
   const l: Live = { def: { id: 'bg:' + b.id, ready: { kind: 'none' } } as any, run: emptyRun(), lines: b.lines, seq: b.seq, emitBuf: [], timers: [], waiters: [], logBytes: 0, logBuf: '', actor: 'agent' }
-  readTail(l, b.tail, 'out', final)
+  b.tailPending = readTail(l, b.tail, 'out', final)
   b.lines = l.lines
   b.seq = l.seq
   if (l.emitBuf.length) emit('services:log', { id: 'bg:' + b.id, lines: l.emitBuf })
@@ -1224,7 +1254,7 @@ function bgReadTail(b: Bg, final = false) {
 function bgLogs(id: string): { lines: ServiceLogLine[] } {
   const b = bg.get(id)
   if (!b) return { lines: [] }
-  if (b.tail) bgReadTail(b)
+  if (b.tail) bgReadTail(b, b.status !== 'running')
   return { lines: b.lines.slice(-MAX_LINES) }
 }
 

@@ -110,7 +110,15 @@ function ProjectNote({ cwd, name, onClose }: { cwd: string; name: string; onClos
 }
 
 export function Sidebar() {
-  const { tasks, activeId, view, notifs, perms, app, proj } = useStore()
+  const tasks = useStore((s) => s.tasks)
+  const activeId = useStore((s) => s.activeId)
+  const view = useStore((s) => s.view)
+  const notifs = useStore((s) => s.notifs)
+  const perms = useStore((s) => s.perms)
+  const app = useStore((s) => s.app)
+  const proj = useStore((s) => s.proj)
+  const draftCwd = useStore((s) => s.draft.cwd)
+  const operations = useStore((s) => s.taskOperation)
   const openTask = useStore((s) => s.openTask)
   const openNew = useStore((s) => s.openNew)
   const setView = useStore((s) => s.setView)
@@ -145,6 +153,11 @@ export function Sidebar() {
   const [more, setMore] = useState<Record<string, boolean>>({})
   const [showArchived, setShowArchived] = useState(false)
   const [menu, setMenu] = useState<{ x: number; y: number; ts: TaskListItem[]; move?: boolean } | null>(null)
+  // 仅在右键菜单打开时跟踪该任务的可操作状态。
+  const selectedId = menu?.ts[0]?.id
+  useStore((s) => selectedId ? s.loadingHistory[selectedId] : false)
+  useStore((s) => selectedId ? s.taskSettingsBusy[selectedId] : false)
+  useStore((s) => selectedId ? s.timelines[selectedId]?.some((x) => x.kind === 'compact' && x.phase === 'running') : false)
   const [renaming, setRenaming] = useState<string | null>(null)
   const [delTasks, setDelTasks] = useState<TaskListItem[] | null>(null)
   const [pmenu, setPmenu] = useState<{ x: number; y: number; cwd: string } | null>(null)
@@ -481,8 +494,8 @@ export function Sidebar() {
       { value: 'd1', label: '', divider: true },
       ...sessionMenuItems(t.id),
       { value: 'dsession', label: '', divider: true },
-      { value: 'term', label: '在终端中继续', hint: t.sessionPending ? '新会话尚未写入，暂不可恢复' : undefined, disabled: !!t.sessionPending || !!useStore.getState().taskOperation[t.id], icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.activeSessionId || t.id)) },
-      { value: 'copy', label: '复制终端恢复命令', disabled: !!t.sessionPending || !!useStore.getState().taskOperation[t.id], icon: <Copy size={14} />, onClick: () => { void navigator.clipboard.writeText(resumeCommand(app.platform, t.cwd, t.activeSessionId || t.id)).then(() => toast('已复制当前会话恢复命令'), () => toast('复制失败，请重试')) } },
+      { value: 'term', label: '在终端中继续', hint: t.sessionPending ? '新会话尚未写入，暂不可恢复' : undefined, disabled: !!t.sessionPending || !!operations[t.id], icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.activeSessionId || t.id)) },
+      { value: 'copy', label: '复制终端恢复命令', disabled: !!t.sessionPending || !!operations[t.id], icon: <Copy size={14} />, onClick: () => { void navigator.clipboard.writeText(resumeCommand(app.platform, t.cwd, t.activeSessionId || t.id)).then(() => toast('已复制当前会话恢复命令'), () => toast('复制失败，请重试')) } },
       { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示所在文件夹' : '在资源管理器中显示所在文件夹', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(t.cwd) },
       { value: 'd2', label: '', divider: true },
       { value: 'del', label: '删除任务…', icon: <Trash2 size={14} />, danger: true, onClick: () => setDelTasks([t]) }
@@ -764,7 +777,7 @@ export function Sidebar() {
                     文件夹不见了 · <b role="button" tabIndex={0} data-tip="选择项目文件夹的新位置，恢复项目关联" onClick={() => void relocate(g.cwd)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void relocate(g.cwd) } }}>找到改名后的文件夹</b> · <b role="button" tabIndex={0} data-tip="从侧栏隐藏项目，不删除磁盘文件或会话记录" onClick={() => setRmProj(g.cwd)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setRmProj(g.cwd) } }}>移除</b>
                   </div>
                 ) : (
-                  <button className={cx('proj-empty', view === 'new' && useStore.getState().draft.cwd === g.cwd && 'on')} onClick={() => openNew(g.cwd)}>
+                  <button className={cx('proj-empty', view === 'new' && draftCwd === g.cwd && 'on')} onClick={() => openNew(g.cwd)}>
                     还没有任务 · <b>新建任务</b>
                   </button>
                 ))}

@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import * as store from './store'
 import { oplog, onOpLog, readOpLog, exportOpLogCsv } from './oplog'
 import * as engine from './engine'
+import { streamDisplay } from './streamDisplay'
 import { initNotify, refreshBadge, setActiveTask } from './notify'
 import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './updater'
 import { cancelLogin, checkEnv, installClaude, installGit, openInTerminal, startLogin } from './env'
@@ -30,6 +31,8 @@ let win: BrowserWindow | null = null
 const emit = (channel: string, payload: any) => {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
 }
+
+const display = streamDisplay(emit, () => !!win && !win.isDestroyed() && win.isFocused())
 
 function createWindow() {
   const isMac = process.platform === 'darwin'
@@ -63,6 +66,7 @@ function createWindow() {
       plugins: true // 内置 PDF 预览
     }
   })
+  win.on('closed', display.flushAll)
   win.on('close', (e) => {
     // 安装询问 / helper 启动期间保留窗口；失败后必须还能显示错误。
     if (!quitReady && (exitKind === 'update' || process.platform !== 'darwin')) {
@@ -77,6 +81,7 @@ function createWindow() {
     } catch {
       /* ignore */
     }
+    display.flushAll()
     emit('app:focus', null)
   })
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -750,7 +755,7 @@ if (!gotLock) {
     store.initStore()
     nativeTheme.themeSource = store.getSettings().theme
     files.installFileProtocol()
-    engine.setEmitter(emit)
+    engine.setEmitter(display.emit)
     initModels(emit)
     initNotify(() => win, emit)
     // 上次退出 / 崩溃时还在等你确认的事项，现在已经没有对应的请求了：标为已取消，并在任务里提醒

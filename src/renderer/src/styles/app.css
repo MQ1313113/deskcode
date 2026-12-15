@@ -2323,3 +2323,8 @@ html[data-platform='win32'] .task-view .pv-head { height: 96px; padding-top: 50p
 .composer.narrower .model-chip { max-width: 96px; }
 .composer-setting-status { padding: 0 14px 9px; color: var(--text-3); font-size: 12px; line-height: 1.5; }
 .composer-setting-status.error { color: var(--err); user-select: text; }
+
+/* 保留状态与审批提示，只暂停后台的循环动画。 */
+.dc-inactive :is(.spin, .shimmer, .badge.hot, .dots i, .alert-banner .ring, .vchip.new .vc-dot, .compact-indeterminate > i),
+.dc-inactive .st.waiting::after, .dc-inactive .msg-ai.streaming .md > :last-child::after,
+.dc-inactive .svc-badge.running::before, .dc-inactive .svc-pill .dot { animation-play-state: paused !important; }

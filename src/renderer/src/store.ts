@@ -275,19 +275,31 @@ function builderFor(id: string): TimelineBuilder {
   return b
 }
 
-function scheduleFlush(id: string) {
+let flushDue = 0
+function flushTimelines() {
+  if (flushTimer) clearTimeout(flushTimer)
+  flushTimer = null
+  if (!dirty.size) return
+  const next = { ...useStore.getState().timelines }
+  for (const id of dirty) {
+    const builder = builders.get(id)
+    if (builder) next[id] = builder.items
+  }
+  dirty.clear()
+  useStore.setState({ timelines: next })
+}
+
+function scheduleFlush(id: string, delta = false) {
   dirty.add(id)
-  if (flushTimer) return
-  flushTimer = setTimeout(() => {
-    flushTimer = null
-    const next = { ...useStore.getState().timelines }
-    for (const d of dirty) {
-      const b = builders.get(d)
-      if (b) next[d] = b.items
-    }
-    dirty.clear()
-    useStore.setState({ timelines: next })
-  }, 40)
+  const s = useStore.getState()
+  // 只对连续增量降频；结构变化和异常可提前唤醒刷新，不能被不停到达的片段无限推迟。
+  const background = document.hidden || s.view !== 'task' || s.activeId !== id
+  const delay = !delta ? 35 : background ? 1000 : document.hasFocus() ? 85 : 350
+  const due = performance.now() + delay
+  if (flushTimer && flushDue <= due) return
+  if (flushTimer) clearTimeout(flushTimer)
+  flushDue = due
+  flushTimer = setTimeout(flushTimelines, delay)
 }
 
 function patchTask(id: string, p: Partial<TaskListItem>) {
@@ -367,6 +379,16 @@ export const useStore = create<State>((set, get) => ({
     settings.defaultPermissionMode = normalizePermissionMode(settings.defaultPermissionMode)
     set({ app, settings, draft: { cwd: '', mode: settings.defaultPermissionMode, model: settings.defaultModel } })
 
+    // 最小化与失焦时不持续播放装饰动画；重新显示时不用等下一片。
+    const syncVisibility = () => {
+      document.documentElement.classList.toggle('dc-inactive', document.hidden || !document.hasFocus())
+      if (!document.hidden) flushTimelines()
+    }
+    document.addEventListener('visibilitychange', syncVisibility)
+    window.addEventListener('focus', syncVisibility)
+    window.addEventListener('blur', syncVisibility)
+    syncVisibility()
+
     // ---- 事件接线 ----
     api.on('task:event', ({ taskId, msg }) => {
       historyEvents.get(taskId)?.push(msg)
@@ -376,7 +398,8 @@ export const useStore = create<State>((set, get) => ({
         b.addNotice('error', `任务异常中断：${msg.error}`)
         changed = true
       } else changed = b.apply(msg)
-      if (changed) scheduleFlush(taskId)
+      if (changed) scheduleFlush(taskId, msg.type === 'stream_event' && msg.event?.type === 'content_block_delta')
+      if (msg?.type === 'result' || msg?.type === 'deskcode_error' || msg?.error) flushTimelines()
       if (msg?.type === 'system' && msg.subtype === 'status' && msg.status === 'compacting') {
         const last = b.items.findLast((x) => x.kind === 'compact')
         const before = get().context[taskId]
@@ -639,6 +662,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async openTask(id) {
+    if (dirty.has(id)) flushTimelines()
     set((s) => ({ view: 'task', activeId: id, findOpen: s.activeId === id ? s.findOpen : false, ...(s.preview && s.preview.taskId !== id ? { preview: null, previewFull: false } : {}) }))
     void api.ui.setActiveTask(id)
     const t = get().tasks.find((x) => x.id === id)

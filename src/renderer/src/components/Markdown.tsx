@@ -57,13 +57,13 @@ function Pre({ children }: { children?: ReactNode }) {
   )
 }
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text, streaming }: { text: string; streaming?: boolean }) {
   const ctx = useContext(MdCtx)
   return (
     <div className="md">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
+        rehypePlugins={streaming ? [] : [[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         urlTransform={(u) => (/^file:/i.test(u) ? u : defaultUrlTransform(u))}
         components={{
           pre: Pre as any,

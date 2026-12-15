@@ -12,7 +12,6 @@ export type TItem =
       id: string // tool_use_id
       name: string
       input: any
-      partial?: string
       status: 'running' | 'done' | 'error'
       result?: string
       resultData?: any
@@ -73,6 +72,7 @@ export class TimelineBuilder {
   items: TItem[] = []
   private msgId = '' // 当前流式消息 id
   private opts: BuilderOptions
+  private toolBlocks = new Map<number, { id: string; parts: string[] }>()
   private toolIndex = new Map<string, TItem & { kind: 'tool' }>()
   private riskKeys = new Set<string>()
   private sessionId: string
@@ -152,6 +152,7 @@ export class TimelineBuilder {
         this.msgId = ''
         this.sessionId = m.sessionId
         this.statusCompactId = ''
+        this.toolBlocks.clear()
         this.toolIndex.clear()
         this.items = [...this.items, { kind: 'session', id: `session:${m.sessionId}:${m.at}`, sessionId: m.sessionId, sessionKind: m.kind, ts: m.at }]
         return true
@@ -223,6 +224,7 @@ export class TimelineBuilder {
     const now = Date.now()
     switch (ev.type) {
       case 'message_start':
+        this.toolBlocks.clear()
         this.msgId = ev.message?.id ?? ''
         return false
       case 'content_block_start': {
@@ -238,8 +240,9 @@ export class TimelineBuilder {
         }
         if (b?.type === 'tool_use') {
           if (!this.toolIndex.has(b.id)) {
-            const t: TItem & { kind: 'tool' } = { kind: 'tool', id: b.id, name: b.name, input: b.input ?? {}, partial: '', status: 'running', ts: now, msgId: this.msgId }
+            const t: TItem & { kind: 'tool' } = { kind: 'tool', id: b.id, name: b.name, input: b.input ?? {}, status: 'running', ts: now, msgId: this.msgId }
             this.toolIndex.set(b.id, t)
+            this.toolBlocks.set(idx, { id: b.id, parts: [] })
             this.items = [...this.items, t]
             return true
           }
@@ -252,7 +255,7 @@ export class TimelineBuilder {
         const id = `s:${this.msgId}:${idx}`
         if (d?.type === 'text_delta' || d?.type === 'thinking_delta') {
           const field = d.type === 'text_delta' ? d.text : d.thinking
-          const pos = this.items.findIndex((x) => x.id === id)
+          const pos = this.items.findLastIndex((x) => x.id === id)
           if (pos >= 0) {
             const it = this.items[pos] as any
             const next = [...this.items]
@@ -262,29 +265,27 @@ export class TimelineBuilder {
           }
         }
         if (d?.type === 'input_json_delta') {
-          // 找到最近一个 running 的工具（按 msgId 与出现顺序）
-          for (let i = this.items.length - 1; i >= 0; i--) {
-            const it = this.items[i]
-            if (it.kind === 'tool' && it.status === 'running' && it.msgId === this.msgId) {
-              const copy = { ...it, partial: (it.partial ?? '') + (d.partial_json ?? '') }
-              try {
-                copy.input = JSON.parse(copy.partial || '{}')
-              } catch {
-                /* 尚未完整 */
-              }
-              this.toolIndex.set(copy.id, copy)
-              const next = [...this.items]
-              next[i] = copy
-              this.items = next
-              return true
-            }
-          }
+          // 不完整的 JSON 没有可展示的字段。按块收集，避免每片都抛解析异常、拷贝整条时间线。
+          const block = this.toolBlocks.get(idx)
+          if (block && typeof d.partial_json === 'string') block.parts.push(d.partial_json)
         }
         return false
       }
       case 'content_block_stop': {
+        const block = this.toolBlocks.get(ev.index)
+        if (block) {
+          this.toolBlocks.delete(ev.index)
+          const tool = this.toolIndex.get(block.id)
+          if (!tool || tool.status !== 'running' || !block.parts.length) return false
+          let input: unknown
+          try { input = JSON.parse(block.parts.join('')) } catch { return false }
+          if (!input || typeof input !== 'object' || Array.isArray(input)) return false
+          this.replaceTool({ ...tool, input })
+          this.items = [...this.items]
+          return true
+        }
         const id = `s:${this.msgId}:${ev.index}`
-        const pos = this.items.findIndex((x) => x.id === id)
+        const pos = this.items.findLastIndex((x) => x.id === id)
         if (pos >= 0) {
           const next = [...this.items]
           next[pos] = { ...(next[pos] as any), streaming: false }
@@ -349,7 +350,8 @@ export class TimelineBuilder {
       } else if (b.type === 'tool_use') {
         const existing = this.toolIndex.get(b.id)
         if (existing) {
-          const copy: TItem & { kind: 'tool' } = { ...existing, name: b.name, input: b.input ?? {}, partial: undefined }
+          for (const [index, block] of this.toolBlocks) if (block.id === b.id) this.toolBlocks.delete(index)
+          const copy: TItem & { kind: 'tool' } = { ...existing, name: b.name, input: b.input ?? {} }
           this.replaceTool(copy)
           // 若 existing 位于 arr 内，replaceTool 已处理；否则忽略
         } else {
@@ -436,6 +438,7 @@ export class TimelineBuilder {
   }
 
   private onResult(m: any): boolean {
+    this.toolBlocks.clear()
     const rawText = Array.isArray(m.errors) ? m.errors.join('\n') : typeof m.result === 'string' ? m.result : ''
     // 用户中断时 CLI 会带上内部诊断行（[ede_diagnostic] …），不是真正的错误，也不该展示给用户
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)

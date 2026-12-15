@@ -7,7 +7,10 @@ import { Select } from './ui'
 import { TaskSetupRow } from './TaskSetup'
 
 export function NewTask() {
-  const { draft, projects, app, proj } = useStore()
+  const draft = useStore((s) => s.draft)
+  const projects = useStore((s) => s.projects)
+  const app = useStore((s) => s.app)
+  const proj = useStore((s) => s.proj)
   const patch = useStore((s) => s.patchDraft)
   const start = useStore((s) => s.startTask)
   const refreshProjects = useStore((s) => s.refreshProjects)

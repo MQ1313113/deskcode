@@ -364,7 +364,7 @@ const UserMsg = memo(function UserMsg({ it, taskId, cwd }: { it: Extract<TItem, 
 const AssistantText = memo(function AssistantText({ it }: { it: Extract<TItem, { kind: 'text' }> }) {
   return (
     <div className={cx('msg-ai', it.streaming && 'streaming')} data-tid={it.id}>
-      <Markdown text={it.text} />
+      <Markdown text={it.text} streaming={it.streaming} />
       {!it.streaming && (
         <div className="msg-actions">
           <button className="icon-btn sm" data-tip="复制这条 Claude 回复" aria-label="复制这条 Claude 回复" onClick={() => copyText(it.text)}>
@@ -418,7 +418,7 @@ const Turn = memo(function Turn({ it }: { it: Extract<TItem, { kind: 'turn' }> }
   return <div className="turn-line"><span />{parts.join(' · ') || '已完成'}<span /></div>
 })
 
-function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; taskId?: string }) {
+const Item = memo(function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; taskId?: string }) {
   switch (it.kind) {
     case 'user':
       return <UserMsg it={it} taskId={taskId} cwd={cwd} />
@@ -439,7 +439,7 @@ function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; taskId?: string })
     case 'turn':
       return <Turn it={it} />
   }
-}
+})
 
 export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; cwd?: string; nested?: boolean; taskId?: string }) {
   const outputs = useStore((s) => (taskId ? s.outputs[taskId] : undefined))
