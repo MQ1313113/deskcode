@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, PanelRight, SquareTerminal } from 'lucide-react'
+import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, PanelRight } from 'lucide-react'
 import { api } from '../api'
 import { EMPTY_ITEMS, selectActiveTask, useStore } from '../store'
-import { baseName, cx, homeShort, resumeCommand } from '../utils'
+import { baseName, cx, homeShort } from '../utils'
 import { clearHighlight, collectRanges, setHighlight, tokensOf } from '../highlight'
 import { LostBanner, PendingCards } from './Cards'
 import { Composer } from './Composer'
@@ -14,6 +14,7 @@ import { ServicePills } from './Services'
 import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
 import { MEM_SHORT } from './TaskSetup'
+import { ActiveSessionTerminal, SessionMenu } from './SessionControls'
 
 const STATE_LABEL: Record<string, string> = { idle: '空闲', running: '运行中', waiting: '等待你确认', error: '出错' }
 
@@ -58,6 +59,9 @@ export function TaskView() {
   const findOpen = useStore((s) => s.findOpen)
   const jump = useStore((s) => s.jump)
   const openPreview = useStore((s) => s.openPreview)
+  const sessionJump = useStore((s) => s.sessionJump)
+  const operation = useStore((s) => task ? s.taskOperation[task.id] : undefined)
+  const compacting = items.some((x) => x.kind === 'compact' && x.phase === 'running')
 
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -116,10 +120,35 @@ export function TaskView() {
     return () => clearTimeout(timer)
   }, [jump, task, loading, items])
 
+  // 合并历史不另开会话页；定位新会话分隔线，老会话仍直接显示在上方。
+  useEffect(() => {
+    if (!sessionJump || sessionJump.taskId !== task?.id || loading) return
+    const timer = setTimeout(() => {
+      const root = scroller.current
+      if (!root) return
+      const boundaries = [...root.querySelectorAll<HTMLElement>('[data-session-id]')]
+      const el = sessionJump.sessionId ? boundaries.find((x) => x.dataset.sessionId === sessionJump.sessionId) : boundaries[boundaries.length - 1]
+      stick.current = false
+      setShowJump(true)
+      if (el) {
+        el.scrollIntoView({ block: 'center' })
+        el.classList.add('flash')
+        setTimeout(() => el.classList.remove('flash'), 2000)
+      } else {
+        root.scrollTop = 0
+        if (!sessionJump.sessionId) useStore.getState().toast('本任务尚无会话切换分隔线，已显示完整历史')
+      }
+      useStore.setState({ sessionJump: null })
+    }, 80)
+    return () => clearTimeout(timer)
+  }, [sessionJump, task?.id, loading, items])
+
   if (!task) return null
   const running = task.state === 'running' || task.state === 'waiting'
   const last = items[items.length - 1]
-  const showWorking = task.state === 'running' && !(last?.kind === 'text' && last.streaming)
+  const showWorking = task.state === 'running' && !compacting && !(last?.kind === 'text' && last.streaming)
+  const sessionId = task.activeSessionId || task.id
+  const composerKey = `${task.id}:${sessionId}`
 
   return (
     <div className="view task-view">
@@ -172,9 +201,8 @@ export function TaskView() {
                 {git.dirty > 0 && <i className="dirty">{git.dirty}</i>}
               </span>
             )}
-            <button className="icon-btn task-terminal" data-tip="在终端中继续当前会话" aria-label="在终端中继续当前会话" onClick={() => void api.env.openTerminal(resumeCommand(app.platform, task.cwd, task.id))}>
-              <SquareTerminal size={16} />
-            </button>
+            <ActiveSessionTerminal taskId={task.id} />
+            <SessionMenu key={task.id} taskId={task.id} />
           </div>
           <button className={cx('icon-btn task-panel-toggle', (rightOpen || !!preview) && 'on')} data-tip={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} aria-label={rightOpen || preview ? '收起右侧面板或预览' : '展开右侧面板'} aria-expanded={rightOpen || !!preview} aria-controls="task-side-panel" onClick={() => toggleRight()}>
             <PanelRight size={16} />
@@ -224,8 +252,10 @@ export function TaskView() {
             <PendingCards key={task.id} taskId={task.id} cwd={task.cwd} />
             {task.lostPerm && nPending === 0 && <LostBanner key={task.id} taskId={task.id} lost={task.lostPerm} />}
             <Composer
-              key={task.id}
-              draftKey={task.id}
+              key={composerKey}
+              draftKey={composerKey}
+              taskId={task.id}
+              sessionBusy={!!operation || compacting || loading}
               cwd={task.cwd}
               mode={task.permissionMode}
               model={task.model}
@@ -245,7 +275,7 @@ export function TaskView() {
               <span title={task.cwd}>{homeShort(task.cwd, app.home)}</span>
               {task.workDirFrom && <span title={`整理前这个任务在 ${task.workDirFrom} 里工作，以前做的文件还在那里`}>· 以前的文件在 {baseName(task.workDirFrom)}</span>}
               {info?.model && <span>· {info.model}</span>}
-              <span className="sid" title="会话 ID（终端可用 claude --resume 恢复）">· {task.id.slice(0, 8)}</span>
+              <span className="sid" title={task.sessionPending ? `当前新会话尚未写入历史：${sessionId}` : `当前会话 ID：${sessionId}（终端可用 claude --resume 恢复）`}>· {sessionId.slice(0, 8)}{task.sessionPending && ' · 待写入'}</span>
             </div>
           </div>
         </div>

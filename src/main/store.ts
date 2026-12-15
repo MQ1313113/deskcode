@@ -201,6 +201,13 @@ export function upsertTaskMeta(id: string, p: Partial<TaskMeta>): TaskMeta {
   tasksFile.save()
   return next
 }
+/** 切换会话不能依赖防抖写盘，避免立即退出后重新绑定到旧会话。 */
+export function commitTaskSession(task: TaskMeta): boolean {
+  const data = { ...allTaskMeta(), [task.id]: { ...task, permissionMode: normalizePermissionMode(task.permissionMode) } }
+  if (!tasksFile.replaceAndSave(data)) return false
+  normalizedTasks = data
+  return true
+}
 export function deleteTaskMeta(id: string) {
   delete tasksFile.data[id]
   tasksFile.save()

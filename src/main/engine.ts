@@ -6,7 +6,10 @@ import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropi
 import { z } from 'zod'
 import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
-import { addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, projectPrefs, touchProject, trustPath, upsertTaskMeta } from './store'
+import type { SessionAction, SessionKind, SessionPart, ContextInfo } from '@shared/context'
+import { riskDetails } from '@shared/context'
+import { summarizeContext, getParts, sessionOwners, readConversation, sessionOf } from './sessions'
+import { commitTaskSession, addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, projectPrefs, touchProject, trustPath, upsertTaskMeta } from './store'
 import { carryProjectMemory, clearMemory, copyMemory, createTaskDir, listMemory, memoryZoneOf, projectMemoryDir, readMemoryFile, samePlace, taskMemoryDir } from './taskdir'
 import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
@@ -78,6 +81,9 @@ interface PendingPerm {
 }
 
 interface Runtime {
+  sessionId: string
+  usageRevision: number
+  manualCompact?: boolean
   taskId: string
   cwd: string
   q: Query
@@ -208,20 +214,23 @@ export async function listTasks(): Promise<TaskListItem[]> {
   const metas = allTaskMeta()
   const out = new Map<string, TaskListItem>()
   const defaults = getSettings()
+  const owners = sessionOwners(metas)
   for (const s of sessions) {
-    const meta = metas[s.sessionId]
+    const id = owners.get(s.sessionId) ?? s.sessionId
+    const meta = metas[id]
+    if (meta?.activeSessionId && s.sessionId !== meta.activeSessionId) continue
     if (!meta && !s.firstPrompt && !s.customTitle) continue
     // 文件夹改过名：改名前开始的会话归到新文件夹；原文件夹删了、改在项目文件夹里继续的，以记下的为准
-    const cwd = (meta?.orphanFrom || meta?.workDirFrom || meta?.dirMode) && meta.cwd ? meta.cwd : mapMoved(s.cwd ?? meta?.cwd ?? '', s.createdAt)
+    const cwd = (meta?.activeSessionId || meta?.orphanFrom || meta?.workDirFrom || meta?.dirMode) && meta.cwd ? meta.cwd : mapMoved(s.cwd ?? meta?.cwd ?? '', s.createdAt)
     const home = homeFor(meta, cwd)
-    const st = stateOf(s.sessionId)
-    out.set(s.sessionId, {
-      id: s.sessionId,
+    const st = stateOf(id)
+    out.set(id, {
+      id, activeSessionId: meta?.activeSessionId, sessions: meta?.sessions, sessionPending: meta?.sessionPending,
       cwd,
-      title: (stripAttachmentText(s.customTitle || '') || meta?.title || stripAttachmentText(s.firstPrompt || '') || stripAttachmentText(s.summary || '') || '新任务').replace(/\s+/g, ' ').slice(0, 80),
+      title: ((meta?.activeSessionId && meta.title) || stripAttachmentText(s.customTitle || '') || meta?.title || stripAttachmentText(s.firstPrompt || '') || stripAttachmentText(s.summary || '') || '新任务').replace(/\s+/g, ' ').slice(0, 80),
       pinned: meta?.pinned ?? false,
       archived: meta?.archived ?? false,
-      createdAt: s.createdAt ?? meta?.createdAt ?? s.lastModified,
+      createdAt: (meta?.activeSessionId ? meta.createdAt : s.createdAt) ?? meta?.createdAt ?? s.lastModified,
       updatedAt: Math.max(s.lastModified, meta?.updatedAt ?? 0),
       permissionMode: normalizePermissionMode(meta ? meta.permissionMode : defaults.defaultPermissionMode),
       model: meta?.model ?? '',
@@ -248,7 +257,7 @@ export async function listTasks(): Promise<TaskListItem[]> {
   // 刚创建、尚未写入会话文件的任务
   for (const meta of Object.values(metas)) {
     if (out.has(meta.id)) continue
-    if (meta.source !== 'desk') continue
+    if (meta.source !== 'desk' && !meta.activeSessionId) continue
     const home = homeFor(meta, meta.cwd)
     out.set(meta.id, { ...meta, group: groupOf(meta, home), home, ...stateOf(meta.id) })
   }
@@ -514,9 +523,11 @@ export async function runDirOf(taskId: string): Promise<string | null> {
 }
 
 export function sendMessage(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
+  if (switching.has(taskId)) return Promise.reject(new Error('正在切换会话，本条消息未发送。'))
   return withTaskInput(taskId, () => sendMessageUnlocked(taskId, text, images, rawFiles))
 }
-async function sendMessageUnlocked(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
+async function sendMessageUnlocked(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[], compact = false) {
+  if (runtimes.get(taskId)?.manualCompact) throw new Error('请等本次压缩结束后再发送。')
   const files = sanitizeFiles(rawFiles)
   let rt = runtimes.get(taskId)
   const meta = getTaskMeta(taskId)
@@ -528,7 +539,8 @@ async function sendMessageUnlocked(taskId: string, text: string, images: ImageAt
     rt = undefined
   }
   if (!rt) {
-    const info = await findSession(taskId)
+    const info = await findSession(sessionOf(taskId, meta))
+    const createFresh = !!meta?.sessionPending && !info
     let cwd = meta?.cwd || mapMoved(info?.cwd ?? '', info?.createdAt)
     const notes: Note[] = []
     // 原来的文件夹已经删了、任务又被移进了某个项目：改在项目文件夹里继续对话
@@ -546,7 +558,7 @@ async function sendMessageUnlocked(taskId: string, text: string, images: ImageAt
     if (!isTrusted(cwd)) throw new Error('UNTRUSTED')
     const mode = normalizePermissionMode(meta ? meta.permissionMode : getSettings().defaultPermissionMode)
     upsertTaskMeta(taskId, { cwd, permissionMode: mode, source: meta?.source ?? 'terminal' })
-    rt = await startRuntime(taskId, cwd, true, mode, meta?.model ?? '')
+    rt = await startRuntime(taskId, cwd, !createFresh, mode, meta?.model ?? '')
     // 续接的会话沿用开始时的系统提示（Claude Code 在会话里存了快照），所以改名说明放进这次的用户消息里
     const mv = movedNote(info?.cwd, info?.createdAt, cwd, meta?.movedNotedAt)
     if (mv) notes.push({ text: mv.text, patch: { movedNotedAt: mv.at } })
@@ -558,7 +570,16 @@ async function sendMessageUnlocked(taskId: string, text: string, images: ImageAt
     if (rt.memKey && rt.memKey !== (fresh?.memoryNotedFor ?? 'default')) notes.push({ text: memoryNote(rt, cwd, rt.env), patch: { memoryNotedFor: rt.memKey } })
     if (notes.length) rt.notes = notes
   }
-  await pushUser(rt, text, images, files)
+  if (compact) {
+    // 原生命令必须是单个字符串；工作目录变更提醒留到下一条普通输入。
+    const commands = await rt.q.supportedCommands()
+    if (!commands.some((c) => c.name === 'compact')) throw new Error('当前 Claude Code 未提供原生压缩命令。')
+    rt.manualCompact = true
+  }
+  try { await pushUser(rt, text, images, files) } catch (error) {
+    rt.manualCompact = false
+    throw error
+  }
 }
 
 /** 任务被移进了别的项目：告诉 Claude 项目文件夹在哪、项目说明在哪 */
@@ -656,7 +677,7 @@ async function pushUser(rt: Runtime, text: string, images: ImageAttachment[], fi
   oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: (text.trim() ? text : '') + (att ? `${text.trim() ? ' ' : ''}[${att}${files.length ? '：' + files.map((f) => f.name).join('、').slice(0, 200) : ''}]` : '') })
   setState(rt, 'running')
   let content = buildContent(text, images, files)
-  if (rt.notes?.length) {
+  if (rt.notes?.length && !rt.manualCompact) {
     // 以 system-reminder 形式放在消息最前面：Claude 能看到，历史记录和搜索里不显示
     const reminder = { type: 'text' as const, text: `<system-reminder>\n${rt.notes.map((n) => n.text).join('\n\n')}\n</system-reminder>` }
     content = [reminder, ...(typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content)]
@@ -844,7 +865,8 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const input = new InputQueue()
   const abort = new AbortController()
 
-  const rt: Runtime = { taskId, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, serviceActions: 0, model, effort, modelContext, queuedInputs: 0 }
+  const sessionId = sessionOf(taskId, getTaskMeta(taskId))
+  const rt: Runtime = { taskId, sessionId, usageRevision: 0, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, serviceActions: 0, model, effort, modelContext, queuedInputs: 0 }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
   // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
   const meta0 = getTaskMeta(taskId)
@@ -955,8 +977,8 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   if (effort) options.effort = effort
   if (rt.extraDir) options.additionalDirectories = [rt.extraDir]
   if (mem.settings) options.settings = mem.settings as Options['settings']
-  if (resume) options.resume = taskId
-  else options.sessionId = taskId
+  if (resume) options.resume = sessionId
+  else options.sessionId = sessionId
 
   rt.q = sdk.query({ prompt: input, options })
   runtimes.set(taskId, rt)
@@ -1144,6 +1166,11 @@ function trackBackground(rt: Runtime, msg: any) {
 
 function onMessage(rt: Runtime, msg: any) {
   if (rt.retired || runtimes.get(rt.taskId) !== rt) return
+  if (msg.type === 'system' && msg.subtype === 'compact_boundary' && !msg.parent_tool_use_id) {
+    const count = (getTaskMeta(rt.taskId)?.compactCount ?? 0) + 1
+    upsertTaskMeta(rt.taskId, { compactCount: count, contextSnapshot: undefined })
+    rt.usageRevision++
+  }
   emit('task:event', { taskId: rt.taskId, msg })
   try {
     trackBackground(rt, msg)
@@ -1178,10 +1205,13 @@ function onMessage(rt: Runtime, msg: any) {
 
   if (msg.type === 'result') {
     void collectTurnOutputs(rt)
-    const rawText = Array.isArray(msg.errors) ? msg.errors.join('; ') : typeof msg.result === 'string' ? msg.result : ''
+    const rawText = Array.isArray(msg.errors) && msg.errors.length ? msg.errors.join('; ') : typeof msg.result === 'string' ? msg.result : ''
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)
     const failed = !diagnostic && (msg.is_error || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error') && msg.subtype !== 'error_during_execution'))
-    upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: true })
+    rt.manualCompact = false
+    upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: true, sessionPending: false,
+      lastError: failed && riskDetails(rawText) ? rawText.slice(0, 4000) : undefined })
+    if (!failed && !rt.interrupted) void contextUsage(rt.taskId)
     rt.queuedInputs = Math.max(0, rt.queuedInputs - 1)
     if (rt.pending.size === 0 && rt.queuedInputs === 0) setState(rt, 'idle')
     // 这一轮进行中项目文件夹被改了名 / 项目归属或项目说明变了：稍后关掉进程，下次按新的设置继续
@@ -1496,7 +1526,8 @@ export function setModel(taskId: string, model: string) {
       if (effortError(effort, list.source === 'cli' ? effortModelFor(model, list.models) : undefined)) effort = ''
     }
     // 不在运行中 setModel：新模型可能不支持旧 effort，且不能改变已入队的输入。
-    upsertTaskMeta(taskId, { cwd, model, effort })
+    upsertTaskMeta(taskId, { cwd, model, effort, contextSnapshot: undefined })
+    emit('task:context', { taskId, info: null })
     if (previous !== effort) oplog('system', 'task.effort', { taskId, cwd, detail: `${previous} → 默认（新模型未明确支持原档位）；下一条消息生效` })
     oplog('user', 'task.model', { taskId, cwd, detail: `${model || '默认'}；下一条消息生效` })
     emit('tasks:changed', null)
@@ -1530,7 +1561,7 @@ export async function renameTask(taskId: string, title: string) {
   upsertTaskMeta(taskId, { title: t })
   try {
     const sdk = await loadSdk()
-    await sdk.renameSession(taskId, t)
+    await sdk.renameSession(sessionOf(taskId, getTaskMeta(taskId)), t)
   } catch {
     /* 会话文件可能尚未生成 */
   }
@@ -1545,39 +1576,157 @@ export function patchTask(taskId: string, p: Partial<Pick<TaskMeta, 'pinned' | '
   void prev
 }
 
-export async function deleteTask(taskId: string) {
+export function deleteTask(taskId: string) {
+  return withTaskInput(taskId, () => deleteUnlocked(taskId))
+}
+async function deleteUnlocked(taskId: string) {
   const rt = runtimes.get(taskId)
   if (rt) {
     retireRuntime(rt, '任务已删除，未处理许可已取消。')
   }
-  try {
-    const sdk = await loadSdk()
-    await sdk.deleteSession(taskId)
-  } catch (e) {
-    console.warn('[engine] deleteSession 失败', e)
+  const sdk = await loadSdk()
+  for (const part of getParts(taskId, getTaskMeta(taskId))) {
+    try { await sdk.deleteSession(part.id) } catch (e) {
+      if (await findSession(part.id)) throw new Error('部分会话记录未能删除，已保留任务。')
+    }
   }
   deleteTaskMeta(taskId)
   resolveForTask(taskId, ['approval', 'question', 'done', 'error'])
   oplog('user', 'task.delete', { taskId })
 }
 
+// ---------- 上下文与会话管理 ----------
+const switching = new Set<string>()
+const busyMessage = '请先等当前输入、确认和后台任务结束，再操作会话。'
+const sessionBusy = (id: string) => isTaskBusy(id) || !!runtimes.get(id)?.serviceActions || modeSwitching.has(id) || !!bgRunningFor(id)
+const fail = (error: string): SessionAction => ({ ok: false, error })
+
+/** 只读请求不会拉起已关闭的进程。自动刷新走摘要，分类计数仅响应用户主动操作。 */
+export async function contextUsage(taskId: string, full = false): Promise<ContextInfo | null> {
+  const rt = runtimes.get(taskId)
+  const meta = getTaskMeta(taskId)
+  const sid = sessionOf(taskId, meta)
+  if (!rt) return !full && meta?.contextSnapshot?.sessionId === sid ? meta.contextSnapshot : null
+  if (rt.sessionId !== sid || rt.retired || rt.model !== (meta?.model ?? '') || switching.has(taskId)) return null
+  const revision = ++rt.usageRevision
+  let timer: NodeJS.Timeout | undefined
+  try {
+    const raw = await Promise.race([
+      rt.q.getContextUsage({ detail: full ? 'full' : 'summary' }),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), full ? 15000 : 5000) })
+    ])
+    const current = getTaskMeta(taskId)
+    if (!raw || !current || rt.retired || runtimes.get(taskId) !== rt || sessionOf(taskId, current) !== sid || rt.model !== current.model || revision !== rt.usageRevision) return null
+    const info = summarizeContext(raw, sid, current.compactCount ?? 0, full)
+    if (info) {
+      upsertTaskMeta(taskId, { contextSnapshot: info })
+      if (!full) emit('task:context', { taskId, info })
+    }
+    return info
+  } catch { return null } finally { clearTimeout(timer) }
+}
+
+export function compactTask(taskId: string, focus: string): Promise<SessionAction> {
+  if (typeof focus !== 'string' || focus.length > 4000 || focus.includes('\0')) return Promise.resolve(fail('压缩重点请控制在 4000 字以内。'))
+  if (switching.has(taskId) || sessionBusy(taskId)) return Promise.resolve(fail(busyMessage))
+  return withTaskInput(taskId, async () => {
+    const meta = await metaOf(taskId)
+    if (!meta || meta.sessionPending) return fail('请先在当前会话中发送一条消息。')
+    if (sessionBusy(taskId) || switching.has(taskId)) return fail(busyMessage)
+    if (meta.cwd && !isDir(meta.cwd)) return fail('原工作目录不存在，请先重新关联。')
+    try {
+      const hint = focus.replace(/[\r\n]+/g, ' ').trim()
+      await sendMessageUnlocked(taskId, hint ? `/compact ${hint}` : '/compact', [], [], true)
+      return { ok: true }
+    } catch (error) {
+      if (error instanceof Error && /原生压缩|推理强度|本条消息未发送/.test(error.message)) return fail(error.message)
+      return fail('无法启动压缩，请检查当前任务目录、信任状态及本机 Claude Code 版本。')
+    }
+  })
+}
+
+/** 先验证快照和真实工作目录，再创建本机副本。不会发送模型消息或重放失败轮次。 */
+export async function recoverTask(taskId: string, kind: SessionKind, expectedSessionId: string): Promise<SessionAction> {
+  if ((kind !== 'fork' && kind !== 'fresh') || !taskId || !expectedSessionId) return fail('无效的会话操作。')
+  if (switching.has(taskId) || sessionBusy(taskId)) return fail(busyMessage)
+  switching.add(taskId)
+  try {
+    return await withTaskInput(taskId, async () => {
+      const stored = getTaskMeta(taskId)
+      const original = stored?.cwd && stored.title ? stored : (await listTasks()).find((t) => t.id === taskId)
+      if (!original || sessionOf(taskId, original) !== expectedSessionId) return fail('会话已改变，请刷新后重试。')
+      if (original.sessionPending) return fail('当前已是空白会话，请先发送一条消息。')
+      if (sessionBusy(taskId)) return fail(busyMessage)
+      const { cwd, title } = original
+      if (!isDir(cwd) || !isTrusted(cwd)) return fail('请先确认原工作目录存在且已受信任。')
+      const sdk = await loadSdk()
+      let id: string = randomUUID()
+      let inheritedEnd: string | undefined
+      let rollback: string | undefined
+      try {
+        if (kind === 'fork') {
+          const fork = await sdk.forkSession(expectedSessionId, { title })
+          if (!fork.sessionId || fork.sessionId === expectedSessionId || getTaskMeta(fork.sessionId)) return fail('未获得独立副本，原会话未切换。')
+          id = rollback = fork.sessionId
+          const rows = await readConversation(sdk, id, cwd)
+          inheritedEnd = rows.at(-1)?.uuid
+          if (!inheritedEnd) return fail('未能读取会话副本，原会话未切换。')
+        }
+        const latest = getTaskMeta(taskId)
+        if (sessionBusy(taskId) || (latest?.cwd && latest.cwd !== cwd) || !isDir(cwd) || sessionOf(taskId, latest) !== expectedSessionId) return fail('任务或目录已改变，请重新确认。')
+        const now = Date.now()
+        const parts: SessionPart[] = [...getParts(taskId, original), { id, kind, at: now, inheritedEnd }]
+        const next: TaskMeta = {
+          ...original, ...latest, id: taskId, title: latest?.title || title, cwd, updatedAt: now,
+          sessions: parts, activeSessionId: id, sessionPending: kind === 'fresh',
+          contextSnapshot: undefined, compactCount: 0, lastError: undefined, unread: false,
+          ...(kind === 'fresh' ? { attached: undefined, projectNotedFor: undefined, workDirNoted: true } : {})
+        }
+        // 终端导入的会话有时还没有元数据，不能持久化列表的瞬时状态。
+        for (const key of ['pendingCount', 'state', 'home', 'group'] as const) delete (next as Partial<TaskListItem>)[key]
+        if (!commitTaskSession(next)) return fail('保存会话失败，仍使用原会话。请检查可用磁盘空间。')
+        rollback = undefined
+        const rt = runtimes.get(taskId)
+        if (rt) retireRuntime(rt, '已切换至新会话。')
+        resolveForTask(taskId, ['done', 'error'])
+        emit('task:context', { taskId, info: null })
+        emit('tasks:changed', null)
+        oplog('user', 'task.session', { taskId, cwd, detail: kind === 'fork' ? '复制会话继续' : '开启全新会话' })
+        return { ok: true }
+      } finally {
+        // 仅清理本次刚生成且尚未绑定的副本，绝不删除源会话。
+        if (rollback) await sdk.deleteSession(rollback).catch(() => undefined)
+      }
+    })
+  } catch { return fail('无法切换会话，请检查本地历史记录与可用空间。') }
+  finally { switching.delete(taskId) }
+}
+
 export async function loadHistory(taskId: string): Promise<any[]> {
   const sdk = await loadSdk()
   const meta = getTaskMeta(taskId)
-  if (meta?.cwd) {
-    try {
-      const r = await sdk.getSessionMessages(taskId, { dir: meta.cwd })
-      if (r.length) return r
-    } catch {
-      /* 下面按会话 ID 在全部项目里找 */
+  const output: any[] = []
+  let previousAvailable = false
+  for (const part of getParts(taskId, meta)) {
+    if (part.kind !== 'original') output.push({ type: 'desk_session', kind: part.kind, sessionId: part.id, at: part.at })
+    const rows = await readConversation(sdk, part.id, meta?.cwd)
+    // SDK 副本会重写每条消息的编号。原件不存在或压缩重写了边界时，优先保留可读内容。
+    const start = part.inheritedEnd && previousAvailable ? rows.findIndex((m) => m.uuid === part.inheritedEnd) + 1 : 0
+    for (let i = start; i < rows.length; i++) {
+      const row = rows[i]
+      const message = row.message as { model?: string; content?: { type: string; text?: string }[] } | null
+      // getSessionMessages 不带 error；只认 CLI 合成的错误，不能把用户粘贴或模型引用当成 403。
+      if (row.type === 'assistant' && message?.model === '<synthetic>' && Array.isArray(message.content) &&
+        message.content.some((b) => b.type === 'text' && riskDetails(b.text ?? ''))) {
+        output.push({ ...row, error: 'authentication_failed' })
+      } else output.push(row)
     }
+    previousAvailable = rows.length > 0
   }
-  // 项目文件夹改过名：会话记录还在旧文件夹名下，按会话 ID 在全部项目里找
-  try {
-    return await sdk.getSessionMessages(taskId)
-  } catch {
-    return []
+  if (meta?.lastError && riskDetails(meta.lastError) && !output.some((m) => m.session_id === sessionOf(taskId, meta) && m.error === 'authentication_failed')) {
+    output.push({ type: 'result', session_id: sessionOf(taskId, meta), is_error: true, result: meta.lastError })
   }
+  return output
 }
 
 export function projectName(cwd: string) {

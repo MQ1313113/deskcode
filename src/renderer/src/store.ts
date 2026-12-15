@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { TimelineBuilder, type TItem } from '@shared/timeline'
+import type { ContextInfo } from '@shared/context'
 import {
   DEFAULT_SETTINGS,
   type AppNotification,
@@ -104,6 +105,13 @@ interface State {
   timelines: Record<string, TItem[]>
   loadingHistory: Record<string, boolean>
   info: Record<string, TaskInfo>
+  context: Record<string, ContextInfo | null | undefined>
+  contextFull: Record<string, ContextInfo | null | undefined>
+  contextBusy: Record<string, boolean>
+  contextError: Record<string, string | undefined>
+  taskOperation: Record<string, 'compact' | 'recover' | undefined>
+  recoverPrompt: { taskId: string; kind: 'fork' | 'fresh'; sessionId: string } | null
+  sessionJump: { taskId: string; sessionId?: string; seq: number } | null
   perms: PermissionRequestInfo[]
   notifs: AppNotification[]
   projects: ProjectInfo[]
@@ -172,6 +180,12 @@ interface State {
   reorderProjects(list: string[]): Promise<void>
   refreshGit(cwd: string): Promise<void>
   openTask(id: string): Promise<void>
+  reloadHistory(id: string): Promise<void>
+  loadContext(id: string, full?: boolean): Promise<ContextInfo | null>
+  compactTask(id: string, focus: string): Promise<boolean>
+  requestRecovery(id: string, kind: 'fork' | 'fresh'): void
+  recoverTask(id: string, kind: 'fork' | 'fresh', expectedSessionId: string): Promise<boolean>
+  showSessions(id: string, sessionId?: string): Promise<void>
   openNew(cwd?: string): void
   setView(v: View): void
   startTask(p: StartParams): Promise<boolean>
@@ -221,6 +235,30 @@ const FALLBACK_LIST: ModelList = { models: FALLBACK_MODELS, source: 'fallback', 
 const removedNotifIds = new Set<string>()
 const removingNotifs = new Map<string, Promise<boolean>>()
 const respondingPerms = new Set<string>()
+const historyRequests = new Map<string, number>()
+const historyEvents = new Map<string, any[]>()
+const contextVersions = new Map<string, number>()
+let historySeq = 0
+let contextSeq = 0
+
+export function taskOperationBlock(id: string): string | null {
+  const s = useStore.getState()
+  const t = s.tasks.find((x) => x.id === id)
+  if (!t) return '任务已不存在，请刷新后再试'
+  if (s.taskOperation[id]) return '正在处理当前会话，请等待操作结束'
+  if (s.loadingHistory[id]) return '正在刷新会话历史，请稍候'
+  if (s.taskSettingsBusy[id]) return '正在保存任务设置，请稍候'
+  if (t.state === 'running') return '请先停止任务，运行中不能压缩或切换会话'
+  if (t.state === 'waiting' || t.pendingCount > 0 || s.perms.some((p) => p.taskId === id)) return '请先处理待审批事项，再压缩或切换会话'
+  if (t.sessionPending) return '当前新会话尚未写入历史，请先在此会话发送消息；不能恢复或复制未写入的会话'
+  if (s.timelines[id]?.some((x) => x.kind === 'compact' && x.phase === 'running')) return '原生上下文压缩尚未结束，请稍候'
+  return null
+}
+
+async function refreshOperationState(id: string) {
+  const [, perms] = await Promise.all([useStore.getState().refreshTasks(), api.tasks.pending()])
+  useStore.setState((s) => ({ perms: [...s.perms.filter((p) => p.taskId !== id), ...perms.filter((p) => p.taskId === id)] }))
+}
 
 async function ensureTrusted(cwd: string): Promise<boolean> {
   if (await api.projects.isTrusted(cwd)) return true
@@ -230,7 +268,8 @@ async function ensureTrusted(cwd: string): Promise<boolean> {
 function builderFor(id: string): TimelineBuilder {
   let b = builders.get(id)
   if (!b) {
-    b = new TimelineBuilder()
+    const t = useStore.getState().tasks.find((x) => x.id === id)
+    b = new TimelineBuilder({ sessionId: t?.activeSessionId || id })
     builders.set(id, b)
   }
   return b
@@ -274,6 +313,13 @@ export const useStore = create<State>((set, get) => ({
   timelines: {},
   loadingHistory: {},
   info: {},
+  context: {},
+  contextFull: {},
+  contextBusy: {},
+  contextError: {},
+  taskOperation: {},
+  recoverPrompt: null,
+  sessionJump: null,
   perms: [],
   notifs: [],
   projects: [],
@@ -323,6 +369,7 @@ export const useStore = create<State>((set, get) => ({
 
     // ---- 事件接线 ----
     api.on('task:event', ({ taskId, msg }) => {
+      historyEvents.get(taskId)?.push(msg)
       const b = builderFor(taskId)
       let changed = false
       if (msg?.type === 'deskcode_error') {
@@ -330,6 +377,29 @@ export const useStore = create<State>((set, get) => ({
         changed = true
       } else changed = b.apply(msg)
       if (changed) scheduleFlush(taskId)
+      if (msg?.type === 'system' && msg.subtype === 'status' && msg.status === 'compacting') {
+        const last = b.items.findLast((x) => x.kind === 'compact')
+        const before = get().context[taskId]
+        if (last?.kind === 'compact' && last.before == null && before && before.sessionId === (get().tasks.find((t) => t.id === taskId)?.activeSessionId || taskId)) {
+          b.items = b.items.map((x) => x.id === last.id ? { ...last, before: before.used } : x)
+          scheduleFlush(taskId)
+        }
+      }
+      if (msg?.type === 'system' && (msg.subtype === 'compact_boundary' || (msg.subtype === 'status' && msg.compact_result))) void get().loadContext(taskId)
+    })
+    api.on('task:context', ({ taskId, info }) => {
+      const t = get().tasks.find((x) => x.id === taskId)
+      if (info && t && info.sessionId !== (t.activeSessionId || t.id)) return
+      contextVersions.set(taskId, ++contextSeq)
+      set((s) => ({ context: { ...s.context, [taskId]: info }, contextFull: { ...s.contextFull, [taskId]: undefined } }))
+      if (info) {
+        const b = builders.get(taskId)
+        const last = b?.items.findLast((x) => x.kind === 'compact')
+        if (last?.kind === 'compact' && last.phase === 'done' && info.at >= (last.endTs ?? last.ts)) {
+          b!.updateCompactUsage(info.used)
+          scheduleFlush(taskId)
+        }
+      }
     })
     api.on('task:state', ({ taskId, state, pendingCount }) => {
       const exists = get().tasks.some((t) => t.id === taskId)
@@ -456,7 +526,19 @@ export const useStore = create<State>((set, get) => ({
 
   async refreshTasks() {
     const tasks = await api.tasks.list()
-    set({ tasks: tasks.map((t) => ({ ...t, permissionMode: normalizePermissionMode(t.permissionMode) })) })
+    set((s) => {
+      const context = { ...s.context }
+      const contextFull = { ...s.contextFull }
+      for (const t of tasks) {
+        const old = s.tasks.find((x) => x.id === t.id)
+        if (old && ((old.activeSessionId || old.id) !== (t.activeSessionId || t.id) || old.model !== t.model)) {
+          context[t.id] = undefined
+          contextFull[t.id] = undefined
+          contextVersions.set(t.id, ++contextSeq)
+        }
+      }
+      return { tasks: tasks.map((t) => ({ ...t, permissionMode: normalizePermissionMode(t.permissionMode) })), context, contextFull }
+    })
   },
 
   async refreshProjects() {
@@ -563,22 +645,156 @@ export const useStore = create<State>((set, get) => ({
     if (t?.cwd) void get().refreshGit(t.cwd)
     if (t?.cwd) void get().loadModels(t.cwd)
     void get().loadOutputs(id)
-    if (!loaded.has(id)) {
-      set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true } }))
-      try {
-        const msgs = await api.tasks.history(id)
-        const b = new TimelineBuilder({ history: true })
-        for (const m of msgs) b.apply(m)
-        b.setHistoryMode(false)
-        // 加载期间如已有实时事件，则放弃（极少发生）
-        builders.set(id, b)
-        loaded.add(id)
-        scheduleFlush(id)
-      } finally {
+    void get().loadContext(id)
+    if (!loaded.has(id) && !get().loadingHistory[id]) await get().reloadHistory(id)
+    if (t?.unread) patchTask(id, { unread: false })
+  },
+
+  async reloadHistory(id) {
+    const seq = ++historySeq
+    historyRequests.set(id, seq)
+    historyEvents.set(id, [])
+    set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true } }))
+    try {
+      const msgs = await api.tasks.history(id)
+      if (historyRequests.get(id) !== seq) return
+      const t = get().tasks.find((x) => x.id === id)
+      const b = new TimelineBuilder({ history: true, sessionId: t?.sessions?.find((p) => p.kind === 'original')?.id || t?.id || id })
+      const seen = new Set<string>()
+      for (const m of msgs) {
+        b.apply(m)
+        if (m?.uuid) seen.add(m.uuid)
+      }
+      b.setHistoryMode(false)
+      for (const m of historyEvents.get(id) ?? []) {
+        if (m?.uuid && seen.has(m.uuid)) continue
+        if (m?.type === 'deskcode_error') b.addNotice('error', `任务异常中断：${m.error}`)
+        else b.apply(m)
+      }
+      builders.set(id, b)
+      loaded.add(id)
+      // 同步发布，定位分隔线时不必等待批量刷新。
+      set((s) => ({ timelines: { ...s.timelines, [id]: b.items } }))
+    } finally {
+      if (historyRequests.get(id) === seq) {
+        historyEvents.delete(id)
         set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: false } }))
       }
     }
-    if (t?.unread) patchTask(id, { unread: false })
+  },
+
+  async loadContext(id, full = false) {
+    const version = ++contextSeq
+    contextVersions.set(id, version)
+    const sessionId = get().tasks.find((t) => t.id === id)?.activeSessionId || id
+    if (full) set((s) => ({ contextBusy: { ...s.contextBusy, [id]: true }, contextError: { ...s.contextError, [id]: undefined } }))
+    try {
+      const info = await api.tasks.context(id, full)
+      const current = get().tasks.find((t) => t.id === id)
+      if (contextVersions.get(id) !== version || sessionId !== (current?.activeSessionId || id) || (info && info.sessionId !== sessionId)) return null
+      set((s) => ({ ...(!full || info ? { context: { ...s.context, [id]: info } } : {}), ...(full ? { contextFull: { ...s.contextFull, [id]: info } } : {}) }))
+      if (info) {
+        const b = builders.get(id)
+        const last = b?.items.findLast((x) => x.kind === 'compact')
+        if (last?.kind === 'compact' && last.phase === 'done' && info.at >= (last.endTs ?? last.ts)) {
+          b!.updateCompactUsage(info.used)
+          scheduleFlush(id)
+        }
+      }
+      return info
+    } catch (error) {
+      if (contextVersions.get(id) === version) set((s) => ({ contextError: { ...s.contextError, [id]: `未能读取上下文：${errMsg(error)}` } }))
+      return null
+    } finally {
+      if (full) set((s) => ({ contextBusy: { ...s.contextBusy, [id]: false } }))
+    }
+  },
+
+  async compactTask(id, focus) {
+    let blocked = taskOperationBlock(id)
+    if (blocked) return get().toast(blocked), false
+    const expected = get().tasks.find((t) => t.id === id)!.activeSessionId || id
+    try {
+      await refreshOperationState(id)
+      blocked = taskOperationBlock(id)
+      if (blocked) return get().toast(blocked), false
+      const t = get().tasks.find((x) => x.id === id)!
+      if ((t.activeSessionId || id) !== expected) return get().toast('会话已改变，请重新确认压缩'), false
+      set((s) => ({ taskOperation: { ...s.taskOperation, [id]: 'compact' } }))
+      const b = builderFor(id)
+      b.beginCompact('manual', get().context[id]?.used)
+      scheduleFlush(id)
+      const r = await api.tasks.compact(id, focus.trim())
+      if (!r.ok) {
+        b.finishCompact('error', undefined, r.error || '压缩失败')
+        scheduleFlush(id)
+        get().toast(r.error || '压缩失败，当前会话仍保留')
+        return false
+      }
+      // ok 表示请求被接受，只有原生消息明确成功才展示“已压缩”。
+      await Promise.all([get().refreshTasks(), get().loadContext(id), get().loadOutputs(id)])
+      return true
+    } catch (error) {
+      const b = builders.get(id)
+      if (b?.items.some((x) => x.kind === 'compact' && x.phase === 'running')) {
+        b.finishCompact('error', undefined, errMsg(error))
+        scheduleFlush(id)
+      }
+      get().toast(`未能压缩上下文：${errMsg(error)}`)
+      return false
+    } finally {
+      set((s) => ({ taskOperation: { ...s.taskOperation, [id]: undefined } }))
+    }
+  },
+
+  requestRecovery(id, kind) {
+    const blocked = taskOperationBlock(id)
+    if (blocked) return get().toast(blocked)
+    const t = get().tasks.find((x) => x.id === id)!
+    set({ recoverPrompt: { taskId: id, kind, sessionId: t.activeSessionId || t.id } })
+  },
+
+  async recoverTask(id, kind, expectedSessionId) {
+    let blocked = taskOperationBlock(id)
+    if (blocked) return get().toast(blocked), false
+    let switched = false
+    try {
+      await refreshOperationState(id)
+      blocked = taskOperationBlock(id)
+      if (blocked) return get().toast(blocked), false
+      const t = get().tasks.find((x) => x.id === id)!
+      if ((t.activeSessionId || t.id) !== expectedSessionId) return get().toast('当前会话已改变，请重新打开确认窗口'), false
+      set((s) => ({ taskOperation: { ...s.taskOperation, [id]: 'recover' } }))
+      const r = await api.tasks.recover(id, kind, expectedSessionId)
+      if (!r.ok) return get().toast(r.error || '未能切换会话，未自动重发任何消息'), false
+      switched = true
+      contextVersions.set(id, ++contextSeq)
+      set((s) => ({ context: { ...s.context, [id]: null }, contextFull: { ...s.contextFull, [id]: null }, info: { ...s.info, [id]: { commands: [] } }, ...(s.preview?.taskId === id ? { preview: null, previewFull: false } : {}) }))
+      await Promise.all([get().refreshTasks(), get().reloadHistory(id), get().loadOutputs(id)])
+      await get().loadContext(id)
+      if (get().activeId === id && get().view === 'task') {
+        const current = get().tasks.find((x) => x.id === id)
+        set({ sessionJump: { taskId: id, sessionId: current?.activeSessionId, seq: ++jumpSeq } })
+      }
+      get().toast(kind === 'fork' ? '已复制会话继续；没有重发消息' : '已切换到全新会话；没有重发消息')
+      return true
+    } catch (error) {
+      get().toast(switched ? `会话已切换，但刷新失败：${errMsg(error)}。请重新打开任务查看；不要重复切换。` : `切换失败：${errMsg(error)}。未自动重发消息。`)
+      return false
+    } finally {
+      set((s) => ({ taskOperation: { ...s.taskOperation, [id]: undefined }, ...(switched ? { recoverPrompt: null } : {}) }))
+    }
+  },
+
+  async showSessions(id, sessionId) {
+    try {
+      const alreadyLoaded = loaded.has(id)
+      await get().openTask(id)
+      if (alreadyLoaded && !get().loadingHistory[id]) await get().reloadHistory(id)
+      if (get().activeId === id && get().view === 'task') set({ sessionJump: { taskId: id, sessionId, seq: ++jumpSeq } })
+    } catch (error) {
+      get().toast(`未能刷新历史会话：${errMsg(error)}`)
+    }
   },
 
   openNew(cwd) {
@@ -634,6 +850,7 @@ export const useStore = create<State>((set, get) => ({
     const id = get().activeId
     if (!id) return false
     if (get().taskSettingsBusy[id]) return get().toast('正在保存本任务设置，请稍候再发送'), false
+    if (get().taskOperation[id] || get().loadingHistory[id] || get().timelines[id]?.some((x) => x.kind === 'compact' && x.phase === 'running')) return get().toast('正在处理会话，请等待结束后再发送；草稿已保留'), false
     const t = get().tasks.find((x) => x.id === id)
     if (!t) return false
     // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续

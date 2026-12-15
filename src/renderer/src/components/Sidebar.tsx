@@ -8,6 +8,7 @@ import { ContextMenu, Modal, Spinner, type CtxItem } from './ui'
 import { VersionChip } from './Update'
 import { modKey } from './SearchPalette'
 import { OrganizeBanner } from './TaskSetup'
+import { sessionMenuItems } from './SessionControls'
 
 type Filter = 'all' | 'active' | 'todo'
 /** 拖动任务时 dataTransfer 里的类型（和拖入文件区分开） */
@@ -478,8 +479,10 @@ export function Sidebar() {
       moveItem,
       ...outItem,
       { value: 'd1', label: '', divider: true },
-      { value: 'term', label: '在终端中继续', icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.id)) },
-      { value: 'copy', label: '复制终端恢复命令', icon: <Copy size={14} />, onClick: () => (copyText(resumeCommand(app.platform, t.cwd, t.id)), toast('已复制')) },
+      ...sessionMenuItems(t.id),
+      { value: 'dsession', label: '', divider: true },
+      { value: 'term', label: '在终端中继续', hint: t.sessionPending ? '新会话尚未写入，暂不可恢复' : undefined, disabled: !!t.sessionPending || !!useStore.getState().taskOperation[t.id], icon: <SquareTerminal size={14} />, onClick: () => void api.env.openTerminal(resumeCommand(app.platform, t.cwd, t.activeSessionId || t.id)) },
+      { value: 'copy', label: '复制终端恢复命令', disabled: !!t.sessionPending || !!useStore.getState().taskOperation[t.id], icon: <Copy size={14} />, onClick: () => { void navigator.clipboard.writeText(resumeCommand(app.platform, t.cwd, t.activeSessionId || t.id)).then(() => toast('已复制当前会话恢复命令'), () => toast('复制失败，请重试')) } },
       { value: 'reveal', label: app.platform === 'darwin' ? '在访达中显示所在文件夹' : '在资源管理器中显示所在文件夹', icon: <FolderOpen size={14} />, onClick: () => void api.projects.reveal(t.cwd) },
       { value: 'd2', label: '', divider: true },
       { value: 'del', label: '删除任务…', icon: <Trash2 size={14} />, danger: true, onClick: () => setDelTasks([t]) }

@@ -10,6 +10,7 @@ import { KindBadge } from './Files'
 import { ModelSelect } from './ModelSelect'
 import { EffortSelect } from './EffortSelect'
 import { useStore } from '../store'
+import { ContextControl } from './ContextControl'
 import { cx, fileToAttachment } from '../utils'
 
 type Img = ImageAttachment & { preview: string; path?: string }
@@ -20,6 +21,8 @@ const MAX_SAVE = 200 * 1024 * 1024 // 没有本机路径、需要先存一份的
 
 interface Props {
   draftKey: string
+  taskId?: string
+  sessionBusy?: boolean
   cwd: string
   mode: PermissionMode
   model: string
@@ -37,7 +40,7 @@ interface Props {
   onStop?: () => void
 }
 
-export function Composer({ draftKey, cwd, mode, model, effort, onEffort, settingsBusy, settingsError, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
+export function Composer({ draftKey, taskId, sessionBusy, cwd, mode, model, effort, onEffort, settingsBusy, settingsError, onMode, onModel, running, big, placeholder, autoFocus, onSend, onStop }: Props) {
   const init = drafts.get(draftKey)
   const [text, setText] = useState(init?.text ?? '')
   const [images, setImages] = useState<Img[]>(init?.images ?? [])
@@ -209,7 +212,7 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
 
   const canSend = !!(text.trim() || images.length || files.length)
   const send = async () => {
-    if (!canSend || settingsBusy || sendingRef.current) return
+    if (!canSend || settingsBusy || sessionBusy || sendingRef.current) return
     sendingRef.current = true
     setSending(true)
     const submitted = { text, images, files }
@@ -351,14 +354,16 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
           <Select
             up
             value={mode}
+            disabled={sessionBusy}
             tip={`选择 Claude 的操作权限；当前${MODE_OPTIONS.find((m) => m.value === mode)?.label ?? mode}${mode === 'bypassPermissions' ? '，修改文件和运行命令不再询问' : ''}`}
             items={modeItems}
             width={250}
             onChange={(v) => (v === 'bypassPermissions' ? setBypassAsk(true) : onMode(v as PermissionMode))}
             render={(c) => <>{mode === 'bypassPermissions' ? '⚠ ' : ''}{c?.label}</>}
           />
-          <ModelSelect up value={model} onChange={onModel} cwd={cwd} disabled={settingsBusy} />
-          <EffortSelect value={effort} model={model} cwd={cwd} onChange={onEffort} busy={settingsBusy} />
+          <ModelSelect up value={model} onChange={onModel} cwd={cwd} disabled={settingsBusy || sessionBusy} />
+          <EffortSelect value={effort} model={model} cwd={cwd} onChange={onEffort} busy={settingsBusy || sessionBusy} />
+          {taskId && <ContextControl key={taskId} taskId={taskId} />}
         </div>
         <div className="composer-right">
           <span className="kbd-hint">{isMac ? '⏎ 发送 · ⇧⏎ 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
@@ -367,7 +372,7 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button className="send" disabled={!canSend || settingsBusy || sending} onClick={() => void send()} data-tip={sending ? '正在提交消息，请稍候' : settingsBusy ? '正在保存任务设置，请稍候再发送' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
+            <button className="send" disabled={!canSend || settingsBusy || sessionBusy || sending} onClick={() => void send()} data-tip={sessionBusy ? '正在处理会话，请等待结束；草稿已保留' : sending ? '正在提交消息，请稍候' : settingsBusy ? '正在保存任务设置，请稍候再发送' : !canSend ? '输入消息或添加附件后发送' : running ? '发送消息，排在当前任务之后处理（Enter）' : '发送消息（Enter）；Shift+Enter 换行'} aria-label={running ? '发送消息并排队' : '发送消息'}>
               <ArrowUp size={17} />
             </button>
           )}
@@ -375,6 +380,7 @@ export function Composer({ draftKey, cwd, mode, model, effort, onEffort, setting
       </div>
       {settingsBusy && <div className="composer-setting-status" role="status">正在保存本任务设置…</div>}
       {settingsError && <div className="composer-setting-status error" role="alert">{settingsError}</div>}
+      {sessionBusy && <div className="composer-setting-status" role="status">正在处理会话… 输入会保留为当前会话草稿，不自动发送。</div>}
       {bypassAsk && (
         <Modal
           title="启用「完全放行」？"

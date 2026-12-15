@@ -40,7 +40,7 @@ export interface Segment {
 /** 以用户消息为界把时间线切段，返回每段产出 / 改动 / 被展示的文件 */
 export function segmentFiles(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined): Segment[] {
   const starts: number[] = []
-  items.forEach((it, i) => it.kind === 'user' && starts.push(i))
+  items.forEach((it, i) => (it.kind === 'user' || it.kind === 'session') && starts.push(i))
   if (!starts.length || starts[0] !== 0) starts.unshift(0)
   const segs: Segment[] = []
   for (let k = 0; k < starts.length; k++) {
@@ -49,7 +49,7 @@ export function segmentFiles(items: TItem[], cwd: string, home: string, outputs:
     if (b <= a) continue
     const found: { path: string; rank: number }[] = []
     toolPaths(items.slice(a, b), cwd, home, found)
-    const t0 = items[a].kind === 'user' ? items[a].ts : 0
+    const t0 = items[a].kind === 'user' || items[a].kind === 'session' ? items[a].ts : 0
     const t1 = b < items.length ? items[b].ts : Infinity
     for (const o of outputs ?? []) if (o.ts >= t0 && o.ts < t1) found.push({ path: o.path, rank: o.src === 'show' ? 0 : o.src === 'write' ? 1 : 3 })
     const best = new Map<string, number>()

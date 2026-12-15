@@ -1,6 +1,7 @@
 // 把 Claude Agent SDK 的消息流（实时 / 历史）统一转换为界面可渲染的时间线条目。
 // 渲染进程与主进程都可使用，不依赖任何运行时库。
 import { extractAttachments, type FileAttachment } from './attachments'
+import { riskDetails } from './context'
 
 export type TItem =
   | { kind: 'user'; id: string; text: string; images: string[]; files?: FileAttachment[]; ts: number }
@@ -21,6 +22,9 @@ export type TItem =
       msgId?: string
     }
   | { kind: 'notice'; id: string; level: 'info' | 'warn' | 'error'; text: string; ts: number }
+  | { kind: 'risk'; id: string; text: string; ids: string[]; sessionId?: string; ts: number }
+  | { kind: 'session'; id: string; sessionId: string; sessionKind: 'fork' | 'fresh'; ts: number }
+  | { kind: 'compact'; id: string; trigger: 'manual' | 'auto' | 'unknown'; phase: 'running' | 'done' | 'error'; before?: number; after?: number; error?: string; ts: number; endTs?: number }
   | {
       kind: 'turn'
       id: string
@@ -35,6 +39,7 @@ export type TItem =
 
 export interface BuilderOptions {
   history?: boolean // 历史回放：用户文本消息需要显示
+  sessionId?: string
 }
 
 let seq = 0
@@ -69,9 +74,13 @@ export class TimelineBuilder {
   private msgId = '' // 当前流式消息 id
   private opts: BuilderOptions
   private toolIndex = new Map<string, TItem & { kind: 'tool' }>()
+  private riskKeys = new Set<string>()
+  private sessionId: string
+  private statusCompactId = ''
 
   constructor(opts: BuilderOptions = {}) {
     this.opts = opts
+    this.sessionId = opts.sessionId ?? ''
   }
 
   setHistoryMode(on: boolean) {
@@ -80,17 +89,72 @@ export class TimelineBuilder {
 
   /** 追加一条本地创建的用户消息（实时场景，SDK 不回显用户文本） */
   addUser(text: string, images: string[] = [], files: FileAttachment[] = [], ts = Date.now()) {
+    this.riskKeys.clear()
     this.items = [...this.items, { kind: 'user', id: nid('u'), text, images, files: files.length ? files : undefined, ts }]
   }
 
   addNotice(level: 'info' | 'warn' | 'error', text: string) {
+    // 只在已确认为实际错误的通道识别；普通用户/assistant 文本绝不参与。
+    const risk = level === 'error' && this.addRisk(text)
+    if (level === 'error' && this.items.some((x) => x.kind === 'compact' && x.phase === 'running')) this.finishCompact('error', undefined, risk ? '压缩请求被供应商拒绝，请查看错误详情。' : text)
+    if (risk) return
     this.items = [...this.items, { kind: 'notice', id: nid('n'), level, text, ts: Date.now() }]
+  }
+
+  private addRisk(text: string, ts = Date.now()): boolean {
+    const details = riskDetails(text)
+    if (!details) return false
+    // SDK assistant 与 result 常携带同一错误的不同编号子集；同一轮合并而非按整串编号去重。
+    const key = 'provider-403'
+    if (!this.riskKeys.has(key)) {
+      this.riskKeys.add(key)
+      this.items = [...this.items, { kind: 'risk', id: nid('risk'), text, ids: details.ids, sessionId: this.sessionId || undefined, ts }]
+    } else {
+      const pos = this.items.findLastIndex((x) => x.kind === 'risk')
+      const old = this.items[pos]
+      if (old?.kind === 'risk') this.items = this.items.map((x, i) => i === pos ? { ...old, ids: [...new Set([...old.ids, ...details.ids])], text: text.length > old.text.length ? text : old.text } : x)
+    }
+    return true
+  }
+
+  /** 手动操作先显示进度；完成只根据原生边界 / 明确成功状态，不根据请求已受理。 */
+  beginCompact(trigger: 'manual' | 'auto' | 'unknown', before?: number, ts = Date.now()) {
+    if (this.items.some((x) => x.kind === 'compact' && x.phase === 'running')) return
+    this.statusCompactId = ''
+    this.items = [...this.items, { kind: 'compact', id: nid('compact'), trigger, phase: 'running', before, ts }]
+  }
+
+  finishCompact(phase: 'done' | 'error', after?: number, error?: string, before?: number, trigger?: 'manual' | 'auto' | 'unknown', ts = Date.now()) {
+    const pos = this.items.findLastIndex((x) => x.kind === 'compact' && x.phase === 'running')
+    if (pos < 0) {
+      this.items = [...this.items, { kind: 'compact', id: nid('compact'), trigger: trigger ?? 'unknown', phase, before, after, error, ts, endTs: ts }]
+      return
+    }
+    const it = this.items[pos] as Extract<TItem, { kind: 'compact' }>
+    this.items = this.items.map((x, i) => i === pos ? { ...it, phase, before: before ?? it.before, after, error, trigger: trigger ?? it.trigger, endTs: ts } : x)
+  }
+
+  updateCompactUsage(after: number) {
+    const pos = this.items.findLastIndex((x) => x.kind === 'compact')
+    const it = this.items[pos]
+    if (it?.kind !== 'compact' || it.phase !== 'done' || it.after != null) return
+    this.items = this.items.map((x, i) => i === pos ? { ...it, after } : x)
   }
 
   /** 应用一条 SDK 消息，返回是否有变化 */
   apply(m: any): boolean {
     if (!m || typeof m !== 'object') return false
+    if (!m.parent_tool_use_id && typeof m.session_id === 'string') this.sessionId = m.session_id
     switch (m.type) {
+      case 'desk_session':
+        if (m.kind !== 'fork' && m.kind !== 'fresh') return false
+        this.riskKeys.clear()
+        this.msgId = ''
+        this.sessionId = m.sessionId
+        this.statusCompactId = ''
+        this.toolIndex.clear()
+        this.items = [...this.items, { kind: 'session', id: `session:${m.sessionId}:${m.at}`, sessionId: m.sessionId, sessionKind: m.kind, ts: m.at }]
+        return true
       case 'stream_event':
         return this.onStream(m)
       case 'assistant':
@@ -241,6 +305,13 @@ export class TimelineBuilder {
     const blocks: any[] = Array.isArray(msg?.content) ? msg.content : typeof msg?.content === 'string' ? [{ type: 'text', text: msg.content }] : []
     const mid: string = msg?.id ?? ''
     const ts = m.timestamp ? Date.parse(m.timestamp) || Date.now() : Date.now()
+    const actualError = m.error || msg?.error
+    const errorText = [typeof actualError === 'string' ? actualError : actualError ? JSON.stringify(actualError) : '', ...blocks.filter((b) => b.type === 'text').map((b) => b.text ?? '')].join('\n')
+    if (actualError && this.addRisk(errorText, ts)) {
+      if (this.items.some((x) => x.kind === 'compact' && x.phase === 'running')) this.finishCompact('error', undefined, '压缩请求被供应商拒绝，请查看错误详情。')
+      this.items = this.items.filter((x) => !((x.kind === 'text' || x.kind === 'thinking') && x.msgId === mid && !x.final))
+      return true
+    }
     let changed = false
     const arr = this.container(parent)
 
@@ -332,6 +403,7 @@ export class TimelineBuilder {
         const { text: body, files } = extractAttachments(texts.join('\n'))
         const text = this.cleanUserText(body)
         if (text || images.length || files.length) {
+          this.riskKeys.clear()
           this.items = [...this.items, { kind: 'user', id: m.uuid ?? nid('u'), text, images, files: files.length ? files : undefined, ts }]
           return true
         }
@@ -340,6 +412,7 @@ export class TimelineBuilder {
       const { text: body, files } = extractAttachments(content)
       const text = this.cleanUserText(body)
       if (text || files.length) {
+        this.riskKeys.clear()
         this.items = [...this.items, { kind: 'user', id: m.uuid ?? nid('u'), text, images: [], files: files.length ? files : undefined, ts }]
         return true
       }
@@ -367,7 +440,9 @@ export class TimelineBuilder {
     // 用户中断时 CLI 会带上内部诊断行（[ede_diagnostic] …），不是真正的错误，也不该展示给用户
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)
     const isError = !diagnostic && (!!m.is_error || (typeof m.subtype === 'string' && m.subtype.startsWith('error') && m.subtype !== 'error_during_execution'))
-    this.items = [
+    const risk = isError && this.addRisk(rawText)
+    if (isError && this.items.some((x) => x.kind === 'compact' && x.phase === 'running')) this.finishCompact('error', undefined, risk ? '压缩请求被供应商拒绝，请查看错误详情。' : rawText || '原生压缩未完成')
+    if (!risk) this.items = [
       ...this.items,
       {
         kind: 'turn',
@@ -392,9 +467,38 @@ export class TimelineBuilder {
 
   private onSystem(m: any): boolean {
     switch (m.subtype) {
-      case 'compact_boundary':
-        this.addNotice('info', '对话上下文已自动压缩')
+      case 'status':
+        if (m.status === 'compacting') {
+          this.beginCompact('unknown')
+          return true
+        }
+        if (m.compact_result) {
+          // compact_boundary 已结束的压缩不再追加第二条。
+          const last = this.items.findLast((x) => x.kind === 'compact')
+          if (last?.kind === 'compact' && last.phase !== 'running') return false
+          this.finishCompact(m.compact_result === 'success' ? 'done' : 'error', undefined, m.compact_error)
+          if (m.compact_result === 'success') this.statusCompactId = this.items.findLast((x) => x.kind === 'compact')?.id ?? ''
+          return true
+        }
+        return false
+      case 'compact_boundary': {
+        const md = m.compact_metadata ?? {}
+        const trigger = md.trigger === 'auto' ? 'auto' : md.trigger === 'manual' ? 'manual' : undefined
+        const before = typeof md.pre_tokens === 'number' && Number.isFinite(md.pre_tokens) ? md.pre_tokens : undefined
+        const after = typeof md.post_tokens === 'number' && Number.isFinite(md.post_tokens) ? md.post_tokens : undefined
+        const ts = m.timestamp ? Date.parse(m.timestamp) || Date.now() : Date.now()
+        if (m.uuid && this.items.some((x) => x.kind === 'compact' && x.id === m.uuid)) return false
+        const statusItem = this.statusCompactId && this.items.find((x) => x.id === this.statusCompactId)
+        if (statusItem && statusItem.kind === 'compact' && statusItem.phase === 'done') {
+          this.items = this.items.map((x) => x.id === statusItem.id ? { ...statusItem, before: before ?? statusItem.before, after: after ?? statusItem.after, trigger: trigger ?? statusItem.trigger } : x)
+        } else this.finishCompact('done', after, undefined, before, trigger, ts)
+        this.statusCompactId = ''
+        if (m.uuid) {
+          const pos = this.items.findLastIndex((x) => x.kind === 'compact')
+          this.items = this.items.map((x, i) => i === pos ? { ...x, id: m.uuid } : x)
+        }
         return true
+      }
       case 'api_retry':
         this.addNotice('warn', `接口请求失败，正在重试（第 ${m.attempt ?? '?'} 次）${m.error ? '：' + m.error : ''}`)
         return true
@@ -415,10 +519,10 @@ export interface FileChange {
 
 export function collectFileChanges(items: TItem[]): FileChange[] {
   const map = new Map<string, FileChange>()
-  const visit = (arr: TItem[]) => {
-    for (const it of arr) {
-      if (it.kind !== 'tool') continue
-      if (it.children) visit(it.children)
+    const visit = (arr: TItem[]) => {
+      for (const it of arr) {
+        if (it.kind !== 'tool') continue
+        if (it.children) visit(it.children)
       const inp = it.input ?? {}
       const path: string | undefined = inp.file_path ?? inp.notebook_path
       if (!path || it.status === 'error') continue
@@ -455,6 +559,11 @@ export function latestTodos(items: TItem[]): TodoItem[] | null {
   const v2: (TodoItem & { id: string })[] = []
   const visit = (arr: TItem[]) => {
     for (const it of arr) {
+      if (it.kind === 'session') {
+        legacy = null
+        v2.length = 0
+        continue
+      }
       if (it.kind !== 'tool') continue
       if (it.name === 'TodoWrite' && Array.isArray(it.input?.todos)) legacy = it.input.todos
       else if (it.name === 'TaskCreate' && it.input?.subject) {

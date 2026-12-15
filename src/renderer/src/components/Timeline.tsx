@@ -30,6 +30,8 @@ import { AttachChips, FileChip, ImageCard, OutputsBlock, isIntercepted, segmentF
 import { findServiceIn } from './Services'
 import { useStore } from '../store'
 import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
+import { RiskCard } from './SessionControls'
+import { tokensLabel } from './ContextControl'
 
 type Tool = Extract<TItem, { kind: 'tool' }>
 
@@ -392,6 +394,22 @@ const Notice = memo(function Notice({ it }: { it: Extract<TItem, { kind: 'notice
   return <div className={cx('notice', it.level)}>{it.level === 'error' ? <X size={13} /> : null}<span>{it.text}</span></div>
 })
 
+const Compaction = memo(function Compaction({ it }: { it: Extract<TItem, { kind: 'compact' }> }) {
+  const label = it.trigger === 'manual' ? '手动压缩' : it.trigger === 'auto' ? '自动压缩' : '原生压缩'
+  return <div className={cx('compact-card', it.phase)} data-tid={it.id} role={it.phase === 'error' ? 'alert' : 'status'}>
+    <div className="compact-card-head">{it.phase === 'running' ? <Spinner size={14} /> : it.phase === 'error' ? <CircleX size={14} /> : <CircleCheck size={14} />}<b>{label}{it.phase === 'running' ? '进行中…' : it.phase === 'error' ? '未完成' : '完成'}</b><span>{it.trigger === 'unknown' ? '等待原生来源信息' : it.trigger === 'auto' ? 'Claude Code 自动触发' : '你主动发起'}{it.endTs && it.endTs > it.ts ? ` · ${fmtDuration(it.endTs - it.ts)}` : ''}</span></div>
+    <div className="compact-card-usage"><span>压缩前 <b>{tokensLabel(it.before)}</b></span><ChevronRight size={12} /><span>压缩后 <b>{it.phase === 'running' ? '等待结果' : tokensLabel(it.after)}</b></span><small>tokens</small></div>
+    {it.phase === 'running' && <div className="compact-indeterminate"><i /></div>}
+    {it.phase === 'done' && it.before != null && it.after != null && it.before > it.after && <small className="compact-note">已释放 {tokensLabel(it.before - it.after)} tokens</small>}
+    {it.phase === 'done' && it.after == null && <small className="compact-note">原生压缩已完成，尚未提供压缩后用量。</small>}
+    {it.phase === 'error' && <div className="context-error">{it.error || '原生压缩失败，请检查任务错误后重试'}</div>}
+  </div>
+})
+
+const SessionBoundary = memo(function SessionBoundary({ it }: { it: Extract<TItem, { kind: 'session' }> }) {
+  return <div className="session-boundary" data-tid={it.id} data-session-id={it.sessionId} tabIndex={-1}><span className="session-boundary-line" /><div><b>{it.sessionKind === 'fork' ? '复制会话继续' : '全新会话'}</b><small>{fmtTime(it.ts)} · {it.sessionId.slice(0, 8)}</small></div><span className="session-boundary-line" /></div>
+})
+
 const Turn = memo(function Turn({ it }: { it: Extract<TItem, { kind: 'turn' }> }) {
   if (it.isError) {
     return <div className="notice error"><X size={13} /><span>{it.text || '本轮执行失败'}</span></div>
@@ -412,6 +430,12 @@ function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; taskId?: string })
       return <ToolCard t={it} cwd={cwd} />
     case 'notice':
       return <Notice it={it} />
+    case 'risk':
+      return <RiskCard it={it} taskId={taskId} />
+    case 'compact':
+      return <Compaction it={it} />
+    case 'session':
+      return <SessionBoundary it={it} />
     case 'turn':
       return <Turn it={it} />
   }

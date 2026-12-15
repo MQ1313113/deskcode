@@ -37,6 +37,7 @@ import type {
 import type { FileAttachment } from '@shared/attachments'
 import type { TaskEffort } from '@shared/effort'
 import type { BgTaskView, DetectedService, ServiceInput, ServiceLogLine, ServiceView } from '@shared/services'
+import type { ContextInfo } from '@shared/context'
 
 export interface AppInfo {
   version: string
@@ -51,6 +52,7 @@ export type SettingsPatch = Partial<Settings> & { apiKeyPlain?: string; updateTo
 export interface Events {
   'task:event': { taskId: string; msg: any }
   'task:state': { taskId: string; state: TaskState; pendingCount: number }
+  'task:context': { taskId: string; info: ContextInfo | null }
   'task:init': { taskId: string; model?: string; tools?: string[]; permissionMode?: string; commands: SlashCommandInfo[]; mcp?: any[] }
   'tasks:changed': null
   'projects:moved': { from: string; to: string; name: string; manual?: boolean }
@@ -110,6 +112,10 @@ export interface Api {
     /** 改这个任务的记忆方式：从下一条消息起生效 */
     setMemory(id: string, mode: MemoryMode): Promise<{ ok: boolean; error?: string }>
     history(id: string): Promise<any[]>
+    /** 默认仅读取已有用量；完整分类可能联网，仅由用户主动请求。 */
+    context(id: string, full?: boolean): Promise<ContextInfo | null>
+    compact(id: string, focus: string): Promise<{ ok: boolean; error?: string }>
+    recover(id: string, kind: 'fork' | 'fresh', expectedSessionId: string): Promise<{ ok: boolean; error?: string }>
     setMode(id: string, m: PermissionMode): Promise<void>
     setModel(id: string, m: string): Promise<void>
     setEffort(id: string, effort: TaskEffort): Promise<{ ok: boolean; effort?: TaskEffort; error?: string }>

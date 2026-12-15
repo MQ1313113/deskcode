@@ -57,9 +57,14 @@ export const DEFAULT_SETTINGS: Settings = {
   servicesOnQuit: 'ask'
 }
 
-/** 每个任务（= 一个 Claude Code 会话）在客户端侧的元数据 */
+/** 工作目录、记忆、文件与服务属于任务，不以当前会话编号定位 */
 export interface TaskMeta {
-  id: string // = sessionId
+  id: string // 未切换时也是原始会话编号
+  activeSessionId?: string
+  sessions?: import('./context').SessionPart[]
+  sessionPending?: boolean
+  contextSnapshot?: import('./context').ContextInfo
+  compactCount?: number
   cwd: string
   title: string
   pinned: boolean

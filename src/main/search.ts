@@ -8,7 +8,8 @@ import { baseNameOf } from '@shared/files'
 import { extractAttachments } from '@shared/attachments'
 import type { SearchHit, SearchKind, SearchQuery, SearchResult } from '@shared/types'
 import { loadShellEnv } from './claude'
-import { dataDir } from './store'
+import { allTaskMeta, dataDir } from './store'
+import { sessionOwners } from './sessions'
 import { mapMoved } from './folders'
 
 interface Entry {
@@ -29,10 +30,11 @@ interface Sess {
   mtime: number
   size: number
   n: number
+  forkParent?: string
   e: Entry[]
 }
 
-const VERSION = 3 // 3：用户消息里的附件块不再当正文索引，附件改为文件条目
+const VERSION = 4 // 3：用户消息里的附件块不再当正文索引，附件改为文件条目
 const CLIP = 3000
 let index: { v: number; sessions: Record<string, Sess> } | null = null
 const lower = new Map<string, string[]>()
@@ -114,6 +116,7 @@ async function parseSession(text: string, sid: string): Promise<Omit<Sess, 'file
   let custom = ''
   let summary = ''
   let first = ''
+  let forkParent: string | undefined
   let last = ''
   let ts = 0
   let n = 0
@@ -134,6 +137,7 @@ async function parseSession(text: string, sid: string): Promise<Omit<Sess, 'file
     if (m.type === 'custom-title' && m.customTitle) custom = String(m.customTitle)
     else if (m.type === 'summary' && m.summary) summary = String(m.summary)
     if (m.isSidechain) continue
+    if (m.forkedFrom?.sessionId) forkParent = m.forkedFrom.sessionId
     if (m.type === 'user' && m.message) {
       if (m.isMeta || m.isCompactSummary) continue
       const c = m.message.content
@@ -163,7 +167,7 @@ async function parseSession(text: string, sid: string): Promise<Omit<Sess, 'file
       })
     }
   }
-  return { sid, cwd, title: (custom || summary || first || '').replace(/\s+/g, ' ').slice(0, 100), first, last: last.replace(/\s+/g, ' ').slice(0, 200), ts, n, e }
+  return { sid, forkParent, cwd, title: (custom || summary || first || '').replace(/\s+/g, ' ').slice(0, 100), first, last: last.replace(/\s+/g, ' ').slice(0, 200), ts, n, e }
 }
 
 export function refresh(force = false): Promise<void> {
@@ -259,18 +263,24 @@ export async function search(q: SearchQuery): Promise<SearchResult> {
   const tokens = q.q.toLowerCase().split(/\s+/).filter(Boolean)
   const counts: Record<SearchKind, number> = { task: 0, u: 0, a: 0, c: 0, f: 0 }
   const hits: SearchHit[] = []
+  const metas = allTaskMeta()
+  const owners = sessionOwners(metas)
+  const seenTasks = new Set<string>()
   const sessions = Object.values(idx.sessions)
   if (tokens.length) {
     const want = q.kind && q.kind !== 'all' ? q.kind : null
     for (const s of sessions) {
       // 项目文件夹改过名：改名前的会话算在新文件夹下
-      const cwd = mapMoved(s.cwd, s.e.find((x) => x.ts)?.ts)
+      const sid = owners.get(s.sid) ?? s.sid
+      const title = metas[sid]?.title || s.title
+      const cwd = (metas[sid]?.activeSessionId && metas[sid]?.cwd) || mapMoved(s.cwd, s.e.find((x) => x.ts)?.ts)
       if (q.cwd && cwd !== q.cwd) continue
       if (q.since && s.ts && s.ts < q.since) continue
-      const tl = `${s.title} ${s.first} ${baseNameOf(cwd)}`.toLowerCase()
-      if (tokens.every((t) => tl.includes(t))) {
+      const tl = `${title} ${s.first} ${baseNameOf(cwd)}`.toLowerCase()
+      if (!seenTasks.has(sid) && tokens.every((t) => tl.includes(t))) {
+        seenTasks.add(sid)
         counts.task++
-        if (!want || want === 'task') hits.push({ kind: 'task', sid: s.sid, cwd, title: s.title, ts: s.ts, snippet: s.last || s.first, count: s.n })
+        if (!want || want === 'task') hits.push({ kind: 'task', sid, cwd, title, ts: s.ts, snippet: s.last || s.first, count: s.n })
       }
       let low = lower.get(s.sid)
       if (!low) {
@@ -278,7 +288,13 @@ export async function search(q: SearchQuery): Promise<SearchResult> {
         lower.set(s.sid, low)
       }
       const seenFiles = new Set<string>()
-      for (let i = 0; i < s.e.length; i++) {
+      const parent = s.forkParent && idx.sessions[s.forkParent]
+      // 只有本任务仍有原始记录时，才省略分叉产生的相同前缀。
+      let start = 0
+      if (parent && owners.has(s.sid) && (owners.get(parent.sid) ?? parent.sid) === sid) {
+        while (start < parent.e.length && start < s.e.length && parent.e[start].k === s.e[start].k && parent.e[start].t === s.e[start].t) start++
+      }
+      for (let i = start; i < s.e.length; i++) {
         const en = s.e[i]
         if (q.since && en.ts && en.ts < q.since) continue
         const lt = low[i]
@@ -289,7 +305,7 @@ export async function search(q: SearchQuery): Promise<SearchResult> {
         }
         counts[en.k]++
         if (want && want !== en.k) continue
-        hits.push({ kind: en.k, sid: s.sid, cwd, title: s.title, ts: en.ts || s.ts, snippet: en.k === 'f' ? en.t : snippet(en.t, lt, tokens[0]), id: en.id, path: en.k === 'f' ? en.t : undefined, op: en.op })
+        hits.push({ kind: en.k, sid, cwd, title, ts: en.ts || s.ts, snippet: en.k === 'f' ? en.t : snippet(en.t, lt, tokens[0]), id: en.id, path: en.k === 'f' ? en.t : undefined, op: en.op })
       }
     }
   }

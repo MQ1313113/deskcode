@@ -13,6 +13,7 @@ import { SearchPalette } from './components/SearchPalette'
 import { DetectDialog, ServiceEditDialog } from './components/Services'
 import { ProjectDialog } from './components/ProjectDialog'
 import { MemoryPanel, OrganizeDialog, ProjectPrefsDialog } from './components/TaskSetup'
+import { RecoveryDialog } from './components/SessionControls'
 
 // 每次打开编辑对话框都是一个新对象：用它给对话框分配 key，保证表单状态按次重置
 const editKeys = new WeakMap<object, number>()
@@ -35,6 +36,7 @@ export default function App() {
   const svcDetect = useStore((s) => s.svcDetect)
   const projectDialog = useStore((s) => s.projectDialog)
   const toast = useStore((s) => s.toastMsg)
+  const recoverPrompt = useStore((s) => s.recoverPrompt)
   const init = useStore((s) => s.init)
 
   useEffect(() => {
@@ -99,6 +101,7 @@ export default function App() {
       <ProjectPrefsDialog />
       <OrganizeDialog />
       <TrustDialog />
+      {recoverPrompt && <RecoveryDialog key={keyOf(recoverPrompt)} />}
       <Toast msg={toast} />
       <TooltipLayer />
     </div>
