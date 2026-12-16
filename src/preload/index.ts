@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { SetEffortResult, TaskEffort } from '@shared/effort'
+import type { ConnectionTestInput } from '@shared/connection-test'
 
 const invoke = (ch: string, ...args: any[]) => ipcRenderer.invoke(ch, ...args)
 
@@ -26,6 +27,9 @@ const api = {
   },
   env: {
     check: (cwd?: string) => invoke('env:check', cwd),
+    testContext: (input: ConnectionTestInput) => invoke('env:testContext', input),
+    test: (input: ConnectionTestInput & { id: string; contextId: string }) => invoke('env:test', input),
+    testCancel: (id: string) => invoke('env:testCancel', id),
     installClaude: () => invoke('env:installClaude'),
     installGit: () => invoke('env:installGit'),
     login: () => invoke('env:login'),

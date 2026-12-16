@@ -312,7 +312,7 @@ export interface CreateProjectResult {
 }
 
 // ---------- 环境检测 ----------
-export type CheckStatus = 'ok' | 'warn' | 'missing' | 'error' | 'checking'
+export type CheckStatus = 'neutral' | 'ok' | 'warn' | 'missing' | 'error' | 'checking'
 
 export interface EnvCheckItem {
   id: 'system' | 'claude' | 'auth' | 'git' | 'network'

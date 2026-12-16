@@ -6,10 +6,14 @@ const values = {
   customGateway: 'https://custom-gateway.example.invalid/v1',
   customKey: 'FAKE_UI_CUSTOM_KEY_NOT_A_REAL_CREDENTIAL',
   userKey: 'FAKE_LOCAL_USER_KEY_NOT_A_REAL_CREDENTIAL',
+  switchedGateway: 'https://changed-gateway.example.invalid/private/FAKE_PATH_CHANGED',
+  selectedModel: 'fixture-selected-model',
+  secondModel: 'fixture-selected-model-next',
   extra: '# offline UI fixture\nANTHROPIC_MODEL=fake-offline-model\nCONNECTION_UI_FAKE=1'
 }
 function seed(root, userData) {
   const home = process.env.HOME, project = path.join(root, 'connection-project'), cli = path.join(root, 'fake-cli', 'claude')
+  fs.writeFileSync(path.join(root, 'connection-sdk-control.json'), JSON.stringify({ mode: 'forbid' }) + '\n')
   fs.mkdirSync(path.dirname(cli), { recursive: true }); fs.mkdirSync(project, { recursive: true })
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true })
   // Not the real official CLI. Builtins only; no child processes/network at all.

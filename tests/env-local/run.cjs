@@ -99,16 +99,26 @@ test('环境检查先清空 shell 缓存，传入 cwd，保留 IPC 形状；从�
 test('网关只展示脱敏 origin 和中文来源，不把 HTTP 可用性或凭据画成已验证绿灯', async () => {
   const report = await environment().api.checkEnv()
   const gateway = item(report, 'network'), auth = item(report, 'auth')
-  assert.equal(gateway.status, 'warn')
+  assert.equal(gateway.status, 'neutral')
   assert.match(gateway.detail, /https:\/\/gateway\.example/)
   assert.match(gateway.detail, /来源：配置文件 #1/)
   assert.match(gateway.detail, /未发起网络请求；服务可用性尚未验证/)
-  assert.equal(auth.status, 'warn')
+  assert.equal(auth.status, 'neutral')
   assert.match(auth.detail, /已配置 API Key/)
   assert.match(auth.detail, /未验证凭据有效性/)
   assert.equal(auth.fixable, false)
   const serialized = JSON.stringify(report)
   assert.doesNotMatch(serialized, /SECRET_NOT_FOR_UI|DO_NOT_SHOW|private\/|验证通过|可访问|HTTP 200/)
+})
+
+test('已配置 Auth Token 的 Mac 两项均中性，OAuth和钥匙串提示不会泄露到无关项目', async () => {
+  const report = await environment(connection({ credential: 'configured', authMethod: 'auth_token', notices: ['未从本地文件确认 OAuth；macOS 钥匙串未读取，状态未知。'] }), { platform: 'darwin' }).api.checkEnv()
+  for (const id of ['auth', 'network']) {
+    assert.equal(item(report, id).status, 'neutral')
+    assert.doesNotMatch(item(report, id).detail, /OAuth|钥匙串|配置提醒/)
+  }
+  assert.match(item(report, 'auth').detail, /已配置 Auth Token/)
+  assert.equal(report.ready, true)
 })
 
 test('未知网关保持未知，无官方回退；坏配置只警告、不抛异常', async () => {
@@ -150,16 +160,16 @@ test('OAuth、helper 和云厂商仅提示本地已配置，helper 不执行', a
   ]
   for (const fixture of fixtures) {
     const report = await environment(connection(fixture)).api.checkEnv()
-    assert.equal(item(report, 'auth').status, 'warn')
+    assert.equal(item(report, 'auth').status, 'neutral')
     assert.match(item(report, 'auth').detail, fixture.expected)
     assert.match(item(report, 'auth').detail, /未验证/)
   }
 })
 
-test('macOS 钥匙串未知为 warn 而非硬门禁，缺少引擎仍要求显式安装', async () => {
+test('macOS 钥匙串未知为 neutral 而非硬门禁，缺少引擎仍要求显式安装', async () => {
   const config = connection({ env: {}, credential: 'missing', authMethod: 'none', oauthUnknown: true, gateway: '', gatewaySource: '未知' })
   const report = await environment(config, { platform: 'darwin' }).api.checkEnv()
-  assert.equal(item(report, 'auth').status, 'warn')
+  assert.equal(item(report, 'auth').status, 'neutral')
   assert.equal(item(report, 'auth').required, false)
   assert.match(item(report, 'auth').detail, /钥匙串.*不代表未登录.*无需重复登录/)
   assert.equal(report.ready, true)
@@ -276,6 +286,7 @@ function renderer(settingsExtra = {}, env = null) {
     if (id === '../utils') return { cx: (...values) => values.filter(Boolean).join(' '), homeShort: (value) => value, isBroadDir: () => false, baseName: (value) => value }
     if (id === './ModelSelect') return { ModelSelect: 'ModelSelect' }
     if (id === './Update') return { UpdateSettings: 'UpdateSettings' }
+    if (id === './ConnectionTest') return { ConnectionTest: 'ConnectionTest' } // 独立真实面板由 connection-ui 全链路覆盖。
     if (id === '../api') return { api: { env: { login: async () => { calls.login++ }, installClaude: async () => { calls.install++ }, installGit: async () => { calls.install++ }, openTerminal: blocked('openTerminal') }, app: { openExternal: blocked('openExternal') } } }
     throw Error(`Unexpected renderer import ${id}`)
   })
@@ -341,7 +352,7 @@ test('环境向导明确仅本地检查；已配置凭据不要求登录，缺�
   let tree = configured.render('EnvWizard')
   configured.effects.splice(0).forEach((effect) => effect())
   assert.match(text(tree), /仅做本地检查，不访问接口、不验证凭据或服务可用性/)
-  assert.match(text(tree), /安装或登录只会在你明确点击后启动/)
+  assert.match(text(tree), /只有点击“测试连接”才发送 hi；安装或登录也只会在你明确点击后启动/)
   assert.match(text(tree), /“已配置”不代表“已验证”/)
   assert.equal(button(tree, '自行登录'), undefined)
   assert.equal(configured.calls.login, 0)

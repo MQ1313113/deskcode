@@ -35,7 +35,7 @@ bootstrap = bootstrap.slice(0, start) + "require('../safety.cjs').install({ root
 bootstrap = bootstrap.replace("require(path.join(build, 'main/index.js'))", "require('../fixture.cjs').seed(root, process.env.DESKCODE_USERDATA)\nrequire(path.join(build, 'main/index.js'))")
 writeFileSync(join(generated, 'electron-bootstrap.cjs'), bootstrap)
 writeFileSync(join(generated, 'suite.cjs'), "module.exports = require('../suite.cjs')\n")
-for (const file of ['run.mjs', 'fixture.cjs', 'suite.cjs', 'safety.cjs', 'build-isolation.mjs']) {
+for (const file of ['run.mjs', 'fixture.cjs', 'sdk-fixture.cjs', 'suite.cjs', 'safety.cjs', 'build-isolation.mjs']) {
   const r = spawnSync(process.execPath, ['--check', join(here, file)], { encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
 }

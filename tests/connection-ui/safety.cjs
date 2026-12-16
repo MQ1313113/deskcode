@@ -69,6 +69,8 @@ function install({ root, reports, event, app, ipcMain, session, shell }) {
     }
     const result = await listener(...args) // Real product listener, including env:check.
     if (channel === 'env:check') event('real-env-check', { cwd: args[1], report: result })
+    if (channel === 'env:test') event('real-env-test', { id: result.id, status: result.status, model: result.model, gateway: result.gateway })
+    if (channel === 'env:testCancel') event('real-env-test-cancel', { cancelled: result })
     return result
   })
 }

@@ -2361,3 +2361,12 @@ html[data-platform='win32'] .task-view .pv-head { height: 96px; padding-top: 50p
 .ftab .panel-empty { padding-inline: 10px; line-height: 1.8; }
 .ftab-bar { flex-wrap: wrap; }
 .ftab .kbadge { min-width: 34px; width: auto; padding-inline: 4px; }
+
+/* 本地配置已读取，但未进行网络验证：不使用成功或警告颜色。 */
+.ico.neutral { color: var(--text-3); }
+
+/* 主动 hi 测试与自动本地检查分开，结果不覆盖配置状态。 */
+.connection-test { margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.connection-test > .env-detail { margin-top: 7px; overflow-wrap: anywhere; }
+.connection-test-detail { margin-top: 8px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow: auto; }
+.connection-test[data-state="success"] { border-color: var(--ok); }

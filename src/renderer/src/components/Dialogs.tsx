@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, CheckCircle2, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, SquareTerminal, Wand2, BellRing } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, CircleMinus, CircleAlert, CircleX, ExternalLink, LogIn, RefreshCw, ShieldAlert, SquareTerminal, Wand2, BellRing } from 'lucide-react'
 import { MODE_OPTIONS, type EnvCheckItem, type PermissionMode } from '@shared/types'
 import { api } from '../api'
 import { useStore } from '../store'
@@ -7,6 +7,7 @@ import { baseName, cx, homeShort, isBroadDir } from '../utils'
 import { Modal, Segmented, Select, Spinner, Toggle } from './ui'
 import { ModelSelect } from './ModelSelect'
 import { UpdateSettings } from './Update'
+import { ConnectionTest } from './ConnectionTest'
 
 // ---------------- 设置 ----------------
 export function SettingsDialog() {
@@ -147,6 +148,7 @@ export function SettingsDialog() {
 
 // ---------------- 环境向导 ----------------
 function StatusIcon({ s }: { s: EnvCheckItem['status'] }) {
+  if (s === 'neutral') return <CircleMinus size={18} className="ico neutral" aria-label="中性状态，未联网验证" />
   if (s === 'ok') return <CheckCircle2 size={18} className="ico ok" />
   if (s === 'checking') return <Spinner size={18} />
   if (s === 'warn') return <CircleAlert size={18} className="ico warn" />
@@ -218,7 +220,7 @@ export function EnvWizard() {
         </>
       }
     >
-      <p className="wiz-intro">DeskCode 复用本机 Claude Code，<b>无需重复登录</b>。本页仅做本地检查，不访问接口、不验证凭据或服务可用性。安装或登录只会在你明确点击后启动。</p>
+      <p className="wiz-intro">DeskCode 复用本机 Claude Code，<b>无需重复登录</b>。自动检测仅做本地检查，不访问接口、不验证凭据或服务可用性。只有点击“测试连接”才发送 hi；安装或登录也只会在你明确点击后启动。</p>
       <div className="env-list">
         {(env?.items ?? []).map((it) => (
           <div className={cx('env-item', it.status)} key={it.id}>
@@ -235,6 +237,7 @@ export function EnvWizard() {
         ))}
         {!env && <div className="loading-hist"><Spinner size={16} /> 正在检测…</div>}
       </div>
+      <ConnectionTest />
       {env && !env.supported && (
         <div className="inline-warn"><AlertTriangle size={14} /> 当前系统不在支持范围内（仅支持 Apple Silicon Mac 与 Windows），部分功能可能无法使用。</div>
       )}
@@ -252,7 +255,7 @@ export function EnvWizard() {
         </div>
       )}
       {env?.claudePath && (
-        <p className="wiz-note">“已配置”不代表“已验证”。本机已能使用 Claude Code 时可直接尝试发送消息；macOS 钥匙串状态无法从本地文件确认，不必因此重新登录。需要覆盖连接时再到设置中选择“自定义连接”。</p>
+        <p className="wiz-note">“已配置”不代表“已验证”。本机已能使用 Claude Code 时可直接尝试发送消息，无需因此重新登录。需要覆盖连接时再到设置中选择“自定义连接”。</p>
       )}
     </Modal>
   )

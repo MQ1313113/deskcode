@@ -350,12 +350,12 @@ try {
     assert.equal(f.run().oauthUnknown, false)
   })
 
-  test('Mac 有 API 凭据但钥匙串未知、helper 和云开关说明均不是阻断错误', () => {
+  test('Mac 已有 API 凭据不提示无关钥匙串未知，helper 和云开关说明不阻断', () => {
     const mac = fixture('darwin').run({ ANTHROPIC_API_KEY: 'MAC_FAKE_KEY', ANTHROPIC_BASE_URL: 'https://mac.example' })
     assert.equal(mac.credential, 'configured')
-    assert.equal(mac.oauthUnknown, true)
+    assert.equal(mac.oauthUnknown, false)
     assert.equal(mac.issues.length, 0)
-    assert.ok(mac.notices.length > 0)
+    assert.ok(!mac.notices.some(x => /钥匙串|OAuth/.test(x)))
     const helper = fixture()
     helper.user({ apiKeyHelper: 'FAKE_HELPER' })
     assert.equal(helper.run().issues.length, 0)

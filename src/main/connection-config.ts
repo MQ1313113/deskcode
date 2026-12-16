@@ -138,7 +138,7 @@ export function resolveConnectionConfig(baseEnv: Record<string, string>, cwd?: s
   if (stored && Object.hasOwn(stored, 'claudeAiOauth') && !fileOAuth) issues.push('本地凭据文件中的 OAuth 配置无法确认。')
   const envOAuth = present(env.CLAUDE_CODE_OAUTH_TOKEN)
   const oauthConfigured = envOAuth || fileOAuth
-  const oauthUnknown = process.platform === 'darwin' && !oauthConfigured
+
 
   const cloudNames = ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'] as const
   const enabledCloud = cloudNames.filter((key) => /^(1|true)$/i.test(env[key]?.trim() || ''))
@@ -150,6 +150,7 @@ export function resolveConnectionConfig(baseEnv: Record<string, string>, cwd?: s
   if (present(env.ANTHROPIC_API_KEY)) methods.push('api_key')
   if (present(env.ANTHROPIC_AUTH_TOKEN)) methods.push('auth_token')
   if (envOAuth) methods.push('oauth_token')
+  const oauthUnknown = process.platform === 'darwin' && !oauthConfigured && methods.length === 0 && !apiKeyHelper && !cloud
   // 缓存 OAuth 和 helper 是候选后备来源，不与显式 API 凭据制造虚假的冲突。
   const conflict = methods.length > 1 || enabledCloud.length > 1
   if (methods.length > 1) issues.push('同时配置了多种显式认证凭据，需确认使用哪一种。')

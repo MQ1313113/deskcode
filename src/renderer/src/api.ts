@@ -37,6 +37,7 @@ import type {
 import type { FileAttachment } from '@shared/attachments'
 import type { TaskEffort } from '@shared/effort'
 import type { BgTaskView, DetectedService, ServiceInput, ServiceLogLine, ServiceView } from '@shared/services'
+import type { ConnectionTestInput, ConnectionTestContext, ConnectionTestResult } from '@shared/connection-test'
 import type { ContextInfo } from '@shared/context'
 
 export interface AppInfo {
@@ -95,6 +96,9 @@ export interface Api {
   }
   env: {
     check(cwd?: string): Promise<EnvReport>
+    testContext(input: ConnectionTestInput): Promise<ConnectionTestContext>
+    test(input: ConnectionTestInput & { id: string; contextId: string }): Promise<ConnectionTestResult>
+    testCancel(id: string): Promise<void>
     installClaude(): Promise<boolean>
     installGit(): Promise<boolean>
     login(): Promise<void>

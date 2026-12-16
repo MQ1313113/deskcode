@@ -9,6 +9,7 @@ import { streamDisplay } from './streamDisplay'
 import { initNotify, refreshBadge, setActiveTask } from './notify'
 import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './updater'
 import { cancelLogin, checkEnv, installClaude, installGit, openInTerminal, startLogin } from './env'
+import { getConnectionTestContext, testConnection, cancelConnectionTest } from './connection-test'
 import { findClaude, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
 import * as files from './files'
 import { initSearch, search, searchStats } from './search'
@@ -251,6 +252,9 @@ function registerIpc() {
 
   // 环境
   h('env:check', (cwd?: string) => checkEnv(typeof cwd === 'string' ? cwd : undefined))
+  h('env:testContext', (input) => getConnectionTestContext(input))
+  h('env:test', (input) => testConnection(input))
+  h('env:testCancel', (id: string) => cancelConnectionTest(id))
   h('env:installClaude', async () => {
     const ok = await installClaude(envLog)
     invalidateClaudeCache()

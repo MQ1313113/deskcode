@@ -59,7 +59,7 @@ export async function checkEnv(cwd?: string): Promise<EnvReport> {
 
   const configured = connection.credential === 'configured' || connection.oauthConfigured || !!connection.apiKeyHelper || !!connection.cloud
   const conflict = connection.credential === 'conflict'
-  const issues = [...connection.issues, ...(connection.notices || [])].join('；')
+  const issues = connection.issues.join('；')
   const methodLabels: Record<string, string> = {
     api_key: '已配置 API Key', auth_token: '已配置 Auth Token', oauth_token: '已配置 OAuth Token',
     oauth: '已发现本地 OAuth 登录配置', helper: '已配置 apiKeyHelper（未执行）', third_party: '已配置云厂商认证'
@@ -74,7 +74,7 @@ export async function checkEnv(cwd?: string): Promise<EnvReport> {
   items.push({
     id: 'auth',
     title: '认证配置（未验证）',
-    status: configured || conflict || issues || isMac ? 'warn' : 'missing',
+    status: conflict || issues ? 'warn' : configured || isMac ? 'neutral' : 'missing',
     detail: `${authDetail}${issues ? `；配置提醒：${issues}` : ''}`,
     fixable: !configured && !conflict && !!loc,
     fixLabel: '自行登录 / 配置',
@@ -98,8 +98,8 @@ export async function checkEnv(cwd?: string): Promise<EnvReport> {
   items.push({
     id: 'network', // 保留旧 IPC 标识；本项不再检测网络连通性
     title: '网关配置（仅本地）',
-    status: 'warn',
-    detail: `${gateway || '未解析到有效网关（不会回退官方地址）'} · 来源：${gatewaySource || '未知'}；未发起网络请求；服务可用性尚未验证${issues ? `；配置提醒：${issues}` : ''}`,
+    status: issues || (!gateway && !connection.cloud) ? 'warn' : 'neutral',
+    detail: `${gateway || (connection.cloud ? '云厂商模式（网关由原生配置管理）' : '未解析到有效网关（不会回退官方地址）')} · 来源：${gatewaySource || '未知'}；未发起网络请求；服务可用性尚未验证${issues ? `；配置提醒：${issues}` : ''}`,
     fixable: false,
     required: false
   })
