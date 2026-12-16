@@ -178,6 +178,7 @@ async function runSuite(win, reports, { root }) {
     assert.equal(await evaluate(() => document.querySelectorAll('.sidebar .task-row').length), 0)
     assert.deepEqual(errors, []); await snap('reload-initial')
   })
+  await require('./follow.cjs').run({ test, evaluate, reload, wc, reports, click, until, settle, key })
   await require('./outputs.cjs')({ test, evaluate, reload, wc, reports, click, until, settle, root })
   await require('./activity.cjs')({ test, evaluate, reload, wc, reports, click, until, settle, expanded, head, row, root })
   assert.deepEqual(errors, [])

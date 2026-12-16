@@ -26,10 +26,11 @@ adapt('run.mjs', [
 ])
 adapt('electron.vite.config.mjs', [["resolve(here, '../..')", "resolve(here, '../../..')"]])
 adapt('electron-bootstrap.cjs', [
+  ["ipcMain.handle = (channel, listener) => {", "ipcMain.handle = (channel, listener) => {\n  if (channel === 'tasks:send') return originalHandle(channel, require('../follow.cjs').reply)"],
   ["require(path.join(build, 'main/index.js'))", "require('../fixture.cjs').seed(root, process.env.DESKCODE_USERDATA)\nrequire(path.join(build, 'main/index.js'))"]
 ])
 writeFileSync(join(generated, 'suite.cjs'), "module.exports = require('../suite.cjs')\n")
-for (const file of ['run.mjs', 'fixture.cjs', 'suite.cjs', 'activity.cjs', 'outputs.cjs']) {
+for (const file of ['run.mjs', 'fixture.cjs', 'suite.cjs', 'activity.cjs', 'outputs.cjs', 'follow.cjs']) {
   const r = spawnSync(process.execPath, ['--check', join(here, file)], { encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
 }

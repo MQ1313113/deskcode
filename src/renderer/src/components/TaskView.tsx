@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, Brain, FolderOpen, GitBranch, GitFork, PanelRight } from 'lucide-react'
 import { api } from '../api'
 import { EMPTY_ITEMS, selectActiveTask, useStore } from '../store'
@@ -76,6 +76,8 @@ export function TaskView() {
   const compacting = items.some((x) => x.kind === 'compact' && x.phase === 'running')
 
   const scroller = useRef<HTMLDivElement>(null)
+  const column = useRef<HTMLDivElement>(null)
+  const followSendSeq = useStore((s) => s.followSendSeq)
   const stick = useRef(true)
   const [showJump, setShowJump] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -84,19 +86,27 @@ export function TaskView() {
   // 新建任务可能实际使用专属目录；目录改变后不能沿用父项目的能力。
   useEffect(() => { if (task?.cwd) void loadModels(task.cwd) }, [task?.cwd, loadModels])
 
-  // 切换任务：回到底部
-  useLayoutEffect(() => {
+  // 在这一帧绘制前定位，避免平滑滚动的中间事件再次关掉跟随。
+  const followLatest = useCallback(() => {
     stick.current = true
     setShowJump(false)
     const el = scroller.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [task?.id, loading])
+  }, [])
+  useLayoutEffect(followLatest, [followLatest, taskId, loading, followSendSeq])
 
-  // 内容更新：若用户停留在底部则跟随
+  // 图片加载、工具展开、多行输入框收起等也会改变高度。只在跟随时补齐，不打断上翻阅读。
   useLayoutEffect(() => {
     const el = scroller.current
-    if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [items, nPending])
+    const content = column.current
+    if (!el || !content) return
+    const observer = new ResizeObserver(() => {
+      if (stick.current && el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) el.scrollTop = el.scrollHeight
+    })
+    observer.observe(el)
+    observer.observe(content, { box: 'border-box' })
+    return () => observer.disconnect()
+  }, [taskId])
 
   useEffect(() => {
     setEditing(false)
@@ -233,7 +243,7 @@ export function TaskView() {
               setShowJump(!near)
             }}
           >
-            <div className="column">
+            <div className="column" ref={column}>
               {loading && (
                 <div className="loading-hist">
                   <Spinner size={16} /> 正在载入历史记录…
@@ -253,7 +263,7 @@ export function TaskView() {
           </div>
         </div>
         {showJump && (
-          <button className="jump" onClick={() => { const el = scroller.current; if (el) { el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); stick.current = true } }}>
+          <button className="jump" data-tip="回到最新消息并跟随回复" onClick={followLatest}>
             <ArrowDown size={14} /> 回到底部
           </button>
         )}

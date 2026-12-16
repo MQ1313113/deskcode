@@ -103,6 +103,7 @@ interface State {
   view: View
   activeId: string | null
   timelines: Record<string, TItem[]>
+  followSendSeq: number
   loadingHistory: Record<string, boolean>
   info: Record<string, TaskInfo>
   context: Record<string, ContextInfo | null | undefined>
@@ -324,6 +325,7 @@ export const useStore = create<State>((set, get) => ({
   view: 'new',
   activeId: null,
   timelines: {},
+  followSendSeq: 0,
   loadingHistory: {},
   info: {},
   context: {},
@@ -897,12 +899,25 @@ export const useStore = create<State>((set, get) => ({
       return false
     }
     if (!r.ok) return get().toast(r.error === 'UNTRUSTED' ? '该目录尚未被信任' : (r.error ?? '发送失败')), false
+    // 发送回执与新消息同一次渲染，不等下一次流式刷新，也不靠最后一条消息判断。
+    // 仅提交这个任务的待刷新内容；切换任务、会话或重载历史后，旧回执不能抢走阅读位置。
+    const current = get().tasks.find((x) => x.id === id)
+    if (!current || builders.get(id) !== b || (current.activeSessionId || id) !== (t.activeSessionId || id)) return true
     const preceding = b.items
     b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
     // 真实 SDK 在 IPC 回包前可能已开始输出，用户消息仍须排在该轮输出之前。
     b.items = [...preceding.slice(0, insertionAt), b.items[b.items.length - 1], ...preceding.slice(insertionAt)]
-    scheduleFlush(id)
-    patchTask(id, { state: 'running', updatedAt: Date.now(), unread: false })
+    dirty.delete(id)
+    set((s) => {
+      const follow = s.view === 'task' && s.activeId === id
+      return {
+        timelines: { ...s.timelines, [id]: b.items },
+        tasks: s.tasks.map((x) => x.id === id ? { ...x, state: 'running' as const, updatedAt: Date.now(), unread: false } : x),
+        followSendSeq: s.followSendSeq + (follow ? 1 : 0),
+        jump: follow && s.jump?.taskId === id ? null : s.jump,
+        sessionJump: follow && s.sessionJump?.taskId === id ? null : s.sessionJump
+      }
+    })
     return true
   },
 
