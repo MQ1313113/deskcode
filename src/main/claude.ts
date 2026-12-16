@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { decryptSecret, getSettings } from './store'
+import { resolveConnectionConfig, type ConnectionConfig } from './connection-config'
 
 const isWin = process.platform === 'win32'
 const isMac = process.platform === 'darwin'
@@ -27,10 +29,13 @@ export async function loadShellEnv(force = false): Promise<Record<string, string
       })
       const idx = out.indexOf(marker)
       if (idx >= 0) {
+        const seen = new Set<string>()
         for (const line of out.slice(idx + marker.length).split('\n')) {
           const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
-          if (m && !['_', 'SHLVL', 'PWD', 'OLDPWD', 'TERM', 'ELECTRON_RUN_AS_NODE'].includes(m[1])) base[m[1]] = m[2]
+          if (m && !['_', 'SHLVL', 'PWD', 'OLDPWD', 'TERM', 'ELECTRON_RUN_AS_NODE'].includes(m[1])) { base[m[1]] = m[2]; seen.add(m[1]) }
         }
+        // 登录 shell 显式 unset 的连接变量不能从 GUI 进程的旧快照复活。
+        for (const key of Object.keys(base)) if (/^(ANTHROPIC_|CLAUDE_|AWS_|AZURE_|GOOGLE_|DISABLE_)|^(https?_proxy|all_proxy|no_proxy)$/i.test(key) && !seen.has(key)) delete base[key]
       }
     } catch (e) {
       console.warn('[shellenv] 读取登录 shell 环境失败，使用默认 PATH', e)
@@ -55,34 +60,58 @@ export function invalidateShellEnv() {
   shellEnvCache = null
 }
 
-/** 组合启动 claude 时使用的环境变量：登录 shell 环境 + 客户端设置 */
-export async function buildSpawnEnv(): Promise<Record<string, string>> {
-  const env = { ...(await loadShellEnv()) }
+/** 客户端覆盖只在显式自定义模式生效；保留旧值但不混入跟随模式。 */
+export function clientConnectionOverrides(): Record<string, string> {
   const s = getSettings()
+  const custom = s.connectionMode === 'custom' || (!s.connectionMode && !!(s.apiBaseUrl || s.apiKeyEnc || s.extraEnv))
+  if (!custom) return {}
+  const env: Record<string, string> = {}
   if (s.apiBaseUrl) env.ANTHROPIC_BASE_URL = s.apiBaseUrl
   const secret = decryptSecret(s.apiKeyEnc)
   if (secret) {
-    if (s.apiKeyKind === 'authToken') env.ANTHROPIC_AUTH_TOKEN = secret
-    else env.ANTHROPIC_API_KEY = secret
-  }
-  if (s.proxy) {
-    env.HTTPS_PROXY = s.proxy
-    env.HTTP_PROXY = s.proxy
-    env.https_proxy = s.proxy
-    env.http_proxy = s.proxy
+    // 覆盖整个凭据组，避免与终端的另一类型凭据混用。
+    env.ANTHROPIC_API_KEY = s.apiKeyKind === 'authToken' ? '' : secret
+    env.ANTHROPIC_AUTH_TOKEN = s.apiKeyKind === 'authToken' ? secret : ''
   }
   for (const line of s.extraEnv.split('\n')) {
-    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line)
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line)
     if (m && !line.trim().startsWith('#')) env[m[1]] = m[2]
   }
-  // Windows：找到 Git Bash 则告知 Claude Code
+  return env
+}
+
+/** 仅装配启动环境；不调用模型、认证或网络接口。 */
+export async function buildSpawnEnv(force = false): Promise<Record<string, string>> {
+  const env = { ...(await loadShellEnv(force)), ...clientConnectionOverrides() }
+  const s = getSettings()
+  if (s.proxy) for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) env[key] = s.proxy
   if (isWin && !env.CLAUDE_CODE_GIT_BASH_PATH) {
     const gb = findGitBash()
     if (gb) env.CLAUDE_CODE_GIT_BASH_PATH = gb
   }
   env.CLAUDE_AGENT_SDK_CLIENT_APP = 'deskcode/0.1.0'
+  Object.assign(env, NONESSENTIAL_OFF)
   delete env.ELECTRON_RUN_AS_NODE
   return env
+}
+
+export const NONESSENTIAL_OFF = {
+  DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1'
+}
+
+/** 环境页、能力缓存与真实运行使用同一个只读快照。 */
+export function resolveSpawnConnection(base: Record<string, string>, cwd?: string): ConnectionConfig {
+  const overrides = clientConnectionOverrides()
+  const s = getSettings()
+  if (s.proxy) for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) overrides[key] = s.proxy
+  Object.assign(overrides, NONESSENTIAL_OFF)
+  const connection = resolveConnectionConfig(base, cwd, overrides)
+  connection.fingerprint = createHash('sha256').update(JSON.stringify([s.connectionMode || 'follow', connection.fingerprint])).digest('hex')
+  return connection
+}
+export async function resolveClaudeConnection(cwd?: string, force = false): Promise<ConnectionConfig> {
+  return resolveSpawnConnection(await buildSpawnEnv(force), cwd)
 }
 
 export function findGitBash(): string | null {
@@ -235,43 +264,14 @@ export interface AuthStatus {
   raw?: any
 }
 
-export async function getAuthStatus(claudePath: string): Promise<AuthStatus> {
-  const env = await buildSpawnEnv()
-  const hasCustom = !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN)
-  const third = env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX || env.CLAUDE_CODE_USE_FOUNDRY
-  const isJs = /\.(js|mjs|cjs)$/i.test(claudePath)
-  const r = isJs ? await run(process.execPath, [claudePath, 'auth', 'status'], { env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 20000 }) : await run(claudePath, ['auth', 'status'], { env, timeout: 20000 })
-  let raw: any = null
-  try {
-    raw = JSON.parse(r.stdout)
-  } catch {
-    /* 老版本没有 JSON 输出 */
+/** 只检查本地配置是否存在，不运行 auth status，也不执行 apiKeyHelper。 */
+export async function getAuthStatus(_claudePath?: string, cwd?: string): Promise<AuthStatus> {
+  const config = await resolveClaudeConnection(cwd)
+  if (config.credential === 'conflict') return { loggedIn: false, method: 'conflict', detail: '检测到多种凭据同时配置，请在本机 Claude / CC Switch 中确认；未验证服务可用性' }
+  if (config.credential === 'configured' || config.cloud || config.oauthConfigured || config.apiKeyHelper) {
+    return { loggedIn: true, method: config.authMethod, detail: '本地凭据已配置，未验证密钥或服务可用性' }
   }
-  if (raw?.loggedIn) return { loggedIn: true, method: raw.authMethod ?? 'oauth', detail: describeAuth(raw), raw }
-  if (hasCustom) return { loggedIn: true, method: env.ANTHROPIC_AUTH_TOKEN ? 'auth_token' : 'api_key', detail: env.ANTHROPIC_BASE_URL ? `使用 API 密钥 · 网关 ${env.ANTHROPIC_BASE_URL}` : '使用 API 密钥', raw }
-  if (third) return { loggedIn: true, method: 'third_party', detail: '使用云厂商模型服务（Bedrock / Vertex / Foundry）', raw }
-  // 兜底：读取 ~/.claude/settings.json 里的 env
-  try {
-    const sf = join(homedir(), '.claude', 'settings.json')
-    if (existsSync(sf)) {
-      const j = JSON.parse(readFileSync(sf, 'utf8'))
-      const e = j?.env ?? {}
-      if (e.ANTHROPIC_API_KEY || e.ANTHROPIC_AUTH_TOKEN) return { loggedIn: true, method: 'settings', detail: e.ANTHROPIC_BASE_URL ? `settings.json 中的密钥 · 网关 ${e.ANTHROPIC_BASE_URL}` : 'settings.json 中的密钥', raw }
-      if (j?.apiKeyHelper) return { loggedIn: true, method: 'helper', detail: '使用 apiKeyHelper', raw }
-    }
-  } catch {
-    /* ignore */
-  }
-  return { loggedIn: false, method: raw?.authMethod ?? 'none', detail: '尚未登录', raw }
-}
-
-function describeAuth(raw: any): string {
-  const parts: string[] = []
-  if (raw.authMethod) parts.push(String(raw.authMethod))
-  if (raw.email) parts.push(raw.email)
-  if (raw.subscriptionType) parts.push(raw.subscriptionType)
-  if (raw.orgName) parts.push(raw.orgName)
-  return parts.length ? `已登录 · ${parts.join(' · ')}` : '已登录'
+  return { loggedIn: false, method: 'none', detail: '未能从本地文件确认凭据；系统钥匙串中的登录状态无法在此验证，请沿用本机 Claude 配置' }
 }
 
 /** ~/.claude.json 中记录的「已信任」目录（终端里点过 Yes, I trust this folder） */

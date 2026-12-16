@@ -25,7 +25,7 @@ const api = {
     seen: () => invoke('update:seen')
   },
   env: {
-    check: () => invoke('env:check'),
+    check: (cwd?: string) => invoke('env:check', cwd),
     installClaude: () => invoke('env:installClaude'),
     installGit: () => invoke('env:installGit'),
     login: () => invoke('env:login'),

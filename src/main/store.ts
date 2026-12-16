@@ -17,14 +17,17 @@ class JsonFile<T> {
   data: T
   constructor(
     private name: string,
-    defaults: T
+    defaults: T,
+    migrate?: (raw: T) => T
   ) {
     this.data = defaults
     const file = this.path()
     try {
       if (existsSync(file)) {
         const raw = JSON.parse(readFileSync(file, 'utf8'))
-        this.data = Array.isArray(defaults) ? (raw as T) : ({ ...defaults, ...raw } as T)
+        const loaded = migrate ? migrate(raw as T) : raw
+        this.data = Array.isArray(defaults) ? (loaded as T) : ({ ...defaults, ...loaded } as T)
+        if (loaded !== raw) this.save()
       }
     } catch (e) {
       console.error('[store] 读取失败', name, e)
@@ -106,8 +109,16 @@ let notifFile: JsonFile<AppNotification[]>
 let organizeFile: JsonFile<{ batches: OrganizeBatch[]; dismissed: string }>
 let outputsFile: JsonFile<Record<string, OutputFile[]>>
 
+/** 在合并默认值之前识别旧配置；切换模式永不删除已保存的凭据。 */
+function migrateConnectionMode(raw: Settings): Settings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  if (raw.connectionMode === 'follow' || raw.connectionMode === 'custom') return raw
+  const hasCustom = [raw.apiBaseUrl, raw.apiKeyEnc, raw.extraEnv].some((value) => typeof value === 'string' && !!value.trim())
+  return { ...raw, connectionMode: hasCustom ? 'custom' : 'follow' }
+}
+
 export function initStore() {
-  settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS })
+  settingsFile = new JsonFile<Settings>('settings.json', { ...DEFAULT_SETTINGS }, migrateConnectionMode)
   tasksFile = new JsonFile<Record<string, TaskMeta>>('tasks.json', {})
   normalizeStoredPermissions()
   projectsFile = new JsonFile<ProjectsData>('projects.json', { recent: [], trusted: [], mine: [], hidden: [], names: {}, lastParent: '', ids: {}, moved: [], pinned: [], order: [], prefs: {} })

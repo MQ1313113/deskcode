@@ -65,6 +65,7 @@ export interface Events {
   'env:log': EnvLogLine
   'oplog:new': OpLogEntry
   'app:focus': null
+  'connection:changed': { taskId: string; busy: boolean }
   'update:state': UpdateState
   'outputs:changed': { taskId: string }
   'preview:show': { taskId: string; path: string; title?: string }
@@ -93,7 +94,7 @@ export interface Api {
     seen(): Promise<void>
   }
   env: {
-    check(): Promise<EnvReport>
+    check(cwd?: string): Promise<EnvReport>
     installClaude(): Promise<boolean>
     installGit(): Promise<boolean>
     login(): Promise<void>

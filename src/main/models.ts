@@ -1,11 +1,12 @@
 // 读取 supportedModels()，不发送用户消息。探测不加载用户 hooks/MCP，也不持久化会话。
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { FALLBACK_MODELS, toEntries, type RawModel } from '@shared/models'
 import type { ModelList } from '@shared/types'
-import { buildSpawnEnv, findClaude, type ClaudeLocation } from './claude'
+import { buildSpawnEnv, findClaude, resolveClaudeConnection, resolveSpawnConnection, type ClaudeLocation } from './claude'
+import { resolveConnectionConfig, type ConnectionConfig } from './connection-config'
+import { createHash } from 'node:crypto'
 import { loadSdk } from './engine'
 import { oplog } from './oplog'
 import { dataDir } from './store'
@@ -15,7 +16,7 @@ let emit: Emit = () => undefined
 export function initModels(fn: Emit) { emit = fn }
 
 // 0.3.10 的缓存不含能力字段，不能继续命中；未知能力仍可由旧 CLI 实报并缓存。
-const CACHE_SCHEMA = 2
+const CACHE_SCHEMA = 3
 interface CacheRec { schema: number; fp: string; list: ModelList }
 const mem = new Map<string, CacheRec>()
 const inflight = new Map<string, Promise<ModelList>>()
@@ -38,53 +39,17 @@ function saveDisk() {
     writeFileSync(cacheFile(), JSON.stringify(records))
   } catch { /* 缓存失败不影响会话 */ }
 }
-const configDir = (env: Record<string, string>) => env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
-function readJson(path: string): any {
-  try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
-}
-const mtime = (path: string) => {
-  try { return statSync(path).mtimeMs } catch { return 0 }
-}
-function settingsFiles(env: Record<string, string>, cwd: string): string[] {
-  const files = [join(configDir(env), 'settings.json'), join(configDir(env), 'settings.local.json')]
-  const ancestors: string[] = []
-  if (existsSync(cwd)) for (let dir = cwd; ; dir = dirname(dir)) {
-    ancestors.unshift(dir)
-    if (dirname(dir) === dir) break
-  }
-  // 任务专属文件夹也继承父项目的配置；和真实会话一样由父到子覆盖。
-  for (const dir of ancestors) files.push(join(dir, '.claude', 'settings.json'), join(dir, '.claude', 'settings.local.json'))
-  return [...new Set(files)]
-}
-function probeEnv(base: Record<string, string>, cwd: string) {
-  const env = { ...base }
-  const files = settingsFiles(env, cwd)
-  let settingsModel = ''
-  for (const file of files) {
-    const settings = readJson(file)
-    if (!settings || typeof settings !== 'object') continue
-    if (settings.env && typeof settings.env === 'object') for (const [key, value] of Object.entries(settings.env)) {
-      if (typeof value === 'string' || typeof value === 'number') env[key] = String(value)
-    }
-    if (typeof settings.model === 'string' && settings.model.trim()) settingsModel = settings.model.trim()
-  }
-  return { env, settingsModel, files }
-}
-function fingerprint(env: Record<string, string>, files: string[], claude: Pick<ClaudeLocation, 'path' | 'version'>, settingsModel: string, cwd: string): string {
-  const hash = createHash('sha256')
-  // 值只参与不可逆指纹；不写缓存或日志，避免泄露凭据。
-  for (const key of Object.keys(env).sort()) if (/^(ANTHROPIC_|CLAUDE_CODE_|CLAUDE_CONFIG_DIR$|AWS_REGION$|AWS_PROFILE$|CLOUD_ML_REGION$|ANTHROPIC_VERTEX|DISABLE_)/.test(key)) hash.update(`${key}=${env[key]}\n`)
-  for (const file of files) hash.update(`${file}:${mtime(file)}\n`)
-  hash.update(`cred:${mtime(join(configDir(env), '.credentials.json'))}\n`)
-  hash.update(`claude:${claude.path}@${claude.version}\nmodel:${settingsModel}\ncwd:${cwd}\n`)
-  return hash.digest('hex').slice(0, 24)
+function fingerprint(connection: ReturnType<typeof resolveConnectionConfig>, claude: Pick<ClaudeLocation, 'path' | 'version'>): string {
+  return createHash('sha256').update(`${connection.fingerprint}\n${claude.path}@${claude.version}`).digest('hex')
 }
 /** 运行时创建时捕获，不用全局 lastFp；旧进程迟到的模型事件不能污染其他目录/新凭据。 */
 export interface ModelContext { fp: string; cwd: string; settingsModel: string }
 export function captureModelContext(cwd: string, baseEnv: Record<string, string>, claude: Pick<ClaudeLocation, 'path' | 'version'>): ModelContext {
   cwd = resolve(cwd)
-  const { env, files, settingsModel } = probeEnv(baseEnv, cwd)
-  return { fp: fingerprint(env, files, claude, settingsModel, cwd), cwd, settingsModel }
+  return captureResolvedModelContext(cwd, resolveSpawnConnection(baseEnv, cwd), claude)
+}
+export function captureResolvedModelContext(cwd: string, connection: ConnectionConfig, claude: Pick<ClaudeLocation, 'path' | 'version'>): ModelContext {
+  return { fp: fingerprint(connection, claude), cwd: resolve(cwd), settingsModel: connection.settingsModel }
 }
 async function isCurrentContext(context: ModelContext): Promise<boolean> {
   const claude = await findClaude()
@@ -99,7 +64,7 @@ async function probe(context: ModelContext, env: Record<string, string>, claudeP
     cwd: existsSync(context.cwd) ? context.cwd : homedir(),
     env: { ...env, DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
     pathToClaudeCodeExecutable: claudePath, settingSources: [], persistSession: false, strictMcpConfig: true,
-    settings: { disableAllHooks: true, ...(context.settingsModel ? { model: context.settingsModel } : {}) },
+    settings: { disableAllHooks: true, apiKeyHelper: '', ...(context.settingsModel ? { model: context.settingsModel } : {}) },
     abortController: abort
   } })
   let timer: NodeJS.Timeout | undefined
@@ -122,9 +87,11 @@ export async function listModels(options: { cwd?: string; force?: boolean } = {}
   const fallback = (error: string): ModelList => ({ models: FALLBACK_MODELS, source: 'fallback', updatedAt: Date.now(), cwd, error })
   const claude = await findClaude()
   if (!claude) return fallback('未找到 Claude Code')
-  const base = await buildSpawnEnv()
-  const { env, files, settingsModel } = probeEnv(base, cwd)
-  const context = { fp: fingerprint(env, files, claude, settingsModel, cwd), cwd, settingsModel }
+  const connection = await resolveClaudeConnection(cwd)
+  const { env, settingsModel } = connection
+  if (connection.issues.length || connection.credential === 'conflict') return fallback('本地连接配置需要确认，请打开环境检测；未发起能力探测')
+  if (!connection.gateway && !connection.cloud) return fallback('未确认模型网关，未启动后台探测；可继续沿用本机 Claude 的模型设置')
+  const context = { fp: fingerprint(connection, claude), cwd, settingsModel }
   const hit = mem.get(context.fp)
   const run = () => {
     let pending = inflight.get(context.fp)

@@ -1,9 +1,9 @@
-import { shell, net } from 'electron'
+import { shell } from 'electron'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { getSettings } from './store'
 import { oplog } from './oplog'
-import { buildSpawnEnv, findClaude, findGitBash, getAuthStatus, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, run } from './claude'
+import { buildSpawnEnv, findClaude, findGitBash, invalidateClaudeCache, invalidateShellEnv, loadShellEnv, resolveClaudeConnection, run } from './claude'
 import type { EnvCheckItem, EnvLogLine, EnvReport } from '@shared/types'
 
 const isWin = process.platform === 'win32'
@@ -30,22 +30,11 @@ export async function detectGit(): Promise<{ ok: boolean; version?: string; deta
   return { ok: false, detail: '未检测到 Git' }
 }
 
-async function detectNetwork(): Promise<{ ok: boolean; detail: string }> {
-  const s = getSettings()
-  const target = s.apiBaseUrl || 'https://api.anthropic.com'
-  try {
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), 8000)
-    const res = await net.fetch(target, { method: 'HEAD', signal: ctrl.signal as any })
-    clearTimeout(t)
-    return { ok: true, detail: `可访问 ${new URL(target).host}（HTTP ${res.status}）` }
-  } catch (e: any) {
-    return { ok: false, detail: `无法连接 ${new URL(target).host}${s.proxy ? '' : '，如需代理请在设置中填写'}` }
-  }
-}
-
-export async function checkEnv(): Promise<EnvReport> {
+/** 仅检查本地安装与配置；绝不请求网关、运行 helper 或验证凭据。 */
+export async function checkEnv(cwd?: string): Promise<EnvReport> {
+  invalidateShellEnv()
   invalidateClaudeCache()
+  const connection = await resolveClaudeConnection(cwd)
   const items: EnvCheckItem[] = []
   const supportedPlatform = (isMac && process.arch === 'arm64') || isWin
   const sysDetail = isMac
@@ -68,20 +57,29 @@ export async function checkEnv(): Promise<EnvReport> {
     required: true
   })
 
-  if (loc) {
-    const auth = await getAuthStatus(loc.path)
-    items.push({
-      id: 'auth',
-      title: '账号 / 密钥',
-      status: auth.loggedIn ? 'ok' : 'missing',
-      detail: auth.detail,
-      fixable: !auth.loggedIn,
-      fixLabel: '去登录',
-      required: true
-    })
-  } else {
-    items.push({ id: 'auth', title: '账号 / 密钥', status: 'missing', detail: '需要先安装 Claude Code 引擎', fixable: false, required: true })
+  const configured = connection.credential === 'configured' || connection.oauthConfigured || !!connection.apiKeyHelper || !!connection.cloud
+  const conflict = connection.credential === 'conflict'
+  const issues = [...connection.issues, ...(connection.notices || [])].join('；')
+  const methodLabels: Record<string, string> = {
+    api_key: '已配置 API Key', auth_token: '已配置 Auth Token', oauth_token: '已配置 OAuth Token',
+    oauth: '已发现本地 OAuth 登录配置', helper: '已配置 apiKeyHelper（未执行）', third_party: '已配置云厂商认证'
   }
+  const authDetail = conflict
+    ? '发现相互冲突的凭据配置，请检查 API Key / Auth Token；未验证凭据有效性'
+    : configured
+      ? `${methodLabels[connection.authMethod] || '已配置本地认证来源'}；仅确认本地配置存在，未验证凭据有效性`
+      : isMac
+        ? '未在本地配置中确认凭据；macOS 钥匙串登录状态无法由本地文件确认，不代表未登录，无需重复登录'
+        : '未发现本地认证配置；如已在终端登录，请先尝试发送消息，不必重复登录'
+  items.push({
+    id: 'auth',
+    title: '认证配置（未验证）',
+    status: configured || conflict || issues || isMac ? 'warn' : 'missing',
+    detail: `${authDetail}${issues ? `；配置提醒：${issues}` : ''}`,
+    fixable: !configured && !conflict && !!loc,
+    fixLabel: '自行登录 / 配置',
+    required: false
+  })
 
   const git = await detectGit()
   items.push({
@@ -94,9 +92,19 @@ export async function checkEnv(): Promise<EnvReport> {
     required: false
   })
 
-  const nw = await detectNetwork()
-  items.push({ id: 'network', title: '网络连通', status: nw.ok ? 'ok' : 'warn', detail: nw.detail, fixable: false, required: false })
+  const customWithoutGateway = getSettings().connectionMode === 'custom' && !connection.env.ANTHROPIC_BASE_URL?.trim()
+  const gateway = customWithoutGateway ? '' : connection.gateway
+  const gatewaySource = customWithoutGateway ? 'DeskCode 自定义（未配置有效网关）' : connection.gatewaySource
+  items.push({
+    id: 'network', // 保留旧 IPC 标识；本项不再检测网络连通性
+    title: '网关配置（仅本地）',
+    status: 'warn',
+    detail: `${gateway || '未解析到有效网关（不会回退官方地址）'} · 来源：${gatewaySource || '未知'}；未发起网络请求；服务可用性尚未验证${issues ? `；配置提醒：${issues}` : ''}`,
+    fixable: false,
+    required: false
+  })
 
+  // 认证未验证不能成为强制重复登录的门禁；实际请求错误由会话正常报告。
   const ready = items.filter((i) => i.required).every((i) => i.status === 'ok')
   return { platform: process.platform, arch: process.arch, supported: supportedPlatform, claudePath: loc?.path ?? null, claudeVersion: loc?.version ?? null, claudeSource: loc?.source ?? null, items, ready, ts: Date.now() }
 }

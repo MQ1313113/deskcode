@@ -82,6 +82,8 @@ function createWindow() {
       /* ignore */
     }
     display.flushAll()
+    invalidateShellEnv()
+    void engine.refreshConnectionRuntimes().catch(() => undefined)
     emit('app:focus', null)
   })
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -248,7 +250,7 @@ function registerIpc() {
   h('update:seen', () => resolveUpdateNotifs())
 
   // 环境
-  h('env:check', () => checkEnv())
+  h('env:check', (cwd?: string) => checkEnv(typeof cwd === 'string' ? cwd : undefined))
   h('env:installClaude', async () => {
     const ok = await installClaude(envLog)
     invalidateClaudeCache()
@@ -275,9 +277,13 @@ function registerIpc() {
     if (updateTokenPlain !== undefined) patch.updateTokenEnc = updateTokenPlain ? store.encryptSecret(updateTokenPlain) : ''
     const next = store.patchSettings(patch)
     if (patch.theme) nativeTheme.themeSource = patch.theme
-    invalidateClaudeCache()
-    // Key / 网关 / 环境变量可能变了：后台重新读取模型列表（变了会推送 models:update）
-    if (['apiBaseUrl', 'apiKeyPlain', 'apiKeyKind', 'extraEnv', 'claudePath', 'proxy'].some((k) => k in p)) setTimeout(() => void listModels({ force: true }).catch(() => undefined), 300)
+    // 只在连接配置变化时刷新 shell，不让切主题等普通操作重复启动 shell。
+    if (['connectionMode', 'apiBaseUrl', 'apiKeyPlain', 'apiKeyKind', 'extraEnv', 'claudePath', 'proxy'].some((k) => k in p)) {
+      invalidateClaudeCache()
+      invalidateShellEnv()
+      void engine.refreshConnectionRuntimes().catch(() => undefined)
+      setTimeout(() => void listModels({ force: true }).catch(() => undefined), 300)
+    }
     oplog('user', 'settings.change', { detail: Object.keys(p).filter((k) => k !== 'apiKeyPlain' && k !== 'updateTokenPlain').join(',') + (apiKeyPlain !== undefined ? ',apiKey' : '') + (updateTokenPlain !== undefined ? ',updateToken' : '') })
     return maskSecrets(next)
   })

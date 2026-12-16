@@ -14,6 +14,8 @@ export function SettingsDialog() {
   const save = useStore((s) => s.saveSettings)
   const toast = useStore((s) => s.toast)
   const [keyDraft, setKeyDraft] = useState('')
+  const [connectionMode, setConnectionMode] = useState<'follow' | 'custom'>(settings.connectionMode ?? 'follow')
+  const [keyKind, setKeyKind] = useState(settings.apiKeyKind)
   const [proxy, setProxy] = useState(settings.proxy)
   const [base, setBase] = useState(settings.apiBaseUrl)
   const [extra, setExtra] = useState(settings.extraEnv)
@@ -32,9 +34,14 @@ export function SettingsDialog() {
   }, [section])
 
   const saveNet = async () => {
-    await save({ proxy: proxy.trim(), apiBaseUrl: base.trim(), extraEnv: extra, claudePath: cpath.trim(), ...(keyDraft ? { apiKeyPlain: keyDraft } : {}) })
-    setKeyDraft('')
-    toast('已保存，新开始的会话将使用新配置')
+    await save({
+      connectionMode,
+      proxy: proxy.trim(),
+      claudePath: cpath.trim(),
+      ...(connectionMode === 'custom' ? { apiBaseUrl: base.trim(), extraEnv: extra, apiKeyKind: keyKind, ...(keyDraft ? { apiKeyPlain: keyDraft } : {}) } : {})
+    })
+    if (connectionMode === 'custom') setKeyDraft('')
+    toast('已保存，空闲任务下次发送时更新；忙碌任务不会中断')
   }
 
   return (
@@ -94,6 +101,11 @@ export function SettingsDialog() {
         <section>
           <h4>Claude Code 与网络</h4>
           <div className="field">
+            <label>连接方式</label>
+            <Segmented value={connectionMode} onChange={setConnectionMode} options={[{ value: 'follow', label: '跟随本机 Claude / CC Switch' }, { value: 'custom', label: '自定义连接' }]} />
+            <small>{connectionMode === 'follow' ? '沿用本机终端环境与 Claude Code 配置，无需重新填 Key 或登录。DeskCode 已保存的自定义地址、凭据和额外环境变量会保留，但不参与当前连接。' : '使用 DeskCode 自定义地址、凭据和额外环境变量；必须能解析到有效网关，不会偷偷回退官方地址。'}</small>
+          </div>
+          <div className="field">
             <label>claude 路径</label>
             <input className="input" placeholder="留空 = 自动检测（推荐）" value={cpath} onChange={(e) => setCpath(e.target.value)} />
           </div>
@@ -101,14 +113,15 @@ export function SettingsDialog() {
             <label>网络代理</label>
             <input className="input" placeholder="例如 http://127.0.0.1:7890（留空则沿用终端环境）" value={proxy} onChange={(e) => setProxy(e.target.value)} />
           </div>
+          {connectionMode === 'custom' && <>
           <div className="field">
             <label>自定义 API 地址</label>
-            <input className="input" placeholder="ANTHROPIC_BASE_URL（可选，用于网关 / 中转）" value={base} onChange={(e) => setBase(e.target.value)} />
+            <input className="input" placeholder="有效的 http(s) 网关地址（或由本机配置提供）" value={base} onChange={(e) => setBase(e.target.value)} />
           </div>
           <div className="field">
             <label>API Key / Token</label>
             <div className="row gap">
-              <Select value={settings.apiKeyKind} tip={`选择凭据类型；当前通过 ${settings.apiKeyKind === 'authToken' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'} 传给 Claude Code`} items={[{ value: 'apiKey', label: 'API Key' }, { value: 'authToken', label: 'Auth Token' }]} onChange={(v) => void save({ apiKeyKind: v as 'apiKey' | 'authToken' })} />
+              <Select value={keyKind} tip={`选择凭据类型；保存后通过 ${keyKind === 'authToken' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'} 传给 Claude Code`} items={[{ value: 'apiKey', label: 'API Key' }, { value: 'authToken', label: 'Auth Token' }]} onChange={(v) => setKeyKind(v as 'apiKey' | 'authToken')} />
               <input className="input grow" type="password" placeholder={settings.apiKeyEnc ? '已加密保存，留空则不修改' : '可选；已用 claude 登录时无需填写'} value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)} />
               {settings.apiKeyEnc && (
                 <button className="btn sm ghost" data-tip="立即清除 DeskCode 保存的 API 凭据，不退出 Claude Code 账号" onClick={() => void save({ apiKeyPlain: '' }).then(() => toast('已清除'))}>清除</button>
@@ -119,8 +132,10 @@ export function SettingsDialog() {
             <label>额外环境变量</label>
             <textarea className="input mono" rows={3} placeholder={'每行一项，例如：\nANTHROPIC_MODEL=claude-sonnet-4-5'} value={extra} onChange={(e) => setExtra(e.target.value)} />
           </div>
+          </>}
+          <small>保存后，空闲任务下次发送时更新配置；忙碌任务不会中断。环境检测仅在本地读取配置，不访问接口。</small>
           <div className="row gap">
-            <button className="btn primary" data-tip="保存 Claude Code 与网络配置，新开始的会话使用新配置" onClick={() => void saveNet()}>保存</button>
+            <button className="btn primary" data-tip="保存连接方式；空闲任务下次发送时更新，忙碌任务不中断" onClick={() => void saveNet()}>保存</button>
             <button className="btn" onClick={() => (close(), useStore.setState({ envOpen: true }), void useStore.getState().checkEnv())}>打开环境检测</button>
           </div>
         </section>
@@ -172,11 +187,11 @@ export function EnvWizard() {
     if (it.status === 'ok' || busy) return null
     if (it.id === 'claude') return <button className="btn sm primary" data-tip="安装或修复本机 Claude Code，完成后重新检测环境" onClick={() => void one('claude', () => api.env.installClaude())}>{it.fixLabel ?? '安装'}</button>
     if (it.id === 'git' && it.fixable) return <button className="btn sm" data-tip={app.platform === 'darwin' ? '安装 Git，必要时弹出 macOS 命令行工具安装窗口' : '安装 Git；自动安装失败时打开官方下载页'} onClick={() => void one('git', () => api.env.installGit())}>{it.fixLabel ?? '安装'}</button>
-    if (it.id === 'auth' && env?.claudePath)
+    if (it.id === 'auth')
       return (
         <div className="row gap">
-          <button className="btn sm primary" data-tip="启动 Claude Code 登录，在浏览器中完成账号授权" onClick={() => void api.env.login()}><LogIn size={13} /> 登录账号</button>
-          <button className="btn sm" data-tip="打开设置，填写 API Key 或网关凭据，无需账号登录" onClick={() => (useStore.setState({ settingsOpen: true }))}>改用 API Key</button>
+          {it.fixable && env?.claudePath && <button className="btn sm" data-tip="仅在你明确点击后启动账号登录；已在本机登录则无需重复操作" onClick={() => void api.env.login()}><LogIn size={13} /> 自行登录</button>}
+          <button className="btn sm" data-tip="查看跟随本机或自定义连接设置；不要求填写新凭据" onClick={() => useStore.setState({ settingsOpen: true })}>连接设置</button>
         </div>
       )
     return null
@@ -196,14 +211,14 @@ export function EnvWizard() {
           {ready ? (
             <button className="btn primary" onClick={close}>开始使用</button>
           ) : (
-            <button className="btn primary" disabled={busy} data-tip={busy ? '正在检测或安装组件，请稍候' : '检测环境并安装缺少的 Claude Code 与可自动安装的 Git'} onClick={() => void autoFix()}>
+            <button className="btn primary" disabled={busy} data-tip={busy ? '正在检测或安装组件，请稍候' : '明确点击后安装缺少的 Claude Code 与 Git（安装需要联网）；不会自动登录或验证接口'} onClick={() => void autoFix()}>
               {busy ? <Spinner size={14} /> : <Wand2 size={14} />} 一键检测并安装
             </button>
           )}
         </>
       }
     >
-      <p className="wiz-intro">DeskCode 直接使用你电脑上的 Claude Code，<b>不需要另外登录</b>。缺少的组件可以在这里一键装好。</p>
+      <p className="wiz-intro">DeskCode 复用本机 Claude Code，<b>无需重复登录</b>。本页仅做本地检查，不访问接口、不验证凭据或服务可用性。安装或登录只会在你明确点击后启动。</p>
       <div className="env-list">
         {(env?.items ?? []).map((it) => (
           <div className={cx('env-item', it.status)} key={it.id}>
@@ -236,8 +251,8 @@ export function EnvWizard() {
           ))}
         </div>
       )}
-      {env?.items.find((i) => i.id === 'auth')?.status !== 'ok' && env?.claudePath && (
-        <p className="wiz-note">没有账号也可以使用：在「设置 → Claude Code 与网络」中填入 API Key 或自定义网关地址。</p>
+      {env?.claudePath && (
+        <p className="wiz-note">“已配置”不代表“已验证”。本机已能使用 Claude Code 时可直接尝试发送消息；macOS 钥匙串状态无法从本地文件确认，不必因此重新登录。需要覆盖连接时再到设置中选择“自定义连接”。</p>
       )}
     </Modal>
   )

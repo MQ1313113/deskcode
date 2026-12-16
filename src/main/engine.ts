@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
-import { buildSpawnEnv, findClaude, trustedByClaudeCode } from './claude'
+import { buildSpawnEnv, findClaude, NONESSENTIAL_OFF, resolveClaudeConnection, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
 import type { SessionAction, SessionKind, SessionPart, ContextInfo } from '@shared/context'
 import { riskDetails } from '@shared/context'
@@ -15,7 +15,7 @@ import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
 import { bgEndForTask, bgRunningFor, bgUpsert, setBgStopper } from './services'
 import { SERVICE_PROMPT, SERVICE_READONLY, buildServiceTools } from './serviceTools'
-import { captureModelContext, listModels, updateFromSession, type ModelContext } from './models'
+import { captureModelContext, captureResolvedModelContext, listModels, updateFromSession, type ModelContext } from './models'
 import { mapMoved, movesOf, onFolderMoved, replacePrefix, setTaskDirs, syncFolders } from './folders'
 import { PREVIEW_MARK, baseNameOf, isAbsPath, normalize, resolveIn } from '@shared/files'
 import { MAX_ATTACHMENTS, buildAttachmentBlock, stripAttachmentText, type FileAttachment } from '@shared/attachments'
@@ -112,6 +112,7 @@ interface Runtime {
   model: string // 这个进程创建时的模型；用户的新选择只作用于下一条输入
   effort: TaskEffort
   modelContext: ModelContext
+  connectionNoticeFp?: string // 配置变更只提醒一次，不打断当前执行
   queuedInputs: number // 已交给 SDK、尚未收到 result 的输入，不能在中间重建
   retired?: boolean // 旧 runtime 退出后不能删掉/污染同任务新 runtime
 }
@@ -532,6 +533,22 @@ async function sendMessageUnlocked(taskId: string, text: string, images: ImageAt
   const files = sanitizeFiles(rawFiles)
   let rt = runtimes.get(taskId)
   const meta = getTaskMeta(taskId)
+  if (rt) {
+    const loc = await findClaude()
+    const connection = await resolveClaudeConnection(rt.cwd, true)
+    const current = loc ? captureResolvedModelContext(rt.cwd, connection, loc) : undefined
+    const changed = !current || current.fp !== rt.modelContext.fp
+    if (changed) {
+      // 包括审批、排队、后台命令和内部服务动作；不向旧配置再追加输入。
+      if (isTaskBusy(taskId) || rt.serviceActions > 0) {
+        noteConnectionChange(rt, current?.fp || 'missing-claude')
+        throw new Error('本机 Claude / CC Switch 配置已变更，当前任务仍在使用旧配置。请等执行、审批、排队输入及后台动作完成后再发送；本条消息未发送。')
+      }
+      retireRuntime(rt, '连接配置已更新，下一条消息在原会话中采用新配置。')
+      oplog('system', 'task.connection.refresh', { taskId, cwd: rt.cwd, detail: '连接配置变化，空闲引擎安全重建；未重发旧消息' })
+      rt = undefined
+    }
+  }
   const effort = taskEffort(meta?.effort)
   if (rt && (rt.effort !== effort || rt.model !== (meta?.model ?? ''))) {
     if (rt.queuedInputs > 0 || isTaskBusy(taskId) || rt.serviceActions > 0) throw new Error('模型或推理强度已保存，将在下一条消息生效。请等当前输入与后台动作完成后再发送，以免改变在途输入。')
@@ -857,14 +874,42 @@ function retireRuntime(rt: Runtime, why: string) {
   if (runtimes.get(rt.taskId) === rt) runtimes.delete(rt.taskId)
 }
 
+function noteConnectionChange(rt: Runtime, fp: string) {
+  if (rt.connectionNoticeFp === fp) return
+  rt.connectionNoticeFp = fp
+  oplog('system', 'task.connection.changed', { taskId: rt.taskId, cwd: rt.cwd, detail: '本机连接配置已变化；不打断当前任务，不自动重发' })
+  emit('connection:changed', { taskId: rt.taskId, busy: isTaskBusy(rt.taskId) || rt.serviceActions > 0 })
+}
+let connectionRefresh: Promise<void> | null = null
+/** 仅在窗口恢复前台/设置改变时本地核对；不启动探测、不高频轮询、不关闭忙碌任务。 */
+export function refreshConnectionRuntimes(): Promise<void> {
+  if (connectionRefresh) return connectionRefresh
+  connectionRefresh = (async () => {
+    if (!runtimes.size) return
+    const base = await buildSpawnEnv(true)
+    const loc = await findClaude()
+    if (!loc) return
+    for (const rt of runtimes.values()) {
+      if (rt.retired) continue
+      const current = captureModelContext(rt.cwd, base, loc)
+      if (current.fp !== rt.modelContext.fp) noteConnectionChange(rt, current.fp)
+    }
+  })().finally(() => { connectionRefresh = null })
+  return connectionRefresh
+}
+
 async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: PermissionMode, model: string): Promise<Runtime> {
   mode = normalizePermissionMode(mode)
   const sdk = await loadSdk()
   const loc = await findClaude()
   if (!loc) throw new Error('未找到 Claude Code。请打开「环境检测」完成一键安装。')
-  const env = await buildSpawnEnv()
+  const connection = await resolveClaudeConnection(cwd, true)
+  if (connection.issues.length) throw new Error('本地 Claude 连接配置无法确认，请打开环境检测查看；本条消息未发送，未回退到官方接口。')
+  if (connection.credential === 'conflict') throw new Error('检测到多种 API 凭据同时生效，请在 Claude / CC Switch 中保留所需的凭据；本条消息未发送。')
+  if (getSettings().connectionMode === 'custom' && !connection.gateway && !connection.cloud) throw new Error('自定义连接缺少有效网关地址，请在设置中填写，或切回跟随本机配置；本条消息未发送，未回退到官方接口。')
+  const env = connection.env
   const effort = taskEffort(getTaskMeta(taskId)?.effort)
-  const modelContext = captureModelContext(cwd, env, loc)
+  const modelContext = captureResolvedModelContext(cwd, connection, loc)
   const input = new InputQueue()
   const abort = new AbortController()
 
@@ -979,7 +1024,9 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   if (model) options.model = model
   if (effort) options.effort = effort
   if (rt.extraDir) options.additionalDirectories = [rt.extraDir]
-  if (mem.settings) options.settings = mem.settings as Options['settings']
+  // 凭据只通过子进程环境传递，绝不写入 --settings 启动参数或临时文件。
+  // 原生 user/project/local 继续加载 hooks/MCP/权限；仅固定关闭非必要流量。
+  options.settings = { ...mem.settings, env: { ...NONESSENTIAL_OFF } } as Options['settings']
   if (resume) options.resume = sessionId
   else options.sessionId = sessionId
 

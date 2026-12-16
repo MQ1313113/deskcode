@@ -528,6 +528,16 @@ export const useStore = create<State>((set, get) => ({
       receivedServices = true
       set({ services, bgTasks: bg })
     })
+    api.on('connection:changed', ({ taskId, busy }) => {
+      modelRequests.clear()
+      set({ models: FALLBACK_LIST, modelsByCwd: {} })
+      const task = get().tasks.find((t) => t.id === taskId)
+      get().toast(`任务「${task?.title || '未命名'}」的本机连接配置已变化，${busy ? '当前执行不受打断，请完成后再发送' : '下次发送将保留历史并切换配置'}`)
+      if (get().envOpen) void get().checkEnv()
+    })
+    api.on('app:focus', () => {
+      if (get().envOpen) void get().checkEnv()
+    })
     // 模型列表（换了 Key / 环境变量后由主进程推送）
     api.on('models:update', (m) => {
       const cwd = (m as ModelList & { cwd?: string }).cwd
@@ -1014,7 +1024,7 @@ export const useStore = create<State>((set, get) => ({
   async saveSettings(p) {
     const settings = await api.settings.set(p)
     set({ settings: { ...settings, defaultPermissionMode: normalizePermissionMode(settings.defaultPermissionMode) } })
-    if (['proxy', 'apiBaseUrl', 'extraEnv', 'claudePath', 'apiKeyPlain'].some((key) => key in p)) {
+    if (['connectionMode', 'proxy', 'apiBaseUrl', 'extraEnv', 'claudePath', 'apiKeyPlain', 'apiKeyKind'].some((key) => key in p)) {
       modelRequests.clear()
       set({ models: FALLBACK_LIST, modelsByCwd: {} })
       void get().loadModels(modelCwd(get()), true)
@@ -1024,7 +1034,7 @@ export const useStore = create<State>((set, get) => ({
   async checkEnv() {
     set({ envBusy: true })
     try {
-      const env = await api.env.check()
+      const env = await api.env.check(modelCwd(get()))
       set({ env })
       return env
     } finally {
@@ -1038,14 +1048,14 @@ export const useStore = create<State>((set, get) => ({
     const log = (text: string) => set((s) => ({ envLogs: [...s.envLogs, { stepId: 'app', stream: 'info', text }] }))
     try {
       log('开始检测环境…')
-      let env = await api.env.check()
+      let env = await api.env.check(modelCwd(get()))
       set({ env })
       const need = (id: string) => env.items.find((i) => i.id === id && (i.status === 'missing' || i.status === 'error'))
       if (need('claude')) {
         log('未检测到 Claude Code，开始自动安装…')
         const ok = await api.env.installClaude()
         log(ok ? 'Claude Code 安装完成' : 'Claude Code 安装失败，请查看上方日志，或点击「在终端中安装」')
-        env = await api.env.check()
+        env = await api.env.check(modelCwd(get()))
         set({ env })
       }
       const gitItem = env.items.find((i) => i.id === 'git')
@@ -1053,7 +1063,7 @@ export const useStore = create<State>((set, get) => ({
         log('开始安装 Git…')
         const ok = await api.env.installGit()
         log(ok ? 'Git 安装完成' : 'Git 安装未完成')
-        env = await api.env.check()
+        env = await api.env.check(modelCwd(get()))
         set({ env })
       }
       log(env.ready ? '检测完成：环境已就绪' : '检测完成：仍有未通过的必需项，请按提示处理')

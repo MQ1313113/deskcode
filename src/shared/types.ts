@@ -12,6 +12,7 @@ export interface Settings {
   defaultPermissionMode: PermissionMode
   defaultModel: string // '' = Claude Code 默认
   claudePath: string // 手动指定 claude 可执行文件；空 = 自动检测
+  connectionMode?: 'follow' | 'custom' // 跟随本机 Claude Code / 使用 DeskCode 自定义连接
   proxy: string // 例如 http://127.0.0.1:7890
   apiBaseUrl: string // 自定义网关（可选）
   apiKeyEnc: string // 加密保存的 API Key / Auth Token（可选）
@@ -38,6 +39,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultPermissionMode: 'default',
   defaultModel: '',
   claudePath: '',
+  connectionMode: 'follow',
   proxy: '',
   apiBaseUrl: '',
   apiKeyEnc: '',
@@ -330,7 +332,7 @@ export interface EnvReport {
   claudeVersion: string | null
   claudeSource: 'custom' | 'system' | 'bundled' | null
   items: EnvCheckItem[]
-  ready: boolean // 必需项均通过
+  ready: boolean // 本地必需项无缺失或错误；不代表接口或凭据已验证
   ts: number
 }
 
