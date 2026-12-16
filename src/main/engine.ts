@@ -96,6 +96,7 @@ interface Runtime {
   stderrTail: string[]
   commands: SlashCommandInfo[]
   turnStart: number // 本轮开始时间（用于扫描本轮产出的文件）
+  pendingWrites: Map<string, string> // 收到成功回执后才记为写入
   turnFiles: Set<string> // 本轮通过写入 / 编辑工具改动的文件
   bgCmds: Map<string, { command: string; description: string }> // 后台运行的 Bash：tool_use_id → 命令
   toolIds: Map<string, string[]> // 工具名 + 参数 → tool_use_id（工具内确认卡片关联到时间线）
@@ -668,6 +669,7 @@ async function pushUser(rt: Runtime, text: string, images: ImageAttachment[], fi
   rt.interrupted = false
   if (rt.state !== 'running' && rt.state !== 'waiting') {
     rt.turnStart = Date.now()
+    rt.pendingWrites.clear()
     rt.turnFiles = new Set()
   }
   resolveForTask(rt.taskId, ['done', 'error'])
@@ -781,6 +783,7 @@ async function collectTurnOutputs(rt: Runtime) {
   // Claude 自己记的记忆文件（MEMORY.md 等）不算这一轮的产出，不进“文件”列表
   const written = [...rt.turnFiles].filter((f) => isExistingFile(f) && !memoryZoneOf(f, rt.env))
   rt.turnFiles = new Set()
+  rt.pendingWrites.clear()
   let scanned: string[] = []
   try {
     // 刚新建的项目：创建时写入的 CLAUDE.md 等不算这一轮的产出
@@ -866,7 +869,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const abort = new AbortController()
 
   const sessionId = sessionOf(taskId, getTaskMeta(taskId))
-  const rt: Runtime = { taskId, sessionId, usageRevision: 0, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, serviceActions: 0, model, effort, modelContext, queuedInputs: 0 }
+  const rt: Runtime = { taskId, sessionId, usageRevision: 0, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), pendingWrites: new Map(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, serviceActions: 0, model, effort, modelContext, queuedInputs: 0 }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
   // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
   const meta0 = getTaskMeta(taskId)
@@ -1199,7 +1202,16 @@ function onMessage(rt: Runtime, msg: any) {
       if (b.type !== 'tool_use') continue
       oplog('agent', `tool.${b.name}`, { taskId: rt.taskId, cwd: rt.cwd, detail: summarizeToolInput(b.name, b.input) })
       const fp = b.input?.file_path ?? b.input?.notebook_path
-      if (typeof fp === 'string' && ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) rt.turnFiles.add(resolveIn(rt.cwd, fp, homedir()))
+      if (typeof fp === 'string' && ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) rt.pendingWrites.set(b.id, resolveIn(rt.cwd, fp, homedir()))
+    }
+  }
+
+  if (msg.type === 'user' && Array.isArray(msg.message?.content) && rt.pendingWrites.size) {
+    for (const b of msg.message.content) {
+      if (b.type !== 'tool_result') continue
+      const path = rt.pendingWrites.get(b.tool_use_id)
+      if (path && !b.is_error) rt.turnFiles.add(path)
+      rt.pendingWrites.delete(b.tool_use_id)
     }
   }
 

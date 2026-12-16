@@ -45,6 +45,7 @@ let emit: Emit = () => undefined
 
 // ---------- 持久化 ----------
 interface PersistRun {
+  taskId?: string
   runId: string
   pid?: number
   startedAt: number
@@ -128,7 +129,7 @@ function liveOf(def: ServiceDef): Live {
   if (!l) {
     const last = db.runs[def.id]?.[0]
     const run: ServiceRun = emptyRun()
-    if (last) Object.assign(run, { runId: last.runId, startedAt: last.startedAt, readyAt: last.readyAt, endedAt: last.endedAt, exitCode: last.exitCode, signal: last.signal, stoppedByUser: last.stoppedByUser, lastError: last.lastError, status: isLive(last.status) ? 'exited' : last.status, urls: last.urls ?? [] })
+    if (last) Object.assign(run, { runId: last.runId, taskId: last.taskId, startedAt: last.startedAt, readyAt: last.readyAt, endedAt: last.endedAt, exitCode: last.exitCode, signal: last.signal, stoppedByUser: last.stoppedByUser, lastError: last.lastError, status: isLive(last.status) ? 'exited' : last.status, urls: last.urls ?? [] })
     l = { def, run, lines: [], seq: 0, emitBuf: [], timers: [], waiters: [], logBytes: 0, logBuf: '', actor: 'system' }
     lives.set(def.id, l)
   }
@@ -624,7 +625,7 @@ function markReady(l: Live, warn?: string) {
   const url = l.run.urls[0] ?? (l.def.ready.kind === 'port' ? `http://localhost:${l.def.ready.port}` : '')
   const verb = l.restarting ? '服务已重启' : '服务已启动'
   l.restarting = false
-  notify({ kind: 'service', level: 'normal', taskId: taskForProject(l.def.project, l.def.taskId), ref: `service:${l.def.id}`, title: warn ? `服务已运行，但未就绪：${l.def.name}` : `${verb}：${l.def.name}`, body: warn ? warn : `${url ? url + ' · ' : ''}用时 ${took}s` })
+  notify({ kind: 'service', level: 'normal', taskId: taskForProject(l.def.project, l.run.taskId ?? l.def.taskId), ref: `service:${l.def.id}`, title: warn ? `服务已运行，但未就绪：${l.def.name}` : `${verb}：${l.def.name}`, body: warn ? warn : `${url ? url + ' · ' : ''}用时 ${took}s` })
   oplog('system', 'service.ready', { cwd: l.def.cwd, detail: `${l.def.name}${url ? ' · ' + url : ''} · ${took}s${warn ? ' · ' + warn : ''}` })
   persistRun(l)
   saveDb()
@@ -672,7 +673,7 @@ export async function startService(id: string, actor: 'user' | 'agent' | 'system
   l.logBuf = ''
   l.interruptedAt = undefined
   l.actor = actor
-  l.run = { status: 'starting', runId, startedAt: Date.now(), ports: [], urls: [], canInput: false }
+  l.run = { status: 'starting', runId, taskId, startedAt: Date.now(), ports: [], urls: [], canInput: false }
   l.out = { path: outPath, off: 0, carry: Buffer.alloc(0), carryTicks: 0 }
   l.err = { path: errPath, off: 0, carry: Buffer.alloc(0), carryTicks: 0 }
   clearTimers(l)
@@ -745,7 +746,7 @@ export async function startService(id: string, actor: 'user' | 'agent' | 'system
   child.unref()
 
   const list = (db.runs[id] ??= [])
-  list.unshift({ runId, pid: child.pid, startedAt: l.run.startedAt!, status: 'starting', fifo: l.fifo })
+  list.unshift({ runId, taskId, pid: child.pid, startedAt: l.run.startedAt!, status: 'starting', fifo: l.fifo })
   pruneRuns(id)
   resolveRef(`service:${id}`)
   oplog(actor, 'service.start', { taskId, cwd: def.cwd, detail: `${def.name} · PID ${child.pid ?? '?'} · ${def.command}` })
@@ -840,7 +841,7 @@ function onExit(l: Live, code: number | null, signal: NodeJS.Signals | string | 
   }
   flushLog(l)
   const name = l.def.name
-  const taskId = taskForProject(l.def.project, l.def.taskId)
+  const taskId = taskForProject(l.def.project, l.run.taskId ?? l.def.taskId)
   if (l.restarting && byUser) {
     /* 重启的“停止”阶段：等新进程就绪后再提醒 */
   } else if (byUser) {
@@ -1128,7 +1129,7 @@ async function adopt() {
       const st = await procStartTime(last.pid)
       if (st !== null && Math.abs(st - last.startedAt) > 15_000) ok = false // 进程号被别的程序复用了
     }
-    l.run = { status: ok ? (last.status === 'stopping' ? 'running' : last.status) : 'running', runId: last.runId, pid: last.pid, startedAt: last.startedAt, readyAt: last.readyAt, ports: [], urls: last.urls ?? [], canInput: false, adopted: true, lastError: last.lastError }
+    l.run = { status: ok ? (last.status === 'stopping' ? 'running' : last.status) : 'running', runId: last.runId, taskId: last.taskId, pid: last.pid, startedAt: last.startedAt, readyAt: last.readyAt, ports: [], urls: last.urls ?? [], canInput: false, adopted: true, lastError: last.lastError }
     if (ok) {
       if (last.fifo && fs.existsSync(last.fifo)) {
         try {

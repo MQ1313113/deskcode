@@ -3,7 +3,6 @@ import { app, clipboard, dialog, nativeImage, protocol, shell, ShareMenu, type B
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, parse as parsePath, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
@@ -442,48 +441,7 @@ export async function share(win: BrowserWindow | null, paths: string[], target: 
   return { ok: copied !== 'fail', copied, launched, zipped }
 }
 
-// ---------------- 每轮结束后扫描工作目录里新出现 / 被修改的文件 ----------------
-const SCAN_IGNORE = new Set(['node_modules', '.git', '.next', '.nuxt', 'dist', 'out', 'build', '.venv', 'venv', '__pycache__', '.idea', '.vscode', 'target', '.cache', 'release', 'coverage', '.turbo', '.gradle', 'Pods', 'DerivedData', 'Library', 'AppData', '.Trash'])
-const NOISE = /(^|[\\/])(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb|\.DS_Store|Thumbs\.db)$|\.(pyc|pyo|tsbuildinfo|swp|swo|tmp|crdownload|part)$|~$/i
-
-export async function scanChangedFiles(cwd: string, since: number, opts: { budgetMs?: number; max?: number } = {}): Promise<string[]> {
-  const budget = opts.budgetMs ?? 1500
-  const max = opts.max ?? 40
-  if (!cwd || !existsSync(cwd)) return []
-  const norm = resolve(cwd)
-  if (norm === resolve(homedir()) || norm === parsePath(norm).root) return [] // 家目录 / 根目录不扫描
-  const t0 = Date.now()
-  const found: { p: string; m: number }[] = []
-  let visited = 0
-  const walk = async (dir: string, depth: number) => {
-    if (depth > 6 || Date.now() - t0 > budget || visited > 20000) return
-    let names: string[]
-    try {
-      names = await readdir(dir)
-    } catch {
-      return
-    }
-    for (const n of names) {
-      if (Date.now() - t0 > budget) return
-      if (SCAN_IGNORE.has(n) || n.startsWith('.')) continue
-      const full = join(dir, n)
-      visited++
-      let st
-      try {
-        st = await stat(full)
-      } catch {
-        continue
-      }
-      if (st.isDirectory()) await walk(full, depth + 1)
-      else if (st.isFile() && Math.max(st.mtimeMs, st.birthtimeMs || 0) >= since && !NOISE.test(full)) found.push({ p: full, m: st.mtimeMs })
-    }
-  }
-  await walk(norm, 0)
-  return found
-    .sort((a, b) => b.m - a.m)
-    .slice(0, max)
-    .map((x) => x.p)
-}
+export { scanChangedFiles } from './scanOutputs'
 
 /** 同步版：目录是否存在且可列出（给 open 拦截判断用） */
 export function isExistingFile(p: string): boolean {

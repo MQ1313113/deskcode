@@ -178,6 +178,9 @@ async function runSuite(win, reports, { root }) {
     assert.equal(await evaluate(() => document.querySelectorAll('.sidebar .task-row').length), 0)
     assert.deepEqual(errors, []); await snap('reload-initial')
   })
+  await require('./outputs.cjs')({ test, evaluate, reload, wc, reports, click, until, settle, root })
+  await require('./activity.cjs')({ test, evaluate, reload, wc, reports, click, until, settle, expanded, head, row, root })
+  assert.deepEqual(errors, [])
   fs.writeFileSync(path.join(reports, 'native-input.json'), JSON.stringify(inputs, null, 2) + '\n')
   fs.writeFileSync(path.join(reports, 'snapshots.json'), JSON.stringify(snapshots, null, 2) + '\n')
   return { electron: process.versions.electron, chromium: process.versions.chrome, host: process.platform, scope: 'Real product main/preload/renderer/CSS; disk history/project/notification fixtures and real IPC; controlled async task state only; native trusted clicks/keys; renderer reload, not separate OS restart.', nativeInputs: inputs.length, passed: tests.filter(t => t.status === 'pass').length, failed: tests.filter(t => t.status === 'fail').length, tests }

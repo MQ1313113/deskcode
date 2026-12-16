@@ -123,6 +123,7 @@ interface State {
   draft: { cwd: string; mode: PermissionMode; model: string; effort?: TaskEffort; dir?: DirMode; memory?: MemoryMode }
   rightOpen: boolean
   rightTab: RightTab
+  allFilesTask: string | null
   trustPrompt: { cwd: string; onOk: () => void; onCancel?: () => void } | null
   toastMsg: string | null
   commands: SlashCommandInfo[]
@@ -342,6 +343,7 @@ export const useStore = create<State>((set, get) => ({
   draft: { cwd: '', mode: 'default', model: '' },
   rightOpen: false,
   rightTab: 'changes',
+  allFilesTask: null,
   trustPrompt: null,
   toastMsg: null,
   commands: [],
@@ -519,7 +521,11 @@ export const useStore = create<State>((set, get) => ({
     })
 
     // 服务面板
-    api.on('services:changed', ({ services, bg }) => set({ services, bgTasks: bg }))
+    let receivedServices = false
+    api.on('services:changed', ({ services, bg }) => {
+      receivedServices = true
+      set({ services, bgTasks: bg })
+    })
     // 模型列表（换了 Key / 环境变量后由主进程推送）
     api.on('models:update', (m) => {
       const cwd = (m as ModelList & { cwd?: string }).cwd
@@ -531,7 +537,8 @@ export const useStore = create<State>((set, get) => ({
 
     // ---- 初始数据 ----
     const [perms, , commands, svc] = await Promise.all([api.tasks.pending(), get().refreshNotifs(), api.tasks.commands(), api.services.list()])
-    set({ perms, commands, services: svc.services, bgTasks: svc.bg })
+    // 初始化还在等待其他数据时，服务可能已经启动或退出，不用旧快照覆盖新推送。
+    set({ perms, commands, ...(!receivedServices && { services: svc.services, bgTasks: svc.bg }) })
     await Promise.all([get().refreshTasks(), get().refreshProjects()])
     void get().refreshOrganize()
     const proj = get().projects
@@ -663,7 +670,7 @@ export const useStore = create<State>((set, get) => ({
 
   async openTask(id) {
     if (dirty.has(id)) flushTimelines()
-    set((s) => ({ view: 'task', activeId: id, findOpen: s.activeId === id ? s.findOpen : false, ...(s.preview && s.preview.taskId !== id ? { preview: null, previewFull: false } : {}) }))
+    set((s) => ({ view: 'task', activeId: id, allFilesTask: s.activeId === id ? s.allFilesTask : null, findOpen: s.activeId === id ? s.findOpen : false, ...(s.preview && s.preview.taskId !== id ? { preview: null, previewFull: false } : {}) }))
     void api.ui.setActiveTask(id)
     const t = get().tasks.find((x) => x.id === id)
     if (t?.cwd) void get().refreshGit(t.cwd)
@@ -857,7 +864,7 @@ export const useStore = create<State>((set, get) => ({
     loaded.add(id)
     scheduleFlush(id)
     const item = { ...r.task, permissionMode: normalizePermissionMode(r.task.permissionMode) }
-    set((s) => ({ tasks: [item, ...s.tasks.filter((t) => t.id !== id)], view: 'task', activeId: id }))
+    set((s) => ({ tasks: [item, ...s.tasks.filter((t) => t.id !== id)], view: 'task', activeId: id, allFilesTask: null }))
     void api.ui.setActiveTask(id)
     void get().refreshGit(item.cwd)
     if (r.warning) {

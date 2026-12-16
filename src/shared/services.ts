@@ -27,6 +27,7 @@ export interface ServiceDef {
 }
 
 export interface ServiceRun {
+  taskId?: string // 本次启动服务的任务，可能不同于添加服务的任务
   status: ServiceStatus
   runId?: string
   pid?: number

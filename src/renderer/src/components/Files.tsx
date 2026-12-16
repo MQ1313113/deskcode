@@ -4,6 +4,7 @@ import type { TItem } from '@shared/timeline'
 import type { FileStat, OutputFile } from '@shared/types'
 import type { FileAttachment } from '@shared/attachments'
 import { KIND_BADGE, PREVIEW_MARK, fileUrl, fmtSize, kindOf, normalize, resolveIn } from '@shared/files'
+import { isDeliverable } from '@shared/deliverables'
 import { api } from '../api'
 import { useStore } from '../store'
 import { cx, relTime, shortPath } from '../utils'
@@ -64,16 +65,17 @@ export function segmentFiles(items: TItem[], cwd: string, home: string, outputs:
 }
 
 /** 整个任务涉及的所有文件（右侧「文件」页） */
-export function allTaskFiles(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined): string[] {
+export function allTaskFiles(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined, onlyOutputs = false): string[] {
   const found: { path: string; rank: number }[] = []
   toolPaths(items, cwd, home, found)
-  for (const o of outputs ?? []) found.push({ path: o.path, rank: 0 })
+  for (const o of outputs ?? []) found.push({ path: o.path, rank: o.src === 'show' ? 0 : 1 })
   const seen = new Set<string>()
   const out: string[] = []
   for (const f of found) {
     const k = normalize(f.path)
-    if (!k || internal(k) || seen.has(k)) continue
-    seen.add(k)
+    const key = /^[A-Za-z]:/.test(k) ? k.toLowerCase() : k
+    if (!k || internal(k) || seen.has(key) || (onlyOutputs && !isDeliverable(k, cwd, f.rank === 0))) continue
+    seen.add(key)
     out.push(k)
   }
   return out
@@ -89,7 +91,14 @@ export function useStats(paths: string[], ver = 0): FileStat[] | null {
       setStats([])
       return
     }
-    void api.files.stat(paths).then((r) => alive && setStats(r))
+    // 主进程单次最多查询 500 项。分批处理，切换任务或筛选时放弃后续查询。
+    void (async () => {
+      const result: FileStat[] = []
+      for (let i = 0; alive && i < paths.length; i += 500) {
+        result.push(...await api.files.stat(paths.slice(i, i + 500)))
+      }
+      if (alive) setStats(result)
+    })()
     return () => {
       alive = false
     }
@@ -100,9 +109,11 @@ export function useStats(paths: string[], ver = 0): FileStat[] | null {
 
 export function KindBadge({ st, small }: { st: Pick<FileStat, 'kind'>; small?: boolean }) {
   const b = KIND_BADGE[st.kind]
+  const ext = 'ext' in st && typeof st.ext === 'string' ? st.ext.toUpperCase() : ''
+  const label = st.kind === 'archive' || st.kind === 'other' ? (ext && ext.length <= 5 ? ext : b.label) : b.label
   return (
     <span className={cx('kbadge', small && 'sm')} style={{ background: b.color }}>
-      {b.label}
+      {label}
     </span>
   )
 }
@@ -215,7 +226,7 @@ export const OutputsBlock = memo(function OutputsBlock({ paths, taskId, cwd }: {
             <FileChip key={f.path} st={f} taskId={taskId} list={list} cwd={cwd} />
           ))}
           {rest.length > MAX && (
-            <button className="fchip more" data-tip="在右侧文件列表中查看全部" aria-label={`查看其余 ${rest.length - MAX} 个文件`} onClick={() => useStore.setState({ preview: null, previewFull: false, rightOpen: true, rightTab: 'files' })}>+{rest.length - MAX}</button>
+            <button className="fchip more" data-tip="在右侧文件列表中查看全部" aria-label={`查看其余 ${rest.length - MAX} 个文件`} onClick={() => useStore.setState({ preview: null, previewFull: false, rightOpen: true, rightTab: 'files', allFilesTask: taskId })}>+{rest.length - MAX}</button>
           )}
         </div>
       )}
@@ -224,11 +235,11 @@ export const OutputsBlock = memo(function OutputsBlock({ paths, taskId, cwd }: {
 })
 
 // ---------- 右侧「文件」页 ----------
-export function FilesTab({ taskId, items, cwd }: { taskId: string; items: TItem[]; cwd: string }) {
+export function FilesTab({ taskId, items, cwd, showAll, onCount }: { taskId: string; items: TItem[]; cwd: string; showAll: boolean; onCount: (n: number) => void }) {
   const home = useStore((s) => s.app.home)
   const outputs = useStore((s) => s.outputs[taskId])
   const open = useStore((s) => s.openPreview)
-  const paths = useMemo(() => allTaskFiles(items, cwd, home, outputs), [items, cwd, home, outputs])
+  const paths = useMemo(() => allTaskFiles(items, cwd, home, outputs, !showAll), [items, cwd, home, outputs, showAll])
   const stats = useStats(paths, outputs?.length ?? 0)
   const [sel, setSel] = useState<Set<string>>(new Set())
   const [menu, setMenu] = useState<{ x: number; y: number; items: ReturnType<typeof batchItems> } | null>(null)
@@ -237,8 +248,7 @@ export function FilesTab({ taskId, items, cwd }: { taskId: string; items: TItem[
     for (const o of outputs ?? []) ts.set(normalize(o.path), Math.max(ts.get(normalize(o.path)) ?? 0, o.ts))
     return (stats ?? []).filter((s) => s.exists && !s.isDir).sort((a, b) => (ts.get(b.path) ?? b.mtime) - (ts.get(a.path) ?? a.mtime))
   }, [stats, outputs])
-  if (!stats) return <div className="panel-empty"><Spinner size={14} /></div>
-  if (!files.length) return <div className="panel-empty">本任务还没有产出文件。<br />Claude 生成、修改或展示的文件会汇总在这里，可以直接预览、另存为或分享。</div>
+  useEffect(() => { onCount(files.length) }, [files.length, onCount])
   const list = files.map((f) => f.path)
   const chosen = files.filter((f) => sel.has(f.path)).map((f) => f.path)
   const all = chosen.length === files.length
@@ -246,44 +256,52 @@ export function FilesTab({ taskId, items, cwd }: { taskId: string; items: TItem[
   const pop = (e: React.MouseEvent, items: ReturnType<typeof batchItems>) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items }) }
   return (
     <div className="ftab">
-      <div className="ftab-bar">
-        <button className="btn sm ghost" data-tip={all ? '取消选择所有文件' : '选择所有文件以批量操作'} aria-pressed={all} onClick={() => setSel(all ? new Set() : new Set(list))}>
-          {all ? <CheckSquare size={13} /> : <Square size={13} />} {chosen.length ? `已选 ${chosen.length}` : `全部 ${files.length}`}
-        </button>
-        <span className="sp" />
-        {chosen.length > 0 ? (
-          <>
-            <button className="btn sm" onClick={() => void saveFiles(chosen, taskId)}><Download size={13} /> 另存</button>
-            <button className="btn sm" data-tip="批量打包、复制或分享所选文件" onClick={(e) => pop(e, batchItems(chosen, taskId))}>更多 <ChevronDown size={12} /></button>
-          </>
-        ) : (
-          <small className="muted">勾选后可一起另存、打包或分享</small>
-        )}
+      <div className="seg file-scope" role="group" aria-label="文件显示范围">
+        <button className={cx(!showAll && 'on')} aria-pressed={!showAll} data-tip="只看压缩包、安装包、文档、表格及媒体等输出" onClick={() => useStore.setState({ allFilesTask: null })}>输出文件</button>
+        <button className={cx(showAll && 'on')} aria-pressed={showAll} data-tip="包含本任务改动的源码、配置等文件" onClick={() => useStore.setState({ allFilesTask: taskId })}>全部文件</button>
       </div>
-      <div className="ftab-list">
-        {files.map((f) => (
-          <div
-            key={f.path}
-            className={cx('frow', sel.has(f.path) && 'sel')}
-            onClick={() => open(f.path, { taskId, list })}
-            onContextMenu={(e) => (e.preventDefault(), setMenu({ x: e.clientX, y: e.clientY, items: fileItems(f.path, { taskId, list }) }))}
-          >
-            <button className="frow-check" onClick={(e) => (e.stopPropagation(), toggle(f.path))} data-tip={sel.has(f.path) ? '取消选择此文件' : '选择此文件以批量操作'} aria-label={`${sel.has(f.path) ? '取消选择' : '选择'}文件：${f.name}`} aria-pressed={sel.has(f.path)}>
-              {sel.has(f.path) ? <CheckSquare size={14} /> : <Square size={14} />}
-            </button>
-            {f.kind === 'image' ? <img className="frow-thumb" src={fileUrl(f.path, f.mtime)} alt="" loading="lazy" /> : <KindBadge st={f} />}
-            <button className="frow-main" style={{ textAlign: 'left' }} data-tip="打开文件预览" aria-label={`预览文件：${f.name}`}>
-              <span className="frow-name">{f.name}</span>
-              <small title={f.path}>{shortPath(f.path, cwd)} · {fmtSize(f.size)} · {relTime(f.mtime)}</small>
-            </button>
-            <span className="frow-acts">
-              <button className="icon-btn sm" data-tip={revealLabel()} aria-label={`${revealLabel()}：${f.name}`} onClick={(e) => (e.stopPropagation(), revealFile(f.path, taskId))}><FolderOpen size={13} /></button>
-              <button className="icon-btn sm" data-tip="选择此文件的分享方式" aria-label={`分享文件：${f.name}`} onClick={(e) => (e.stopPropagation(), pop(e, shareItems([f.path], taskId)))}><Share2 size={13} /></button>
-            </span>
-          </div>
-        ))}
-      </div>
-      {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
+      {!stats ? <div className="panel-empty"><Spinner size={14} /></div> : !files.length ? (
+        <div className="panel-empty">{showAll ? '本任务还没有可查看的文件。' : <>暂未识别到输出文件。<br />安装包、源码压缩包和文档等会显示在这里。<br />要查看源码或其他改动，请切换到「全部文件」。</>}</div>
+      ) : <>
+        <div className="ftab-bar">
+          <button className="btn sm ghost" data-tip={all ? '取消选择所有文件' : '选择所有文件以批量操作'} aria-pressed={all} onClick={() => setSel(all ? new Set() : new Set(list))}>
+            {all ? <CheckSquare size={13} /> : <Square size={13} />} {chosen.length ? `已选 ${chosen.length}` : `全选 ${files.length}`}
+          </button>
+          <span className="sp" />
+          {chosen.length > 0 ? (
+            <>
+              <button className="btn sm" onClick={() => void saveFiles(chosen, taskId)}><Download size={13} /> 另存</button>
+              <button className="btn sm" data-tip="批量打包、复制或分享所选文件" onClick={(e) => pop(e, batchItems(chosen, taskId))}>更多 <ChevronDown size={12} /></button>
+            </>
+          ) : (
+            <small className="muted">勾选后可一起另存、打包或分享</small>
+          )}
+        </div>
+        <div className="ftab-list">
+          {files.map((f) => (
+            <div
+              key={f.path}
+              className={cx('frow', sel.has(f.path) && 'sel')}
+              onClick={() => open(f.path, { taskId, list })}
+              onContextMenu={(e) => (e.preventDefault(), setMenu({ x: e.clientX, y: e.clientY, items: fileItems(f.path, { taskId, list }) }))}
+            >
+              <button className="frow-check" onClick={(e) => (e.stopPropagation(), toggle(f.path))} data-tip={sel.has(f.path) ? '取消选择此文件' : '选择此文件以批量操作'} aria-label={`${sel.has(f.path) ? '取消选择' : '选择'}文件：${f.name}`} aria-pressed={sel.has(f.path)}>
+                {sel.has(f.path) ? <CheckSquare size={14} /> : <Square size={14} />}
+              </button>
+              {f.kind === 'image' ? <img className="frow-thumb" src={fileUrl(f.path, f.mtime)} alt="" loading="lazy" /> : <KindBadge st={f} />}
+              <button className="frow-main" style={{ textAlign: 'left' }} data-tip="打开文件预览" aria-label={`预览文件：${f.name}`}>
+                <span className="frow-name">{f.name}</span>
+                <small title={f.path}>{shortPath(f.path, cwd)} · {fmtSize(f.size)} · {relTime(f.mtime)}</small>
+              </button>
+              <span className="frow-acts">
+                <button className="icon-btn sm" data-tip={revealLabel()} aria-label={`${revealLabel()}：${f.name}`} onClick={(e) => (e.stopPropagation(), revealFile(f.path, taskId))}><FolderOpen size={13} /></button>
+                <button className="icon-btn sm" data-tip="选择此文件的分享方式" aria-label={`分享文件：${f.name}`} onClick={(e) => (e.stopPropagation(), pop(e, shareItems([f.path], taskId)))}><Share2 size={13} /></button>
+              </span>
+            </div>
+          ))}
+        </div>
+        {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
+      </>}
     </div>
   )
 }

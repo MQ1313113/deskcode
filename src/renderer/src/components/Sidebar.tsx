@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Archive, ArchiveRestore, Bell, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderInput, FolderMinus, FolderOpen, FolderOutput, FolderPlus, FolderSearch, FolderTree, History, MoreHorizontal, Pencil, Pin, PinOff, Plus, ScrollText, Search, Settings, SlidersHorizontal, SquareTerminal, Trash2, Cpu, X } from 'lucide-react'
 import type { TaskListItem } from '@shared/types'
+import { projectKey } from '@shared/services'
+import { createRunningSelector, serviceHint, sidebarActivity } from '../sidebarActivity'
 import { api } from '../api'
 import { useStore } from '../store'
 import { baseName, cdCommand, copyText, cx, homeShort, relTime, resumeCommand } from '../utils'
@@ -15,6 +17,10 @@ type Filter = 'all' | 'active' | 'todo'
 const DND_TASK = 'application/x-deskcode-task'
 /** 拖动项目（调整顺序） */
 const DND_PROJ = 'application/x-deskcode-project'
+
+function ServiceDot({ hint }: { hint?: string }) {
+  return hint ? <span className="sidebar-service-dot" data-tip={hint} aria-hidden="true" /> : null
+}
 
 function StatusMark({ t }: { t: TaskListItem }) {
   if (t.state === 'running') return <span className="st running" title="运行中" aria-label="任务运行中"><Spinner size={12} /></span>
@@ -111,6 +117,8 @@ function ProjectNote({ cwd, name, onClose }: { cwd: string; name: string; onClos
 
 export function Sidebar() {
   const tasks = useStore((s) => s.tasks)
+  const running = useStore(useMemo(createRunningSelector, []))
+  const { byTask, byProject, executing } = useMemo(() => sidebarActivity(tasks, running), [tasks, running])
   const activeId = useStore((s) => s.activeId)
   const view = useStore((s) => s.view)
   const notifs = useStore((s) => s.notifs)
@@ -268,9 +276,10 @@ export function Sidebar() {
 
   const { pinned, groups, archived, counts } = useMemo(() => {
     const s = q.trim().toLowerCase()
+    const active = (t: TaskListItem) => t.state === 'running' || t.state === 'waiting' || byTask.has(t.id)
     const match = (t: TaskListItem) => {
       if (s && !`${t.title} ${t.cwd} ${projName(t.group)}`.toLowerCase().includes(s)) return false
-      if (filter === 'active') return t.state === 'running' || t.state === 'waiting'
+      if (filter === 'active') return active(t)
       if (filter === 'todo') return t.state === 'waiting' || t.state === 'error' || t.unread
       return true
     }
@@ -302,9 +311,9 @@ export function Sidebar() {
       pinned,
       groups,
       archived: visible.filter((t) => t.archived && match(t)),
-      counts: { active: visible.filter((t) => !t.archived && (t.state === 'running' || t.state === 'waiting')).length, todo: visible.filter((t) => !t.archived && (t.state === 'waiting' || t.state === 'error' || t.unread)).length }
+      counts: { active: visible.filter((t) => !t.archived && active(t)).length, todo: visible.filter((t) => !t.archived && (t.state === 'waiting' || t.state === 'error' || t.unread)).length }
     }
-  }, [tasks, q, filter, proj, projOrder])
+  }, [tasks, q, filter, proj, projOrder, byTask])
 
   // 侧栏里看得见的任务（按显示顺序）：Shift 选一段时用
   const shown: string[] = []
@@ -340,6 +349,7 @@ export function Sidebar() {
   const row = (t: TaskListItem) => {
     const on = view === 'task' && activeId === t.id
     const isRen = renaming === t.id
+    const hint = serviceHint(byTask.get(t.id))
     const isSel = sel.includes(t.id)
     const gone = isMissing(t.cwd)
     const sub = !t.project && t.home !== t.cwd && t.cwd.length > t.home.length ? t.cwd.slice(t.home.length).replace(/^[\\/]+/, '') : ''
@@ -350,6 +360,7 @@ export function Sidebar() {
         role="button"
         tabIndex={isRen ? -1 : 0}
         aria-label={`任务：${t.title}`}
+        aria-description={hint}
         aria-current={on ? 'page' : undefined}
         draggable={!isRen}
         onMouseDown={(e) => e.shiftKey && e.preventDefault()}
@@ -400,6 +411,7 @@ export function Sidebar() {
         ) : (
           <span className="task-title">{t.title}</span>
         )}
+        <ServiceDot hint={hint} />
         {!isRen && gone && t.project && (
           <span className="task-dir warn" aria-label="原工作文件夹已不在，下次在所属项目文件夹继续" title={`原文件夹「${baseName(t.cwd)}」已不在。下次发消息时，会在「${projName(t.group)}」的项目文件夹里继续对话\n${homeShort(t.cwd, app.home)}`}>
             <AlertTriangle size={11} />
@@ -616,7 +628,7 @@ export function Sidebar() {
         ) : (
           <div className="filters">
             <button className={cx(filter === 'all' && 'on')} aria-pressed={filter === 'all'} onClick={() => changeFilter('all')}>全部</button>
-            <button className={cx(filter === 'active' && 'on')} aria-pressed={filter === 'active'} data-tip="只看正在运行或等待确认的未归档任务" onClick={() => changeFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
+            <button className={cx(filter === 'active' && 'on')} aria-pressed={filter === 'active'} data-tip="只看正在执行、等待确认或有服务运行的未归档任务" onClick={() => changeFilter('active')}>进行中{counts.active > 0 && <i>{counts.active}</i>}</button>
             <button className={cx(filter === 'todo' && 'on')} aria-pressed={filter === 'todo'} data-tip="只看待确认、出错或有未读结果的未归档任务" onClick={() => changeFilter('todo')}>待我处理{counts.todo > 0 && <i className="hot">{counts.todo}</i>}</button>
           </div>
         )}
@@ -648,6 +660,9 @@ export function Sidebar() {
           const lim = more[g.cwd] ? 999 : 8
           const isRen = renamingProj === g.cwd
           const isPin = pinnedProj.has(g.cwd)
+          const hint = serviceHint(byProject.get(projectKey(g.cwd)))
+          const count = executing.get(g.cwd)
+          const working = count ? `${count} 个任务正在执行` : undefined
           return (
             <div
               className={cx('group', dropOn === g.cwd && 'drop-on', pdrop?.cwd === g.cwd && (pdrop.after ? 'drop-after' : 'drop-before'))}
@@ -701,6 +716,7 @@ export function Sidebar() {
                 role="button"
                 tabIndex={isRen ? -1 : 0}
                 aria-label={`项目：${projName(g.cwd)}`}
+                aria-description={[working, hint].filter(Boolean).join('；') || undefined}
                 aria-expanded={!isCol}
                 draggable={!isRen}
                 onDragStart={(e) => {
@@ -735,6 +751,8 @@ export function Sidebar() {
                 ) : (
                   <span className="group-name" title={homeShort(g.cwd, app.home)}>{projName(g.cwd)}</span>
                 )}
+                {working && <span className="sidebar-executing-dot" data-tip={working} aria-hidden="true" />}
+                <ServiceDot hint={hint} />
                 {!isRen && isPin && (
                   <span className="group-pin" title="置顶的项目" aria-label="已置顶项目">
                     <Pin size={11} />

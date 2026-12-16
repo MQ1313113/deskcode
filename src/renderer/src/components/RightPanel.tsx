@@ -110,11 +110,12 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
   const currentServices = useMemo(() => projectServices(services, cwd), [services, cwd])
   const nSvc = currentServices.filter((v) => isLive(v.run.status)).length
   const svcCrashed = currentServices.some((v) => v.run.status === 'crashed')
-  const nFiles = useStore((s) => new Set((s.outputs[taskId] ?? []).map((o) => o.path)).size)
+  const showAll = useStore((s) => s.allFilesTask === taskId)
+  const [nFiles, setFileCount] = useState(0)
   const tabs: { id: RightTab; label: string; n?: number }[] = [
     { id: 'services', label: '服务', n: nSvc },
     { id: 'changes', label: '改动', n: nChanges },
-    { id: 'files', label: '文件', n: nFiles },
+    { id: 'files', label: '文件', n: tab === 'files' ? nFiles : undefined },
     { id: 'plan', label: '进度' },
     { id: 'activity', label: '记录' }
   ]
@@ -137,7 +138,7 @@ export function RightPanel({ taskId, items, cwd }: { taskId: string; items: TIte
       <div id="task-panel-content" role="tabpanel" aria-labelledby={`task-tab-${tab}`} className={cx('right-body', tab === 'services' && 'fill')}>
         {tab === 'services' && <ServicesTab taskId={taskId} cwd={cwd} />}
         {tab === 'changes' && <Changes items={items} cwd={cwd} />}
-        {tab === 'files' && <FilesTab taskId={taskId} items={items} cwd={cwd} />}
+        {tab === 'files' && <FilesTab key={`${taskId}:${showAll}`} taskId={taskId} items={items} cwd={cwd} showAll={showAll} onCount={setFileCount} />}
         {tab === 'plan' && <Plan items={items} />}
         {tab === 'activity' && <Activity taskId={taskId} />}
       </div>

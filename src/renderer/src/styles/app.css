@@ -2328,3 +2328,36 @@ html[data-platform='win32'] .task-view .pv-head { height: 96px; padding-top: 50p
 .dc-inactive :is(.spin, .shimmer, .badge.hot, .dots i, .alert-banner .ring, .vchip.new .vc-dot, .compact-indeterminate > i),
 .dc-inactive .st.waiting::after, .dc-inactive .msg-ai.streaming .md > :last-child::after,
 .dc-inactive .svc-badge.running::before, .dc-inactive .svc-pill .dot { animation-play-state: paused !important; }
+
+/* 项目和任务上的服务标记不参与动画，独立于审批、未读和任务执行状态。 */
+.sidebar-service-dot, .sidebar-executing-dot {
+  --mark: var(--ok);
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 20px;
+}
+.sidebar-executing-dot { --mark: var(--info); }
+.sidebar-service-dot::before, .sidebar-executing-dot::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mark);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mark) 16%, transparent);
+}
+.task-row:has(.sidebar-service-dot) .task-time { min-width: 54px; text-align: right; }
+.sidebar .filters { container-type: inline-size; flex-wrap: wrap; }
+.sidebar .filters button { white-space: nowrap; }
+@container (max-width: 234px) {
+  .sidebar .filters button { padding-inline: 4px; gap: 2px; }
+}
+@container (max-width: 207px) {
+  .sidebar .filters button { padding-inline: 3px; font-size: 11.5px; }
+}
+.file-scope { align-self: stretch; margin: 3px 0 6px; }
+.file-scope button { flex: 1; padding-inline: 4px; }
+.ftab .panel-empty { padding-inline: 10px; line-height: 1.8; }
+.ftab-bar { flex-wrap: wrap; }
+.ftab .kbadge { min-width: 34px; width: auto; padding-inline: 4px; }

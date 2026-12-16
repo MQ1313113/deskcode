@@ -142,6 +142,29 @@ async function regressions(mainCode, rendererCode) {
   await check('completed watched logs over 4MB drain within original per-tick budget then stop', async () => { const h = mainHarness(mainCode); const p = path.join(h.root, 'large.out'); fs.writeFileSync(p, ('x'.repeat(3999) + '\n').repeat(1300) + 'FINAL\n'); h.api.setWatched(['bg:b']); h.api.bgUpsert({ id: 'b', taskId: 't', description: 'large', outputFile: p }); h.api.bgUpsert({ id: 'b', taskId: 't', status: 'completed' }); assert.deepEqual(h.clock.intervals(), [250]); await h.clock.advance(250); assert.equal(h.api.getLogs('bg:b').lines.at(-1).text, 'FINAL'); assert.deepEqual(h.clock.intervals(), []); assert.equal('tailPending' in h.api.listBgTasks()[0], false) })
   await check('Windows retains 5s stat interval; EPERM is not misreported as an exit', async () => { const win = mainHarness(mainCode, { platform: 'win32' }); const v = service(); win.probe.lives.set(v.id, { def: v, run: v.run, child: {} }); win.probe.ensureLoops(); assert.deepEqual(win.clock.intervals(), [250, 5000]); const h = mainHarness(mainCode, { eperm: true }); const l = { def: v, run: { ...v.run, adopted: true }, child: undefined }; h.probe.lives.set(v.id, l); h.setResponder(async () => ({ stdout: '99 1 99 0 1000' })); await h.probe.statTick(); assert.equal(l.run.status, 'running') })
   await check('start/input/stop/restart keep capabilities; detach preserves PID and adoption restarts monitors', async () => { const h = mainHarness(mainCode, { exitOnSignal: true }); const v = h.api.addService({ name: 'lifecycle', project: h.root, cwd: '.', command: 'user command unchanged', origin: 'user', ready: { kind: 'none' } }); const first = await h.api.startService(v.id); assert.ok(first.run.canInput); assert.equal(h.api.sendInput(v.id, 'hello'), true); await h.clock.advance(300); assert.equal(h.api.listServices()[0].run.status, 'running'); await h.api.stopService(v.id); assert.equal(h.api.listServices()[0].run.status, 'exited'); assert.deepEqual(h.clock.intervals(), []); const second = await h.api.startService(v.id); assert.notEqual(second.run.runId, first.run.runId); const third = await h.api.restartService(v.id); assert.notEqual(third.run.runId, second.run.runId); assert.deepEqual(h.clock.intervals(), [250, 3000]); await h.clock.advance(300); h.api.detachAll(); const persisted = JSON.parse(fs.readFileSync(path.join(h.root, 'services.json'))).runs[v.id][0]; assert.equal(persisted.pid, third.run.pid); assert.equal(persisted.status, 'running'); assert.ok(fs.existsSync(persisted.fifo)); const adopted = mainHarness(mainCode, { root: h.root }); await new Promise((resolve) => setTimeout(resolve, 0)); await adopted.clock.advance(1000); const resumed = adopted.api.listServices()[0]; assert.equal(resumed.run.adopted, true); assert.equal(resumed.run.pid, third.run.pid); assert.equal(resumed.run.canInput, true); assert.deepEqual(adopted.clock.intervals(), [250, 3000]); assert.ok(adopted.api.getLogs(v.id).lines.some((l) => l.text.includes('接管'))); adopted.api.flushServices() })
+  await check('服务由另一任务启动和重启，保留创建者，接管后仍记录本次启动任务', async () => {
+    const h = mainHarness(mainCode, { exitOnSignal: true })
+    const v = h.api.addService({ name: '共享服务', project: h.root, cwd: '.', command: 'test', origin: 'user', taskId: 'creator', ready: { kind: 'none' } })
+    const first = await h.api.startService(v.id, 'user', 'first')
+    assert.equal(first.taskId, 'creator')
+    assert.equal(first.run.taskId, 'first')
+    await h.clock.advance(300)
+    assert.equal((await h.api.startService(v.id, 'user', 'another')).run.taskId, 'first')
+    const next = await h.api.restartService(v.id, 'agent', 'second')
+    assert.equal(next.run.taskId, 'second')
+    await h.clock.advance(300)
+    h.api.detachAll()
+    const db = JSON.parse(fs.readFileSync(path.join(h.root, 'services.json')))
+    assert.deepEqual(db.runs[v.id].map(r => r.taskId), ['second', 'first'])
+    const adopted = mainHarness(mainCode, { root: h.root })
+    await new Promise(r => setTimeout(r, 0))
+    await adopted.clock.advance(1000)
+    const current = adopted.api.listServices()[0]
+    assert.equal(current.run.adopted, true)
+    assert.equal(current.taskId, 'creator')
+    assert.equal(current.run.taskId, 'second')
+    adopted.api.flushServices()
+  })
   return passed
 }
 ;(async () => {

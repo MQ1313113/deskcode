@@ -29,7 +29,7 @@ adapt('electron-bootstrap.cjs', [
   ["require(path.join(build, 'main/index.js'))", "require('../fixture.cjs').seed(root, process.env.DESKCODE_USERDATA)\nrequire(path.join(build, 'main/index.js'))"]
 ])
 writeFileSync(join(generated, 'suite.cjs'), "module.exports = require('../suite.cjs')\n")
-for (const file of ['run.mjs', 'fixture.cjs', 'suite.cjs']) {
+for (const file of ['run.mjs', 'fixture.cjs', 'suite.cjs', 'activity.cjs', 'outputs.cjs']) {
   const r = spawnSync(process.execPath, ['--check', join(here, file)], { encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
 }
