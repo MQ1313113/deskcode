@@ -32,6 +32,7 @@ import { api, errMsg, type AppInfo, type SettingsPatch } from './api'
 import { normalizePermissionMode } from '@shared/permissions'
 import { STATUS_LABEL, projectKey, type BgTaskView, type ServiceView } from '@shared/services'
 import { beep, baseName } from './utils'
+import { TaskStateOrder } from './task-state'
 
 export type View = 'new' | 'task' | 'inbox' | 'oplog'
 export type RightTab = 'services' | 'changes' | 'files' | 'plan' | 'activity'
@@ -242,6 +243,7 @@ const historyEvents = new Map<string, any[]>()
 const contextVersions = new Map<string, number>()
 let historySeq = 0
 let contextSeq = 0
+const taskStateOrder = new TaskStateOrder()
 
 export function taskOperationBlock(id: string): string | null {
   const s = useStore.getState()
@@ -429,6 +431,7 @@ export const useStore = create<State>((set, get) => ({
       }
     })
     api.on('task:state', ({ taskId, state, pendingCount }) => {
+      taskStateOrder.receiveState(taskId, state, pendingCount)
       const exists = get().tasks.some((t) => t.id === taskId)
       if (exists) patchTask(taskId, { state, pendingCount })
       else void get().refreshTasks()
@@ -567,8 +570,11 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async refreshTasks() {
-    const tasks = await api.tasks.list()
+    const request = taskStateOrder.beginList(get().tasks)
+    const incoming = await api.tasks.list()
     set((s) => {
+      const tasks = taskStateOrder.acceptList(request, incoming, s.tasks)
+      if (!tasks) return s
       const context = { ...s.context }
       const contextFull = { ...s.contextFull }
       for (const t of tasks) {
@@ -811,6 +817,8 @@ export const useStore = create<State>((set, get) => ({
       const r = await api.tasks.recover(id, kind, expectedSessionId)
       if (!r.ok) return get().toast(r.error || '未能切换会话，未自动重发任何消息'), false
       switched = true
+      // 会话 id 要等列表刷新才知道，先使旧发送回执和旧快照失效。
+      taskStateOrder.replaceSession(id)
       contextVersions.set(id, ++contextSeq)
       set((s) => ({ context: { ...s.context, [id]: null }, contextFull: { ...s.contextFull, [id]: null }, info: { ...s.info, [id]: { commands: [] } }, ...(s.preview?.taskId === id ? { preview: null, previewFull: false } : {}) }))
       await Promise.all([get().refreshTasks(), get().reloadHistory(id), get().loadOutputs(id)])
@@ -861,6 +869,7 @@ export const useStore = create<State>((set, get) => ({
     b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
     builders.set(id, b)
     let r: Awaited<ReturnType<typeof api.tasks.create>>
+    const stateRevision = taskStateOrder.beginCreate(id)
     try {
       r = await api.tasks.create({ id, cwd: p.cwd, text: p.text, images: p.images.map(({ mediaType, data, name }) => ({ mediaType, data, name })), files: p.files, permissionMode: mode, model: p.model, effort: p.effort || '', setup: p.setup })
     } catch (error) {
@@ -876,7 +885,7 @@ export const useStore = create<State>((set, get) => ({
     loaded.add(id)
     scheduleFlush(id)
     const item = { ...r.task, permissionMode: normalizePermissionMode(r.task.permissionMode) }
-    set((s) => ({ tasks: [item, ...s.tasks.filter((t) => t.id !== id)], view: 'task', activeId: id, allFilesTask: null }))
+    set((s) => ({ tasks: [taskStateOrder.acceptCreate(stateRevision, item, s.tasks.find((t) => t.id === id)), ...s.tasks.filter((t) => t.id !== id)], view: 'task', activeId: id, allFilesTask: null }))
     void api.ui.setActiveTask(id)
     void get().refreshGit(item.cwd)
     if (r.warning) {
@@ -896,9 +905,13 @@ export const useStore = create<State>((set, get) => ({
     if (get().taskOperation[id] || get().loadingHistory[id] || get().timelines[id]?.some((x) => x.kind === 'compact' && x.phase === 'running')) return get().toast('正在处理会话，请等待结束后再发送；草稿已保留'), false
     const t = get().tasks.find((x) => x.id === id)
     if (!t) return false
+    const expectedSession = taskStateOrder.captureSession(t)
     // 按实际会运行的文件夹检查信任：原文件夹删了、任务移进了项目时，会改在项目文件夹里继续
     const dir = await api.tasks.runDir(id).catch(() => t.cwd)
     if (dir && !(await ensureTrusted(dir))) return false
+    const beforeSend = get().tasks.find((x) => x.id === id)
+    if (!beforeSend || !taskStateOrder.sameSession(expectedSession, beforeSend)) return get().toast('会话已改变，请重新确认发送；草稿已保留'), false
+    const stateRequest = taskStateOrder.beginSend(beforeSend)
     const b = builderFor(id)
     const insertionAt = b.items.length
     let r: Awaited<ReturnType<typeof api.tasks.send>>
@@ -912,7 +925,7 @@ export const useStore = create<State>((set, get) => ({
     // 发送回执与新消息同一次渲染，不等下一次流式刷新，也不靠最后一条消息判断。
     // 仅提交这个任务的待刷新内容；切换任务、会话或重载历史后，旧回执不能抢走阅读位置。
     const current = get().tasks.find((x) => x.id === id)
-    if (!current || builders.get(id) !== b || (current.activeSessionId || id) !== (t.activeSessionId || id)) return true
+    if (!current || builders.get(id) !== b || !taskStateOrder.sameSession(stateRequest, current)) return true
     const preceding = b.items
     b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
     // 真实 SDK 在 IPC 回包前可能已开始输出，用户消息仍须排在该轮输出之前。
@@ -922,7 +935,7 @@ export const useStore = create<State>((set, get) => ({
       const follow = s.view === 'task' && s.activeId === id
       return {
         timelines: { ...s.timelines, [id]: b.items },
-        tasks: s.tasks.map((x) => x.id === id ? { ...x, state: 'running' as const, updatedAt: Date.now(), unread: false } : x),
+        tasks: s.tasks.map((x) => x.id === id ? taskStateOrder.acceptSend(stateRequest, x) : x),
         followSendSeq: s.followSendSeq + (follow ? 1 : 0),
         jump: follow && s.jump?.taskId === id ? null : s.jump,
         sessionJump: follow && s.sessionJump?.taskId === id ? null : s.sessionJump

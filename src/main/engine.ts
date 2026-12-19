@@ -23,6 +23,8 @@ import { effortError, effortModelFor, isTaskEffort, type SetEffortResult, type T
 import { toEntries } from '@shared/models'
 import type { ImageAttachment, LostPerm, MemScope, MemoryInfo, MemoryMode, OutputFile, PermissionDecision, PermissionMode, PermissionRequestInfo, SlashCommandInfo, TaskListItem, TaskMeta, TaskSetup, TaskState } from '@shared/types'
 import { isPermissionMode, normalizePermissionMode } from '@shared/permissions'
+import { deriveTaskState, type TaskStateSnapshot } from '@shared/task-state'
+import { TaskTurns } from './taskTurns'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -43,6 +45,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
   private waiter: ((r: IteratorResult<SDKUserMessage>) => void) | null = null
   private closed = false
   push(m: SDKUserMessage) {
+    if (this.closed) throw new Error('会话输入队列已关闭，本条消息未发送。')
     if (this.waiter) {
       const w = this.waiter
       this.waiter = null
@@ -51,6 +54,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
   }
   close() {
     this.closed = true
+    this.buf = []
     if (this.waiter) {
       this.waiter({ value: undefined as any, done: true })
       this.waiter = null
@@ -69,6 +73,13 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
       }
     }
   }
+}
+
+interface QueuedInput {
+  uuid: string
+  message: SDKUserMessage
+  files: FileAttachment[]
+  compact: boolean
 }
 
 interface PendingPerm {
@@ -113,7 +124,9 @@ interface Runtime {
   effort: TaskEffort
   modelContext: ModelContext
   connectionNoticeFp?: string // 配置变更只提醒一次，不打断当前执行
-  queuedInputs: number // 已交给 SDK、尚未收到 result 的输入，不能在中间重建
+  turns: TaskTurns<QueuedInput>
+  readonly queuedInputs: number // 本地排队 + 已派发 + SDK 明示的排队；不能在中间重建
+  stopping?: boolean
   retired?: boolean // 旧 runtime 退出后不能删掉/污染同任务新 runtime
 }
 /** 捎给 Claude 的说明；送出后把 patch 写进任务记录（记下已经说过，下次不再重复） */
@@ -125,6 +138,7 @@ interface Note {
 const runtimes = new Map<string, Runtime>()
 const modeSwitching = new Set<string>()
 const inputLocks = new Map<string, Promise<unknown>>()
+const inputEpochs = new Map<string, number>() // 停止也撤销尚在输入锁/启动检查里等待的旧发送。
 /** 同任务的发送与选择按 IPC 到达顺序执行，不能在异步启动间隙偷换已发输入的配置。 */
 function withTaskInput<T>(taskId: string, action: () => Promise<T>): Promise<T> {
   const previous = inputLocks.get(taskId) ?? Promise.resolve()
@@ -149,14 +163,20 @@ setBgStopper(async (taskId, bgId) => {
 })
 
 function setState(rt: Runtime, state: TaskState) {
-  if (rt.state === state) return
+  if (rt.retired || runtimes.get(rt.taskId) !== rt) return
   rt.state = state
-  emit('task:state', { taskId: rt.taskId, state, pendingCount: rt.pending.size })
+  emit('task:state', { taskId: rt.taskId, ...snapshot(rt) })
 }
 
-function stateOf(id: string): { state: TaskState; pendingCount: number } {
+function snapshot(rt: Runtime): TaskStateSnapshot {
+  return { state: rt.state, pendingCount: rt.pending.size, queuedCount: rt.turns.queuedCount, turnActive: rt.turns.turnActive }
+}
+function syncState(rt: Runtime) {
+  setState(rt, deriveTaskState(rt.pending.size, rt.turns.turnActive, rt.turns.queuedCount))
+}
+function stateOf(id: string): TaskStateSnapshot {
   const rt = runtimes.get(id)
-  return rt ? { state: rt.state, pendingCount: rt.pending.size } : { state: 'idle', pendingCount: 0 }
+  return rt ? snapshot(rt) : { state: 'idle', pendingCount: 0, queuedCount: 0, turnActive: false }
 }
 
 export function isTrusted(cwd: string): boolean {
@@ -526,13 +546,25 @@ export async function runDirOf(taskId: string): Promise<string | null> {
 
 export function sendMessage(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[]) {
   if (switching.has(taskId)) return Promise.reject(new Error('正在切换会话，本条消息未发送。'))
-  return withTaskInput(taskId, () => sendMessageUnlocked(taskId, text, images, rawFiles))
+  const epoch = inputEpochs.get(taskId) ?? 0
+  return withTaskInput(taskId, () => sendMessageUnlocked(taskId, text, images, rawFiles, false, epoch))
 }
-async function sendMessageUnlocked(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[], compact = false) {
-  if (runtimes.get(taskId)?.manualCompact) throw new Error('请等本次压缩结束后再发送。')
+async function sendMessageUnlocked(taskId: string, text: string, images: ImageAttachment[], rawFiles?: FileAttachment[], compact = false, epoch = inputEpochs.get(taskId) ?? 0) {
+  if ((inputEpochs.get(taskId) ?? 0) !== epoch) throw new Error('任务已被停止，本条消息未发送。')
+  const currentRuntime = runtimes.get(taskId)
+  if (currentRuntime?.manualCompact && !currentRuntime.stopping) throw new Error('请等本次压缩结束后再发送。')
   const files = sanitizeFiles(rawFiles)
   let rt = runtimes.get(taskId)
   const meta = getTaskMeta(taskId)
+  if (rt?.stopping) {
+    // 新输入不能交给正停止的进程；旧停止回执只属于旧 runtime。
+    retireRuntime(rt, '用户停止了旧轮次，新的用户输入续接会话。')
+    bgEndForTask(taskId)
+    rt = undefined
+    // 续接启动可能失败；旧停止回执已失效，必须在异步启动前发布真实终态。
+    emit('task:state', { taskId, ...stateOf(taskId) })
+    emit('tasks:changed', null)
+  }
   if (rt) {
     const loc = await findClaude()
     const connection = await resolveClaudeConnection(rt.cwd, true)
@@ -587,6 +619,13 @@ async function sendMessageUnlocked(taskId: string, text: string, images: ImageAt
     // 记忆位置和会话开始时不一样（整理 / 撤销整理、中途改了记忆方式、项目文件夹改名）：系统提示里写的还是旧的，要明确告诉 Claude
     if (rt.memKey && rt.memKey !== (fresh?.memoryNotedFor ?? 'default')) notes.push({ text: memoryNote(rt, cwd, rt.env), patch: { memoryNotedFor: rt.memKey } })
     if (notes.length) rt.notes = notes
+  }
+  if ((inputEpochs.get(taskId) ?? 0) !== epoch) {
+    if (runtimes.get(taskId) === rt) {
+      retireRuntime(rt, '发送前任务已被停止，本条消息未发送。')
+      emit('task:state', { taskId, ...stateOf(taskId) })
+    }
+    throw new Error('任务已被停止，本条消息未发送。')
   }
   if (compact) {
     // 原生命令必须是单个字符串；工作目录变更提醒留到下一条普通输入。
@@ -680,31 +719,41 @@ async function pushUser(rt: Runtime, text: string, images: ImageAttachment[], fi
   if (rt.retired || rt.abort.signal.aborted) throw new Error('会话已关闭，请重新发送消息以续接任务。')
   await verifyAppliedEffort(rt)
   if (modeSwitching.has(rt.taskId)) throw new Error('权限模式正在切换，请稍后重试发送。')
-  if (rt.retired || rt.abort.signal.aborted || runtimes.get(rt.taskId) !== rt) throw new Error('会话已关闭，本条消息未发送，请重试。')
+  if (rt.stopping || rt.retired || rt.abort.signal.aborted || runtimes.get(rt.taskId) !== rt) throw new Error('会话正在停止或已关闭，本条消息未发送，请重试。')
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   rt.idleTimer = null
-  rt.interrupted = false
-  if (rt.state !== 'running' && rt.state !== 'waiting') {
-    rt.turnStart = Date.now()
-    rt.pendingWrites.clear()
-    rt.turnFiles = new Set()
-  }
   resolveForTask(rt.taskId, ['done', 'error'])
   upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: false, lastError: undefined, lostPerm: undefined })
-  rememberAttached(rt, files)
   const att = fileSummary(images, files)
   oplog('user', 'message.send', { taskId: rt.taskId, cwd: rt.cwd, detail: (text.trim() ? text : '') + (att ? `${text.trim() ? ' ' : ''}[${att}${files.length ? '：' + files.map((f) => f.name).join('、').slice(0, 200) : ''}]` : '') })
-  setState(rt, 'running')
-  let content = buildContent(text, images, files)
-  if (rt.notes?.length && !rt.manualCompact) {
-    // 以 system-reminder 形式放在消息最前面：Claude 能看到，历史记录和搜索里不显示
+  const uuid = randomUUID()
+  rt.turns.enqueue({ uuid, message: { type: 'user', uuid, message: { role: 'user', content: buildContent(text, images, files) }, parent_tool_use_id: null }, files, compact: !!rt.manualCompact })
+  dispatchNext(rt)
+  syncState(rt)
+}
+
+/** 运行中补充只在下轮执行：一个 SDK 输入对应一个 result，兼容无 uuid 的旧 CLI。 */
+function dispatchNext(rt: Runtime) {
+  if (!runtimeActive(rt) || rt.stopping || rt.pending.size) return
+  const next = rt.turns.takeNext()
+  if (!next) return
+  rt.interrupted = false
+  rt.turnStart = Date.now()
+  rt.pendingWrites.clear()
+  rt.turnFiles = new Set()
+  rt.manualCompact = next.compact
+  rememberAttached(rt, next.files)
+  if (rt.notes?.length && !next.compact) {
+    // 以 system-reminder 形式放在消息最前面：只在真正派发后才记为已告知。
+    const content = next.message.message.content
     const reminder = { type: 'text' as const, text: `<system-reminder>\n${rt.notes.map((n) => n.text).join('\n\n')}\n</system-reminder>` }
-    content = [reminder, ...(typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content)]
+    next.message.message.content = [reminder, ...(typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content)]
+  }
+  rt.input.push(next.message)
+  if (rt.notes?.length && !next.compact) {
     upsertTaskMeta(rt.taskId, Object.assign({}, ...rt.notes.map((n) => n.patch ?? {})))
     rt.notes = undefined
   }
-  rt.queuedInputs += 1
-  rt.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null } as SDKUserMessage)
 }
 
 // ---------- 运行时 ----------
@@ -864,10 +913,20 @@ function taskDirPrompt(meta: TaskMeta | undefined, cwd: string): string {
 
 const runtimeActive = (rt: Runtime) => !rt.retired && !rt.abort.signal.aborted && !rt.interrupted && runtimes.get(rt.taskId) === rt
 
+function cancelRuntimeInputs(rt: Runtime, reason: string) {
+  const queued = rt.turns.queuedCount
+  rt.turns.close()
+  if (queued) {
+    const message = `${reason}，${queued} 条排队输入已取消，未自动重发。请确认后重新发送。`
+    emit('task:event', { taskId: rt.taskId, msg: { type: 'deskcode_error', error: message } })
+    oplog('system', 'message.queue.cancelled', { taskId: rt.taskId, detail: message })
+  }
+}
 function retireRuntime(rt: Runtime, why: string) {
   rt.retired = true
   dropPending(rt, 'ended', why)
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
+  cancelRuntimeInputs(rt, why)
   rt.input.close()
   rt.abort.abort()
   try { rt.q?.close() } catch { /* 已退出 */ }
@@ -914,7 +973,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   const abort = new AbortController()
 
   const sessionId = sessionOf(taskId, getTaskMeta(taskId))
-  const rt: Runtime = { taskId, sessionId, usageRevision: 0, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), pendingWrites: new Map(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, serviceActions: 0, model, effort, modelContext, queuedInputs: 0 }
+  const rt: Runtime = { taskId, sessionId, usageRevision: 0, cwd, env, q: undefined as any, input, abort, state: 'idle', pending: new Map(), interrupted: false, idleTimer: null, stderrTail: [], commands: [], turnStart: Date.now(), turnFiles: new Set(), pendingWrites: new Map(), bgCmds: new Map(), toolIds: new Map(), attached: new Map(), mode, serviceActions: 0, model, effort, modelContext, turns: new TaskTurns(), get queuedInputs() { return this.turns.count } }
   for (const k of getTaskMeta(taskId)?.attached ?? []) rt.attached.set(k.replace(/\/$/, ''), k.endsWith('/'))
   // 移进别的项目的任务：项目文件夹作为附加目录，并读取其中的 CLAUDE.md（项目说明），工作文件夹不变
   const meta0 = getTaskMeta(taskId)
@@ -1043,7 +1102,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
       throw new Error('无法恢复当前任务的权限模式，本条消息未发送；请检查 Claude Code 后重试。')
     }
   }
-  emit('task:state', { taskId, state: 'idle', pendingCount: 0 })
+  syncState(rt)
   void consume(rt)
   return rt
 }
@@ -1059,6 +1118,8 @@ async function consume(rt: Runtime) {
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   dropPending(rt, 'ended', '会话已结束')
   if (rt.retired || runtimes.get(rt.taskId) !== rt) return
+  cancelRuntimeInputs(rt, '会话已结束')
+  rt.input.close()
   runtimes.delete(rt.taskId)
   bgEndForTask(rt.taskId)
   if (failed) {
@@ -1066,11 +1127,11 @@ async function consume(rt: Runtime) {
     const msg = tail ? `${failed}\n${tail}` : failed
     upsertTaskMeta(rt.taskId, { lastError: msg })
     emit('task:event', { taskId: rt.taskId, msg: { type: 'deskcode_error', error: msg } })
-    emit('task:state', { taskId: rt.taskId, state: 'error', pendingCount: 0 })
+    emit('task:state', { taskId: rt.taskId, state: 'error', pendingCount: 0, queuedCount: 0, turnActive: false })
     oplog('system', 'task.error', { taskId: rt.taskId, cwd: rt.cwd, detail: msg })
     notify({ kind: 'error', level: 'strong', taskId: rt.taskId, title: '任务出错', body: `${titleOf(rt.taskId)}：${failed.slice(0, 120)}` })
   } else {
-    emit('task:state', { taskId: rt.taskId, state: 'idle', pendingCount: 0 })
+    emit('task:state', { taskId: rt.taskId, ...stateOf(rt.taskId) })
   }
   emit('tasks:changed', null)
 }
@@ -1263,6 +1324,8 @@ function onMessage(rt: Runtime, msg: any) {
   }
 
   if (msg.type === 'result') {
+    const completed = rt.turns.finish(msg)
+    if (!completed.accepted) return // 重复/迟到/别的 uuid，不能清当前轮次或尚未派发输入。
     void collectTurnOutputs(rt)
     const rawText = Array.isArray(msg.errors) && msg.errors.length ? msg.errors.join('; ') : typeof msg.result === 'string' ? msg.result : ''
     const diagnostic = /^\s*\[ede_diagnostic\]/.test(rawText) || /^\s*\[Request interrupted/.test(rawText)
@@ -1271,10 +1334,11 @@ function onMessage(rt: Runtime, msg: any) {
     upsertTaskMeta(rt.taskId, { updatedAt: Date.now(), unread: true, sessionPending: false,
       lastError: failed && riskDetails(rawText) ? rawText.slice(0, 4000) : undefined })
     if (!failed && !rt.interrupted) void contextUsage(rt.taskId)
-    rt.queuedInputs = Math.max(0, rt.queuedInputs - 1)
-    if (rt.pending.size === 0 && rt.queuedInputs === 0) setState(rt, 'idle')
+    dispatchNext(rt)
+    syncState(rt)
+    const finished = rt.pending.size === 0 && rt.queuedInputs === 0 && !rt.stopping
     // 这一轮进行中项目文件夹被改了名 / 项目归属或项目说明变了：稍后关掉进程，下次按新的设置继续
-    if (rt.queuedInputs === 0) rt.idleTimer = setTimeout(() => closeRuntime(rt.taskId), rt.restartSoon ? 1500 : IDLE_CLOSE_MS)
+    if (finished) rt.idleTimer = setTimeout(() => { if (runtimes.get(rt.taskId) === rt) closeRuntime(rt.taskId) }, rt.restartSoon ? 1500 : IDLE_CLOSE_MS)
     if (rt.interrupted || diagnostic) {
       oplog('system', 'turn.interrupted', { taskId: rt.taskId })
     } else if (failed) {
@@ -1283,7 +1347,7 @@ function onMessage(rt: Runtime, msg: any) {
       notify({ kind: 'error', level: 'strong', taskId: rt.taskId, title: '任务失败', body: `${titleOf(rt.taskId)}：${text.slice(0, 140)}` })
     } else {
       oplog('system', 'turn.done', { taskId: rt.taskId, detail: `用时 ${Math.round((msg.duration_ms ?? 0) / 1000)}s · 花费 $${(msg.total_cost_usd ?? 0).toFixed(4)}` })
-      notify({ kind: 'done', level: 'normal', taskId: rt.taskId, title: '任务已完成，等待你的下一步', body: `${titleOf(rt.taskId)}${typeof msg.result === 'string' && msg.result ? '：' + msg.result.replace(/\s+/g, ' ').slice(0, 100) : ''}` })
+      if (finished) notify({ kind: 'done', level: 'normal', taskId: rt.taskId, title: '任务已完成，等待你的下一步', body: `${titleOf(rt.taskId)}${typeof msg.result === 'string' && msg.result ? '：' + msg.result.replace(/\s+/g, ' ').slice(0, 100) : ''}` })
     }
     emit('tasks:changed', null)
   }
@@ -1301,6 +1365,7 @@ export function closeRuntime(taskId: string) {
   }
   try {
     rt.retired = true
+    rt.turns.close()
     rt.input.close()
     rt.q.close()
     if (runtimes.get(taskId) === rt) runtimes.delete(taskId)
@@ -1399,6 +1464,7 @@ export function shutdownAll() {
     try {
       rt.retired = true
       dropPending(rt, 'quit', '应用退出')
+      cancelRuntimeInputs(rt, '应用退出')
       rt.input.close()
       rt.abort.abort()
       rt.q.close()
@@ -1460,7 +1526,8 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
         pend.cleanup?.()
         emit('perm:resolved', { taskId: rt.taskId, requestId })
         resolveForTask(rt.taskId, ['approval', 'question'], requestId, message)
-        if (rt.pending.size === 0 && rt.state === 'waiting') setState(rt, 'running')
+        dispatchNext(rt)
+        syncState(rt)
         resolve({ behavior: 'deny', message })
       }
     }
@@ -1469,7 +1536,7 @@ function handleCanUse(rt: Runtime, toolName: string, input: Record<string, any>,
     rt.abort.signal.addEventListener('abort', abortRequest, { once: true })
     pend.cleanup = () => { o.signal?.removeEventListener('abort', abortRequest); rt.abort.signal.removeEventListener('abort', abortRequest) }
     if (o.signal?.aborted || rt.abort.signal.aborted) { cancel(); return }
-    setState(rt, 'waiting')
+    syncState(rt)
     emit('perm:request', info)
     const kind = toolName === 'AskUserQuestion' ? 'question' : 'approval'
     const { title, detail } = permTexts(toolName, input)
@@ -1512,8 +1579,8 @@ export function respondPermission(requestId: string, d: PermissionDecision) {
     }
     resolveForTask(rt.taskId, ['approval', 'question'], requestId)
     emit('perm:resolved', { taskId: rt.taskId, requestId })
-    if (rt.pending.size === 0) setState(rt, 'running')
-    else emit('task:state', { taskId: rt.taskId, state: rt.state, pendingCount: rt.pending.size })
+    dispatchNext(rt)
+    syncState(rt)
     return true
   }
   return false
@@ -1527,8 +1594,11 @@ export function pendingPermissions(): PermissionRequestInfo[] {
 
 // ---------- 控制 ----------
 export async function interrupt(taskId: string) {
+  inputEpochs.set(taskId, (inputEpochs.get(taskId) ?? 0) + 1)
   const rt = runtimes.get(taskId)
-  if (!rt) return
+  if (!rt) { emit('task:state', { taskId, ...stateOf(taskId) }); return }
+  if (rt.stopping) return
+  rt.stopping = true
   rt.interrupted = true
   for (const [id, p] of rt.pending) {
     p.cleanup?.()
@@ -1538,12 +1608,21 @@ export async function interrupt(taskId: string) {
   rt.pending.clear()
   resolveForTask(taskId, ['approval', 'question'], undefined, '你中断了任务，这项确认已取消')
   oplog('user', 'task.interrupt', { taskId, cwd: rt.cwd })
+  syncState(rt)
   try {
-    await rt.q.interrupt()
+    const receipt = await rt.q.interrupt()
+    if (receipt?.still_queued?.length && !rt.retired) {
+      oplog('system', 'task.interrupt.queued', { taskId, detail: 'CLI 回执仍有排队输入；关闭旧会话取消，不自动重发。' })
+    }
   } catch (e) {
     console.warn('[engine] interrupt 失败', e)
+    // 不假报 idle：下面关闭旧 runtime，终止未被 SDK 接受的停止操作。
   }
-  setState(rt, 'idle')
+  if (rt.retired || runtimes.get(taskId) !== rt) return
+  retireRuntime(rt, '用户停止了任务')
+  bgEndForTask(taskId)
+  emit('task:state', { taskId, ...stateOf(taskId) })
+  emit('tasks:changed', null)
 }
 
 export function setPermissionMode(taskId: string, mode: PermissionMode) {
@@ -1688,6 +1767,7 @@ export async function contextUsage(taskId: string, full = false): Promise<Contex
 export function compactTask(taskId: string, focus: string): Promise<SessionAction> {
   if (typeof focus !== 'string' || focus.length > 4000 || focus.includes('\0')) return Promise.resolve(fail('压缩重点请控制在 4000 字以内。'))
   if (switching.has(taskId) || sessionBusy(taskId)) return Promise.resolve(fail(busyMessage))
+  const epoch = inputEpochs.get(taskId) ?? 0
   return withTaskInput(taskId, async () => {
     const meta = await metaOf(taskId)
     if (!meta || meta.sessionPending) return fail('请先在当前会话中发送一条消息。')
@@ -1695,7 +1775,7 @@ export function compactTask(taskId: string, focus: string): Promise<SessionActio
     if (meta.cwd && !isDir(meta.cwd)) return fail('原工作目录不存在，请先重新关联。')
     try {
       const hint = focus.replace(/[\r\n]+/g, ' ').trim()
-      await sendMessageUnlocked(taskId, hint ? `/compact ${hint}` : '/compact', [], [], true)
+      await sendMessageUnlocked(taskId, hint ? `/compact ${hint}` : '/compact', [], [], true, epoch)
       return { ok: true }
     } catch (error) {
       if (error instanceof Error && /原生压缩|推理强度|本条消息未发送/.test(error.message)) return fail(error.message)
