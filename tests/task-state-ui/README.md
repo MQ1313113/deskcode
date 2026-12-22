@@ -1,6 +1,6 @@
 # Task state：真实 Electron 离线界面回归
 
-本目录用于 0.3.19 的 renderer task state 回归。受测对象是工程原始的 `src/renderer`、CSS、Zustand store 和 `src/preload`；测试构建只在 store 模块末尾附加 `window.__taskStateStore = useStore`，以调用生产操作和读取结果。没有替换状态归并、发送处理器、组件或样式，也不修改任何生产源码。
+本目录保留 0.3.19 的任务状态回归，并在 0.3.20 增加明确交付文件验收。受测对象是工程原始的 `src/renderer`、CSS、Zustand store 和 `src/preload`；测试构建只在 store 模块末尾附加 `window.__taskStateStore = useStore`，以调用生产操作和读取结果。没有替换状态归并、发送处理器、组件或样式，也不修改任何生产源码。
 
 Electron 使用本目录的离线主进程封套创建窗口，并加载独立构建后的生产 renderer/preload。**不导入生产 main、engine、SDK 或真实 CLI**。主进程只提供明确列出的静态 seed/mock IPC；未知 IPC、子进程、TCP、DNS、外部 shell 和 Chromium 外部请求全部拒绝。fixture 的模型标签是静态 UI 数据，没有模型调用。项目提前标记 trusted，测试不会点击信任弹窗。
 
@@ -47,6 +47,8 @@ DC_STATE_UI_REPORT_DIR="$PWD/tests/task-state-ui/outputs/manual-001" \
 | 运行/等待时补充与停止 | 有草稿可发送并排队，清空草稿恢复停止；真实生产 interrupt 经 mock 返回 idle |
 | 发送失败与重试 | mock 拒绝不虚构 running，不清草稿；用户明确重试后正常发送 |
 | 发送回底 | 真实长 TimelineList + Chromium 原生滚轮上翻；发送回执递增生产 followSendSeq，回到底部并保持后续发送有效 |
+| 明确交付 | 两个 `.bin` 和打包说明的交付卡片准确显示，40 个散列 `.txt` 与过程预览不混入；真实点击切换全部文件仍可查看全部 44 项 |
+| 空交付清单 | 后续成功空清单替换三个旧成品，底部不恢复旧交付，默认交付页不拿过程文件补数 |
 | 离线安全与异常 | 没有禁止操作尝试，真实输入可信，renderer 无匹配到的 React/运行时异常 |
 
 项目蓝点检查的是 `.sidebar-executing-dot`，不是 `.sidebar-service-dot` 或未读结果点。所有用例都没有运行服务 fixture；waiting 和 idle 不应留下执行蓝点。任务 A 一直是当前打开任务，未读结果不是这里的状态标准。

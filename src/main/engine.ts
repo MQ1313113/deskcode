@@ -9,7 +9,7 @@ import { oplog, summarizeToolInput } from './oplog'
 import type { SessionAction, SessionKind, SessionPart, ContextInfo } from '@shared/context'
 import { riskDetails } from '@shared/context'
 import { summarizeContext, getParts, sessionOwners, readConversation, sessionOf } from './sessions'
-import { commitTaskSession, addOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, projectPrefs, touchProject, trustPath, upsertTaskMeta } from './store'
+import { commitTaskSession, addOutputs, setDeliveryOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, projectPrefs, touchProject, trustPath, upsertTaskMeta } from './store'
 import { carryProjectMemory, clearMemory, copyMemory, createTaskDir, listMemory, memoryZoneOf, projectMemoryDir, readMemoryFile, samePlace, taskMemoryDir } from './taskdir'
 import { closeStale, notify, resolveForTask } from './notify'
 import { isExistingFile, scanChangedFiles } from './files'
@@ -25,6 +25,7 @@ import type { ImageAttachment, LostPerm, MemScope, MemoryInfo, MemoryMode, Outpu
 import { isPermissionMode, normalizePermissionMode } from '@shared/permissions'
 import { deriveTaskState, type TaskStateSnapshot } from '@shared/task-state'
 import { TaskTurns } from './taskTurns'
+import { validateDeliveryPaths } from '@shared/delivery-records'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -109,6 +110,8 @@ interface Runtime {
   turnStart: number // 本轮开始时间（用于扫描本轮产出的文件）
   pendingWrites: Map<string, string> // 收到成功回执后才记为写入
   turnFiles: Set<string> // 本轮通过写入 / 编辑工具改动的文件
+  deliveryCalls?: { id: string; turnId?: string; child: boolean; key: string }[]
+  deliverySeenIds?: Set<string> // 整个 runtime 保留，消费后不能重放并重新绑定到下一轮。
   bgCmds: Map<string, { command: string; description: string }> // 后台运行的 Bash：tool_use_id → 命令
   toolIds: Map<string, string[]> // 工具名 + 参数 → tool_use_id（工具内确认卡片关联到时间线）
   attached: Map<string, boolean> // 用户随消息附上的文件 / 文件夹（规范化路径 → 是否文件夹），Claude 读取时不再询问
@@ -761,17 +764,32 @@ function dispatchNext(rt: Runtime) {
 const DESK_PROMPT = [
   'You are running inside DeskCode, a desktop GUI client for Claude Code. The user reads your work in a chat window that has a built-in file previewer.',
   'Whenever you want the user to look at a file (an image or chart you generated, a PDF, an HTML page, Markdown, a spreadsheet, a Word/PowerPoint document, audio/video, or any other output file), call the mcp__deskcode__show_file tool with its path.',
+  'Previewing or writing a file does NOT deliver it. Before your final reply, call mcp__deskcode__publish_files once with the complete list of final files you are handing to the user. Include actual finished artifacts (including firmware .bin files) and requested documentation, not build intermediates, hashed tool-output text, logs, or files you only inspected. Do not guess or list nonexistent files. An empty paths list explicitly means no file delivery. A later successful call replaces the entire earlier list for this user turn. Only the main agent may publish; subagents should report candidates to the main agent. If publishing fails, fix the paths and retry before claiming delivery.',
   'Do NOT run `open`, `xdg-open`, `start`, `explorer` or similar commands to launch external apps just to view a file; DeskCode intercepts those commands and shows the file in-app instead.',
   SERVICE_PROMPT
 ].join('\n')
 
 
-/** 让客户端在预览窗格里打开文件，并记为本任务的产出 */
+/** 让客户端在预览窗格里打开文件，仅记为过程文件。 */
 function showFile(rt: Runtime, path: string, title?: string) {
   addOutputs(rt.taskId, [{ path, ts: Date.now(), src: 'show' }])
   emit('outputs:changed', { taskId: rt.taskId })
   emit('preview:show', { taskId: rt.taskId, path, title })
   oplog('agent', 'file.show', { taskId: rt.taskId, cwd: rt.cwd, detail: path })
+}
+
+/** 显式清单必须归属当前主代理输入；整单校验失败不覆盖已有交付。 */
+function publishFiles(rt: Runtime, paths: string[]) {
+  const key = JSON.stringify(paths)
+  const index = rt.deliveryCalls?.findIndex(c => c.key === key) ?? -1
+  const call = index >= 0 ? rt.deliveryCalls!.splice(index, 1)[0] : undefined
+  if (!runtimeActive(rt) || rt.stopping || !rt.turns.active) throw new Error('当前会话已停止或没有执行中的输入，不能提交交付清单。')
+  if (!call || typeof call.id !== 'string' || !call.id.trim() || call.child || call.turnId !== rt.turns.active.uuid) throw new Error('交付清单未关联当前主代理输入，请由主代理重新提交。')
+  const files = validateDeliveryPaths(paths, rt.cwd, homedir(), isExistingFile, p => !!memoryZoneOf(p, rt.env))
+  setDeliveryOutputs(rt.taskId, files, call.turnId, call.id)
+  emit('outputs:changed', { taskId: rt.taskId })
+  oplog('agent', 'file.deliver', { taskId: rt.taskId, cwd: rt.cwd, detail: files.length ? files.join('、') : '本轮无交付文件' })
+  return files
 }
 
 /** 简单的 POSIX 风格参数切分（支持单双引号与反斜杠转义） */
@@ -1004,6 +1022,20 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
         },
         { annotations: { readOnlyHint: true } }
       ),
+      sdk.tool(
+        'publish_files',
+        'Declare the complete final file delivery for the current user turn. Call before your final reply. Only finished files explicitly handed to the user belong here, including .bin firmware, documents and archives; never include logs, hashed tool-output files or build intermediates. This replaces the previous delivery list, does not open or modify files, and rejects the whole list if any file is invalid. Only the main agent may call it.',
+        { paths: z.array(z.string()).max(100).describe('Complete final delivery paths, absolute or relative to the working directory. Use [] for no file delivery.') },
+        async (args) => {
+          try {
+            const files = publishFiles(rt, args.paths)
+            return { content: [{ type: 'text', text: files.length ? `已登记本轮交付文件：\n${files.join('\n')}` : '已登记本轮无交付文件。' }] }
+          } catch (error) {
+            return { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true }
+          }
+        },
+        { annotations: { readOnlyHint: true } }
+      ),
       ...buildServiceTools(sdk, {
         taskId,
         cwd: () => rt.cwd,
@@ -1030,7 +1062,7 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
     settingSources: ['user', 'project', 'local'],
     mcpServers: { deskcode: deskServer },
     // service_add 在工具内部自己弹确认卡片（任何权限模式下都要用户确认），所以这里放行，避免问两次
-    allowedTools: ['mcp__deskcode__show_file', ...SERVICE_READONLY, 'mcp__deskcode__service_add'],
+    allowedTools: ['mcp__deskcode__show_file', 'mcp__deskcode__publish_files', ...SERVICE_READONLY, 'mcp__deskcode__service_add'],
     hooks: {
       PreToolUse: [
         {
@@ -1226,6 +1258,15 @@ function trackBackground(rt: Runtime, msg: any) {
   if (msg.type === 'assistant' && Array.isArray(msg.message?.content)) {
     for (const b of msg.message.content) {
       if (b.type !== 'tool_use') continue
+      if (b.name === 'mcp__deskcode__publish_files') {
+        const calls = rt.deliveryCalls ??= []
+        const seen = rt.deliverySeenIds ??= new Set<string>()
+        if (typeof b.id === 'string' && b.id.trim() && !seen.has(b.id)) {
+          seen.add(b.id)
+          calls.push({ id: b.id, turnId: rt.turns.active?.uuid, child: !!msg.parent_tool_use_id, key: JSON.stringify(b.input?.paths) })
+        }
+        if (calls.length > 100) calls.shift()
+      }
       if (b.name === 'Bash' || b.name === 'PowerShell') rt.bgCmds.set(b.id, { command: String(b.input?.command ?? ''), description: String(b.input?.description ?? '') })
       if (typeof b.name === 'string' && b.name.startsWith('mcp__deskcode__service_')) {
         for (const key of [toolKey(b.name, b.input ?? {}), b.name]) {

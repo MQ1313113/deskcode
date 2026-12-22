@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { DEFAULT_PREFS, DEFAULT_SETTINGS, type AppNotification, type OrganizeBatch, type OutputFile, type ProjectPrefs, type Settings, type TaskMeta } from '@shared/types'
 import { normalize } from '@shared/files'
 import { normalizePermissionMode } from '@shared/permissions'
+import { replaceDeliveryRecords } from '@shared/delivery-records'
 
 function dataDir(): string {
   const dir = join(app.getPath('userData'), 'data')
@@ -235,10 +236,10 @@ export function addOutputs(taskId: string, files: OutputFile[]): OutputFile[] {
   if (!files.length) return getOutputs(taskId)
   const list = [...getOutputs(taskId)]
   for (const f of files) {
-    const dup = list.findIndex((x) => x.path === f.path && Math.abs(x.ts - f.ts) < 10_000)
+    const dup = list.findIndex((x) => x.src !== 'deliver' && f.src !== 'deliver' && x.path === f.path && Math.abs(x.ts - f.ts) < 10_000)
     if (dup >= 0) {
-      // 主动展示优先级最高，其次是写入
-      const rank = { show: 3, write: 2, scan: 1 } as const
+      // 过程预览和写入彼此去重，不能覆盖明确交付。
+      const rank = { deliver: 4, show: 3, write: 2, scan: 1 } as const
       if (rank[f.src] > rank[list[dup].src]) list[dup] = { ...list[dup], src: f.src }
     } else list.push(f)
   }
@@ -249,6 +250,13 @@ export function addOutputs(taskId: string, files: OutputFile[]): OutputFile[] {
     const last = (k: string) => outputsFile.data[k].at(-1)?.ts ?? 0
     for (const k of keys.sort((a, b) => last(a) - last(b)).slice(0, keys.length - 400)) delete outputsFile.data[k]
   }
+  outputsFile.save()
+  return outputsFile.data[taskId]
+}
+
+/** 明确清单按输入身份整体替换；空清单也持久化，不恢复旧交付。 */
+export function setDeliveryOutputs(taskId: string, paths: string[], turnId: string, toolUseId?: string): OutputFile[] {
+  outputsFile.data[taskId] = replaceDeliveryRecords(getOutputs(taskId), paths, turnId, toolUseId, Date.now())
   outputsFile.save()
   return outputsFile.data[taskId]
 }

@@ -25,6 +25,17 @@ function makeFixture({ root, version, userData }) {
     f.clear(); f.calls = []; f.perms = []
     f.tasks = [f.task('a', options.a), f.task('b')]
     f.histories = { a: [], b: [] }
+    f.outputs = []
+    if (options.delivery) {
+      const path = require('node:path')
+      const files = ['build_out/a_board_care.bin', 'build_out/a_board_private.bin', '打包说明.md']
+      const tool = (id, name, input) => [{ type: 'assistant', uuid: id + '-ai', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } }, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: '离线夹具已登记', is_error: false }] } }]
+      f.histories.a = [{ type: 'user', uuid: 'delivery-turn', message: { role: 'user', content: '请交付两个固件和打包说明。' } }, ...tool('preview-only', 'mcp__deskcode__show_file', { path: '过程预览.txt' }), ...tool('delivery-call', 'mcp__deskcode__publish_files', { paths: files })]
+      if (options.delivery === 'empty') f.histories.a.push(...tool('delivery-empty', 'mcp__deskcode__publish_files', { paths: [] }))
+      f.histories.a.push({ type: 'assistant', uuid: 'final-delivery', message: { role: 'assistant', content: [{ type: 'text', text: options.delivery === 'empty' ? '本轮不交付文件。' : '打包已完成，交付两个固件和打包说明。' }] } }, { type: 'result', subtype: 'success', uuid: 'delivery-result', is_error: false })
+      f.outputs = Array.from({ length: 40 }, (_, i) => ({ path: path.join(f.cwd, i.toString(16).padStart(40, '0') + '.txt'), ts: Date.now(), src: 'scan' }))
+      f.outputs.push(...(options.delivery === 'empty' ? [''] : files).map(p => ({ path: p ? path.join(f.cwd, p) : '', ts: Date.now(), src: 'deliver', turnId: 'delivery-turn', toolUseId: options.delivery === 'empty' ? 'delivery-empty' : 'delivery-call' })))
+    }
     if (options.long) for (let i = 0; i < 70; i++) {
       f.histories.a.push({ type: 'user', uuid: 'history-user-' + i, message: { role: 'user', content: '离线历史用户消息 ' + i } }, { type: 'assistant', uuid: 'history-ai-' + i, message: { id: 'history-ai-' + i, role: 'assistant', content: [{ type: 'text', text: '离线历史回复 ' + i + '\n' + '用于真实滚动回归的本地文本。'.repeat(6) }] } })
     }
@@ -66,7 +77,9 @@ function makeFixture({ root, version, userData }) {
     'projects:dirOptions': () => ({ worktree: { ok: false } }),
     'organize:state': () => ({ projects: [], sig: 'offline', dismissed: true }),
     'models:list': () => ({ source: 'fallback', updatedAt: 0, models: [{ value: '', label: '离线默认模型', short: '离线', hint: '静态UI fixture；无模型调用', supportsEffort: false }] }),
-    'outputs:list': () => [], 'git:info': () => null, 'memory:info': () => null,
+    'outputs:list': () => clone(f.outputs),
+    'files:stat': paths => paths.map(p => ({ path: p, name: require('node:path').basename(p), ext: p.split('.').at(-1), kind: p.endsWith('.md') ? 'markdown' : p.endsWith('.txt') ? 'text' : 'other', exists: !!p && p.startsWith(f.cwd + require('node:path').sep), isDir: false, size: 130000, mtime: Date.now() })),
+    'git:info': () => null, 'memory:info': () => null,
     'notify:list': () => [], 'services:list': () => ({ services: [], bg: [] }),
     'services:watch': () => undefined, 'services:logs': () => ({ lines: [] }), 'oplog:list': () => [], 'fs:search': () => []
   }

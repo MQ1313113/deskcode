@@ -60,6 +60,8 @@ writeFileSync(join(userData, 'data/settings.json'), JSON.stringify({ setupDone: 
 writeFileSync(join(userData, 'data/tasks.json'), '{}\n')
 const preview = join(root, 'layout-preview.md')
 writeFileSync(preview, '# Task panel layout regression\n\nThis is a local offline preview fixture.\n')
+// 与 suite 原历史中的顶层 user.id 精确关联；write/show/scan 不冒充交付。
+writeFileSync(join(userData, 'data/outputs.json'), JSON.stringify({ 'layout-offline-task': [{ path: preview, ts: 5, src: 'deliver', turnId: 'layout-user' }] }) + '\n')
 const env = { ...process.env }
 for (const key of Object.keys(env)) if (/TOKEN|SECRET|API_KEY|^ANTHROPIC_|^CLAUDE_|^AWS_|^AZURE_|^GOOGLE_APPLICATION_CREDENTIALS$|^NODE_OPTIONS$|^ELECTRON_|^DESKCODE_|^DC_LAYOUT_|PROXY/i.test(key)) delete env[key]
 Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: join(home, 'roaming'), LOCALAPPDATA: join(home, 'local'), XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'), CLAUDE_CONFIG_DIR: join(home, '.claude'), PATH: process.platform === 'win32' ? [join(env.SystemRoot || 'C:\\Windows', 'System32'), env.SystemRoot || 'C:\\Windows'].join(';') : '/usr/bin:/bin', SHELL: '/bin/sh', DESKCODE_USERDATA: userData, DESKCODE_UPDATE_DELAY_MS: '600000', HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', ALL_PROXY: 'http://127.0.0.1:9', NO_PROXY: '', DC_LAYOUT_ROOT: root, DC_LAYOUT_BUILD_DIR: build, DC_LAYOUT_REPORT_DIR: reports, DC_LAYOUT_PREVIEW: preview })

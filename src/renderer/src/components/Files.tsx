@@ -4,7 +4,6 @@ import type { TItem } from '@shared/timeline'
 import type { FileStat, OutputFile } from '@shared/types'
 import type { FileAttachment } from '@shared/attachments'
 import { KIND_BADGE, PREVIEW_MARK, fileUrl, fmtSize, kindOf, normalize, resolveIn } from '@shared/files'
-import { isDeliverable } from '@shared/deliverables'
 import { api } from '../api'
 import { useStore } from '../store'
 import { cx, relTime, shortPath } from '../utils'
@@ -14,6 +13,7 @@ import { ContextMenu, Spinner } from './ui'
 // ---------- 从时间线里收集文件 ----------
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const SHOW_TOOL = 'mcp__deskcode__show_file'
+const PUBLISH_TOOL = 'mcp__deskcode__publish_files'
 
 /** 忽略 Claude 自己的内部文件（计划、记忆等） */
 const internal = (p: string) => /[\\/]\.claude[\\/]/.test(p)
@@ -24,7 +24,9 @@ function toolPaths(items: TItem[], cwd: string, home: string, out: { path: strin
     if (it.children?.length) toolPaths(it.children, cwd, home, out)
     if (it.status === 'running') continue
     const i = it.input ?? {}
-    if (it.name === SHOW_TOOL && typeof i.path === 'string' && it.status === 'done') out.push({ path: resolveIn(cwd, i.path, home), rank: 0 })
+    if (it.name === PUBLISH_TOOL && publishedPaths(it)) {
+      for (const path of i.paths) out.push({ path: resolveIn(cwd, path, home), rank: 0 })
+    } else if (it.name === SHOW_TOOL && typeof i.path === 'string' && it.status === 'done') out.push({ path: resolveIn(cwd, i.path, home), rank: 0 })
     else if (WRITE_TOOLS.has(it.name) && it.status === 'done') {
       const fp = i.file_path ?? i.notebook_path
       if (typeof fp === 'string') out.push({ path: resolveIn(cwd, fp, home), rank: it.name === 'Write' ? 1 : 2 })
@@ -38,47 +40,95 @@ export interface Segment {
   paths: string[]
 }
 
-/** 以用户消息为界把时间线切段，返回每段产出 / 改动 / 被展示的文件 */
-export function segmentFiles(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined): Segment[] {
+type Tool = Extract<TItem, { kind: 'tool' }>
+
+/** null 与 [] 不同：前者没有成功声明，后者明确清空本轮交付。 */
+function publishedPaths(tool: Tool): string[] | null {
+  const paths = tool.input?.paths
+  return tool.name === PUBLISH_TOOL && tool.status === 'done' && tool.resultData?.isError !== true &&
+    Array.isArray(paths) && paths.every((p) => typeof p === 'string' && !!p.trim()) ? paths : null
+}
+
+function pathKey(path: string): string {
+  const p = normalize(path)
+  return /^(?:[A-Za-z]:|\\\\)/.test(p) ? p.toLowerCase() : p
+}
+
+function uniquePaths(paths: string[], cwd: string, home: string): string[] {
+  const seen = new Set<string>()
+  return paths.map((p) => resolveIn(cwd, p, home)).filter((p) => {
+    const key = pathKey(p)
+    if (!p || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/** 只把带身份的持久化交付定位到所属段；时间仅用于同段清单版本排序。 */
+function deliverySegments(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined, preferOutputs = false): Segment[] {
   const starts: number[] = []
   items.forEach((it, i) => (it.kind === 'user' || it.kind === 'session') && starts.push(i))
   if (!starts.length || starts[0] !== 0) starts.unshift(0)
-  const segs: Segment[] = []
+  const segs: (Segment & { latest: string[] | null; latestId?: string; records: Map<string, { paths: string[]; ts: number; order: number }> })[] = []
+  const toolSegments = new Map<string, { segment: number; tool: Tool }>()
+  const turnSegments = new Map<string, number>()
+  const nestedIds = new Set<string>()
+  const rememberNested = (children: TItem[]) => {
+    for (const child of children) if (child.kind === 'tool') {
+      nestedIds.add(child.id)
+      if (child.children) rememberNested(child.children)
+    }
+  }
   for (let k = 0; k < starts.length; k++) {
     const a = starts[k]
     const b = k + 1 < starts.length ? starts[k + 1] : items.length
     if (b <= a) continue
-    const found: { path: string; rank: number }[] = []
-    toolPaths(items.slice(a, b), cwd, home, found)
-    const t0 = items[a].kind === 'user' || items[a].kind === 'session' ? items[a].ts : 0
-    const t1 = b < items.length ? items[b].ts : Infinity
-    for (const o of outputs ?? []) if (o.ts >= t0 && o.ts < t1) found.push({ path: o.path, rank: o.src === 'show' ? 0 : o.src === 'write' ? 1 : 3 })
-    const best = new Map<string, number>()
-    for (const f of found) {
-      if (!f.path || internal(f.path)) continue
-      const key = normalize(f.path)
-      best.set(key, Math.min(best.get(key) ?? 9, f.rank))
+    const index = segs.length
+    const seg = { start: a, end: b - 1, paths: [], latest: null as string[] | null, latestId: undefined as string | undefined, records: new Map<string, { paths: string[]; ts: number; order: number }>() }
+    if (items[a].kind === 'user') turnSegments.set(items[a].id, index)
+    for (const tool of items.slice(a, b)) if (tool.kind === 'tool') {
+      toolSegments.set(tool.id, { segment: index, tool })
+      if (tool.children) rememberNested(tool.children)
+      const paths = publishedPaths(tool)
+      if (paths !== null) { seg.latest = paths; seg.latestId = tool.id }
     }
-    if (best.size) segs.push({ start: a, end: b - 1, paths: [...best.entries()].sort((x, y) => x[1] - y[1]).map((e) => e[0]) })
+    segs.push(seg)
   }
-  return segs
+  for (const [order, o] of (outputs ?? []).entries()) {
+    if (o.src !== 'deliver' || (o.toolUseId && nestedIds.has(o.toolUseId))) continue
+    const located = o.toolUseId ? toolSegments.get(o.toolUseId) : undefined
+    // 已知失败 / 进行中的工具不能被持久化记录误当作成功发布。
+    if (located && publishedPaths(located.tool) === null) continue
+    const index = located?.segment ?? (o.turnId ? turnSegments.get(o.turnId) : undefined)
+    if (index === undefined) continue
+    const records = segs[index].records
+    const key = o.toolUseId ? `tool:${o.toolUseId}` : `turn:${o.turnId}:${o.ts}`
+    const record = records.get(key) ?? { paths: [], ts: o.ts, order }
+    record.paths.push(o.path)
+    record.ts = Math.max(record.ts, o.ts)
+    record.order = order
+    records.set(key, record)
+  }
+  return segs.map((seg) => {
+    const record = seg.latestId ? seg.records.get(`tool:${seg.latestId}`) : [...seg.records.values()].sort((a, b) => b.ts - a.ts || b.order - a.order)[0]
+    // 只使用最新成功工具自己的持久化清单，迟到旧清单不能在刷新间隙覆盖新声明。
+    const paths = preferOutputs && seg.latest?.length !== 0 ? record?.paths ?? seg.latest : seg.latest ?? record?.paths
+    return { start: seg.start, end: seg.end, paths: uniquePaths(paths ?? [], cwd, home) }
+  }).filter((seg) => seg.paths.length > 0)
+}
+
+/** 以用户消息为界，只返回当前段最后一次成功的明确交付（不递归子代理）。 */
+export function segmentFiles(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined): Segment[] {
+  return deliverySegments(items, cwd, home, outputs)
 }
 
 /** 整个任务涉及的所有文件（右侧「文件」页） */
 export function allTaskFiles(items: TItem[], cwd: string, home: string, outputs: OutputFile[] | undefined, onlyOutputs = false): string[] {
+  if (onlyOutputs) return uniquePaths(deliverySegments(items, cwd, home, outputs, true).flatMap((seg) => seg.paths), cwd, home)
   const found: { path: string; rank: number }[] = []
   toolPaths(items, cwd, home, found)
   for (const o of outputs ?? []) found.push({ path: o.path, rank: o.src === 'show' ? 0 : 1 })
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const f of found) {
-    const k = normalize(f.path)
-    const key = /^[A-Za-z]:/.test(k) ? k.toLowerCase() : k
-    if (!k || internal(k) || seen.has(key) || (onlyOutputs && !isDeliverable(k, cwd, f.rank === 0))) continue
-    seen.add(key)
-    out.push(k)
-  }
-  return out
+  return uniquePaths(found.map((f) => f.path).filter((p) => !internal(p)), cwd, home)
 }
 
 // ---------- 文件状态 ----------
@@ -200,11 +250,14 @@ export function ImageCard({ st, taskId, list }: { st: FileStat; taskId: string; 
   )
 }
 
-/** 每段对话末尾的「本轮文件」 */
+/** 每段对话末尾的「交付文件」 */
 export const OutputsBlock = memo(function OutputsBlock({ paths, taskId, cwd }: { paths: string[]; taskId: string; cwd: string }) {
   const ver = useStore((s) => s.outputs[taskId]?.length ?? 0)
   const stats = useStats(paths, ver)
-  const files = useMemo(() => (stats ?? []).filter((s) => s.exists && !s.isDir), [stats])
+  const files = useMemo(() => {
+    const scope = new Set(paths.map(pathKey))
+    return (stats ?? []).filter((s) => s.exists && !s.isDir && scope.has(pathKey(s.path)))
+  }, [stats, paths])
   if (!files.length) return null
   const list = files.map((f) => f.path)
   const imgs = files.filter((f) => f.kind === 'image').slice(0, 4)
@@ -212,6 +265,7 @@ export const OutputsBlock = memo(function OutputsBlock({ paths, taskId, cwd }: {
   const MAX = 8
   return (
     <div className="outputs">
+      <div className="fchips"><span className="fchips-h"><Paperclip size={12} /> 交付文件</span></div>
       {imgs.length > 0 && (
         <div className={cx('fimg-grid', imgs.length > 1 && 'multi')}>
           {imgs.map((f) => (
@@ -221,12 +275,11 @@ export const OutputsBlock = memo(function OutputsBlock({ paths, taskId, cwd }: {
       )}
       {rest.length > 0 && (
         <div className="fchips">
-          <span className="fchips-h"><Paperclip size={12} /> 文件</span>
           {rest.slice(0, MAX).map((f) => (
             <FileChip key={f.path} st={f} taskId={taskId} list={list} cwd={cwd} />
           ))}
           {rest.length > MAX && (
-            <button className="fchip more" data-tip="在右侧文件列表中查看全部" aria-label={`查看其余 ${rest.length - MAX} 个文件`} onClick={() => useStore.setState({ preview: null, previewFull: false, rightOpen: true, rightTab: 'files', allFilesTask: taskId })}>+{rest.length - MAX}</button>
+            <button className="fchip more" data-tip="在右侧查看其余交付文件" aria-label={`查看其余 ${rest.length - MAX} 个交付文件`} onClick={() => useStore.setState({ preview: null, previewFull: false, rightOpen: true, rightTab: 'files', allFilesTask: null })}>+{rest.length - MAX}</button>
           )}
         </div>
       )}
@@ -246,8 +299,9 @@ export function FilesTab({ taskId, items, cwd, showAll, onCount }: { taskId: str
   const files = useMemo(() => {
     const ts = new Map<string, number>()
     for (const o of outputs ?? []) ts.set(normalize(o.path), Math.max(ts.get(normalize(o.path)) ?? 0, o.ts))
-    return (stats ?? []).filter((s) => s.exists && !s.isDir).sort((a, b) => (ts.get(b.path) ?? b.mtime) - (ts.get(a.path) ?? a.mtime))
-  }, [stats, outputs])
+    const scope = new Set(paths.map(pathKey))
+    return (stats ?? []).filter((s) => s.exists && !s.isDir && scope.has(pathKey(s.path))).sort((a, b) => (ts.get(b.path) ?? b.mtime) - (ts.get(a.path) ?? a.mtime))
+  }, [stats, outputs, paths])
   useEffect(() => { onCount(files.length) }, [files.length, onCount])
   const list = files.map((f) => f.path)
   const chosen = files.filter((f) => sel.has(f.path)).map((f) => f.path)
@@ -257,11 +311,11 @@ export function FilesTab({ taskId, items, cwd, showAll, onCount }: { taskId: str
   return (
     <div className="ftab">
       <div className="seg file-scope" role="group" aria-label="文件显示范围">
-        <button className={cx(!showAll && 'on')} aria-pressed={!showAll} data-tip="只看压缩包、安装包、文档、表格及媒体等输出" onClick={() => useStore.setState({ allFilesTask: null })}>输出文件</button>
-        <button className={cx(showAll && 'on')} aria-pressed={showAll} data-tip="包含本任务改动的源码、配置等文件" onClick={() => useStore.setState({ allFilesTask: taskId })}>全部文件</button>
+        <button className={cx(!showAll && 'on')} aria-pressed={!showAll} data-tip="只看每轮明确发布的最终交付清单" onClick={() => useStore.setState({ allFilesTask: null })}>交付文件</button>
+        <button className={cx(showAll && 'on')} aria-pressed={showAll} data-tip="包含过程预览、扫描结果、源码与配置等文件" onClick={() => useStore.setState({ allFilesTask: taskId })}>全部文件</button>
       </div>
       {!stats ? <div className="panel-empty"><Spinner size={14} /></div> : !files.length ? (
-        <div className="panel-empty">{showAll ? '本任务还没有可查看的文件。' : <>暂未识别到输出文件。<br />安装包、源码压缩包和文档等会显示在这里。<br />要查看源码或其他改动，请切换到「全部文件」。</>}</div>
+        <div className="panel-empty">{showAll ? '本任务还没有可查看的文件。' : <>本任务还没有明确发布的交付文件。<br />过程预览、扫描结果和源码不会自动列为交付。<br />要查看这些文件，请切换到「全部文件」。</>}</div>
       ) : <>
         <div className="ftab-bar">
           <button className="btn sm ghost" data-tip={all ? '取消选择所有文件' : '选择所有文件以批量操作'} aria-pressed={all} onClick={() => setSel(all ? new Set() : new Set(list))}>

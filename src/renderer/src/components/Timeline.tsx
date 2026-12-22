@@ -58,6 +58,7 @@ const META: Record<string, { icon: ReactNode; verb: string }> = {
   AskUserQuestion: { icon: <MessageCircleQuestion size={14} />, verb: '向你提问' },
   Skill: { icon: <Wrench size={14} />, verb: '使用技能' },
   mcp__deskcode__show_file: { icon: <Eye size={14} />, verb: '展示文件' },
+  mcp__deskcode__publish_files: { icon: <ListChecks size={14} />, verb: '交付文件' },
   mcp__deskcode__service_list: { icon: <Server size={14} />, verb: '查看服务' },
   mcp__deskcode__service_logs: { icon: <Server size={14} />, verb: '读取服务输出' },
   mcp__deskcode__service_add: { icon: <Server size={14} />, verb: '添加服务' },
@@ -113,6 +114,8 @@ export function targetOf(t: { name: string; input: any }, cwd?: string): string 
       return i.questions?.[0]?.question ?? ''
     case 'mcp__deskcode__show_file':
       return i.title || shortPath(i.path, cwd)
+    case 'mcp__deskcode__publish_files':
+      return Array.isArray(i.paths) ? (i.paths.length ? `${i.paths.length} 个文件` : '本轮无交付文件') : ''
     case 'mcp__deskcode__service_add':
       return [i.name, i.command].filter(Boolean).join(' · ')
     case 'mcp__deskcode__service_list':
@@ -209,6 +212,13 @@ function Body({ t, cwd }: { t: Tool; cwd?: string }) {
   switch (t.name) {
     case 'mcp__deskcode__show_file':
       return typeof i.path === 'string' ? <ShownFile path={i.path} cwd={cwd} /> : null
+    case 'mcp__deskcode__publish_files':
+      return (
+        <>
+          {Array.isArray(i.paths) && (i.paths.length ? <ul>{i.paths.filter((p: unknown): p is string => typeof p === 'string').map((p: string, k: number) => <li key={k} title={p}>{shortPath(p, cwd)}</li>)}</ul> : <div className="out">本轮明确无交付文件。</div>)}
+          <Result text={t.result} error={t.status === 'error'} />
+        </>
+      )
     case 'mcp__deskcode__service_list':
     case 'mcp__deskcode__service_logs':
     case 'mcp__deskcode__service_add':
@@ -444,7 +454,7 @@ const Item = memo(function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; 
 export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; cwd?: string; nested?: boolean; taskId?: string }) {
   const outputs = useStore((s) => (taskId ? s.outputs[taskId] : undefined))
   const home = useStore((s) => s.app.home)
-  // 每段对话（以你的一条消息开头）末尾展示这一段里产出 / 修改 / 展示过的文件
+  // 每段对话末尾仅展示明确发布的最终清单，过程预览仍留在原工具卡片内。
   const segs = useMemo(() => {
     const m = new Map<number, { start: number; paths: string[] }>()
     if (nested || !taskId || !cwd) return m

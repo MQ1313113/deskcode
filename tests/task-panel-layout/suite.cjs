@@ -81,6 +81,8 @@ async function runSuite(win, reports, fixture) {
         window.__layoutRecorder = true
       }
     }, platform, state, fixture.preview, fixture.root)
+    // 交付由原主进程磁盘种子经真实 outputs IPC 加载，不注入预览或修改默认文件范围。
+    await evaluate(() => window.__taskPanelStore.getState().loadOutputs('layout-offline-task'))
     await settle()
     await until(() => evaluate(() => Boolean(document.querySelector('.task-h'))), 'actual TaskView rendered')
   }

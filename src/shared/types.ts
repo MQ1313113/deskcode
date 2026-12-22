@@ -367,11 +367,13 @@ export interface FileStat {
   mtime: number
 }
 
-/** 任务里产出的文件（写入 / 修改 / 每轮结束扫描到的新文件 / Claude 主动展示的文件） */
+/** 任务文件证据；只有 deliver 是明确交付，其他来源仅供全部文件查看。 */
 export interface OutputFile {
   path: string
   ts: number
-  src: 'write' | 'scan' | 'show'
+  src: 'write' | 'scan' | 'show' | 'deliver'
+  turnId?: string
+  toolUseId?: string
 }
 
 export interface SheetData {
