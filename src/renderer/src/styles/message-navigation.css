@@ -1,0 +1,50 @@
+/* 贴在对话滚动区右侧，不随文件 / 预览面板开关移动到面板内部。 */
+.message-navigator {
+  position: absolute;
+  z-index: 24;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  max-height: calc(100% - 24px);
+}
+.message-nav-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  min-height: 40px;
+  max-height: 260px;
+  padding: 10px 4px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+}
+.message-nav-trigger:hover, .message-nav-trigger:focus-visible { background: var(--bg-soft); }
+.message-nav-rail { display: flex; flex-direction: column; align-items: flex-end; gap: 7px; width: 18px; }
+.message-nav-mark { display: block; width: 13px; height: 3px; flex: none; border-radius: 3px; background: var(--border-strong); }
+.message-nav-mark.active { width: 18px; background: var(--text); }
+.message-nav-popover {
+  position: absolute;
+  right: 28px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: min(340px, calc(100cqw - 52px));
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  padding: 5px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+}
+.message-nav-popover[hidden] { display: none; }
+.message-nav-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px 10px; font-size: 12px; color: var(--text-2); }
+.message-nav-heading b { font-weight: 550; }
+.message-nav-heading > span { color: var(--text-3); font-size: 11px; }
+.message-nav-panel { position: relative; overflow-y: auto; overscroll-behavior: contain; max-height: min(440px, calc(100cqh - 100px)); scrollbar-width: thin; }
+.message-nav-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 9px; border-radius: 8px; text-align: left; line-height: 1.5; }
+.message-nav-item:hover, .message-nav-item:focus-visible { background: var(--hover); }
+.message-nav-item.active { background: var(--active); }
+.message-nav-item.active .message-nav-summary { font-weight: 600; color: var(--text); }
+.message-nav-number { flex: none; min-width: 20px; text-align: right; font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.message-nav-summary { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12.5px; color: var(--text-2); }
+.task-main > .scroll-wrap { container-type: size; }
+@media (prefers-reduced-motion: reduce) { .msg-user.flash { animation: none; outline: 2px solid var(--accent); outline-offset: 3px; } }

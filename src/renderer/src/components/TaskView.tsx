@@ -15,6 +15,7 @@ import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
 import { MEM_SHORT } from './TaskSetup'
 import { ActiveSessionTerminal, SessionMenu } from './SessionControls'
+import { MessageNavigator, type UserMessage } from './MessageNavigator'
 
 // 面板只读取工具与会话分隔线；文字和思考增量不应反复计算历史文件差异。
 const TaskPanel = memo(function TaskPanel({ preview, ...props }: { preview: boolean } & Parameters<typeof RightPanel>[0]) {
@@ -79,9 +80,45 @@ export function TaskView() {
   const column = useRef<HTMLDivElement>(null)
   const followSendSeq = useStore((s) => s.followSendSeq)
   const stick = useRef(true)
+  const readingMessage = useRef(false)
   const [showJump, setShowJump] = useState(false)
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState('')
+  const messageFlash = useRef<{ element: HTMLElement; timer: ReturnType<typeof setTimeout> } | null>(null)
+  const userMessages = useMemo(() => items.filter((item): item is UserMessage => item.kind === 'user'), [items])
+
+  useEffect(() => () => {
+    if (messageFlash.current) {
+      clearTimeout(messageFlash.current.timer)
+      messageFlash.current.element.classList.remove('flash')
+      messageFlash.current = null
+    }
+  }, [taskId])
+
+  const navigateMessage = useCallback((id: string) => {
+    const root = scroller.current
+    const element = root?.querySelector<HTMLElement>(`.msg-user[data-tid="${CSS.escape(id)}"]`)
+    if (!root || !element) {
+      useStore.getState().toast('这条消息尚未载入，请等待历史记录加载完成')
+      return
+    }
+    // 以消息身份定位，不按正文猜；长消息对齐顶部，回溯期间停止跟随流式回复。
+    stick.current = false
+    readingMessage.current = true
+    setShowJump(true)
+    root.scrollTop += element.getBoundingClientRect().top - root.getBoundingClientRect().top - 24
+    if (messageFlash.current) {
+      clearTimeout(messageFlash.current.timer)
+      messageFlash.current.element.classList.remove('flash')
+    }
+    element.classList.remove('flash')
+    void element.offsetWidth
+    element.classList.add('flash')
+    messageFlash.current = { element, timer: setTimeout(() => {
+      element.classList.remove('flash')
+      messageFlash.current = null
+    }, 2000) }
+  }, [])
 
   // 新建任务可能实际使用专属目录；目录改变后不能沿用父项目的能力。
   useEffect(() => { if (task?.cwd) void loadModels(task.cwd) }, [task?.cwd, loadModels])
@@ -89,6 +126,7 @@ export function TaskView() {
   // 在这一帧绘制前定位，避免平滑滚动的中间事件再次关掉跟随。
   const followLatest = useCallback(() => {
     stick.current = true
+    readingMessage.current = false
     setShowJump(false)
     const el = scroller.current
     if (el) el.scrollTop = el.scrollHeight
@@ -239,8 +277,8 @@ export function TaskView() {
             onScroll={(e) => {
               const el = e.currentTarget
               const near = el.scrollHeight - el.scrollTop - el.clientHeight < 90
-              stick.current = near
-              setShowJump(!near)
+              stick.current = near && !readingMessage.current
+              setShowJump(!near || readingMessage.current)
             }}
           >
             <div className="column" ref={column}>
@@ -261,6 +299,7 @@ export function TaskView() {
               {task.source === 'terminal' && items.length > 0 && !running && <div className="hint-line">这是在终端中创建的会话 · 在下方继续对话会沿用同一份历史</div>}
             </div>
           </div>
+          {!loading && <MessageNavigator key={task.id} messages={userMessages} scroller={scroller} onNavigate={navigateMessage} />}
         </div>
         {showJump && (
           <button className="jump" data-tip="回到最新消息并跟随回复" onClick={followLatest}>
