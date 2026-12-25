@@ -26,6 +26,7 @@ import { isPermissionMode, normalizePermissionMode } from '@shared/permissions'
 import { deriveTaskState, type TaskStateSnapshot } from '@shared/task-state'
 import { TaskTurns } from './taskTurns'
 import { validateDeliveryPaths } from '@shared/delivery-records'
+import { recordConversationMessage, deleteArchivedConversation } from './conversationArchive'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -753,6 +754,7 @@ function dispatchNext(rt: Runtime) {
     next.message.message.content = [reminder, ...(typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content)]
   }
   rt.input.push(next.message)
+  saveConversationEvent(rt, { ...next.message, session_id: rt.sessionId })
   if (rt.notes?.length && !next.compact) {
     upsertTaskMeta(rt.taskId, Object.assign({}, ...rt.notes.map((n) => n.patch ?? {})))
     rt.notes = undefined
@@ -1139,10 +1141,30 @@ async function startRuntime(taskId: string, cwd: string, resume: boolean, mode: 
   return rt
 }
 
+const archiveWarnings = new WeakSet<Runtime>()
+function saveConversationEvent(rt: Runtime, msg: any) {
+  if (rt.retired || runtimes.get(rt.taskId) !== rt || msg.parent_tool_use_id || msg.parent_agent_id) return
+  // 仅保存完整原文和压缩边界，不写流增量、计费结果或状态心跳。
+  if (msg.type !== 'user' && msg.type !== 'assistant' && !(msg.type === 'system' && msg.subtype === 'compact_boundary')) return
+  if (msg.type !== 'system' && (msg.isCompactSummary || msg.isMeta || msg.is_meta)) return
+  try { recordConversationMessage(rt.sessionId, { ...msg, session_id: msg.session_id || rt.sessionId }) }
+  catch (error) {
+    console.error('[history] 独立存档写入失败', rt.sessionId, error)
+    if (!archiveWarnings.has(rt)) {
+      archiveWarnings.add(rt)
+      emit('task:event', { taskId: rt.taskId, msg: { type: 'deskcode_history_warning', message: '本地聊天存档写入失败，任务仍会继续。请检查磁盘空间及目录权限；原有存档未被清空。' } })
+      oplog('system', 'history.archive.fail', { taskId: rt.taskId, detail: '本地聊天存档写入失败；原件已保留。' })
+    }
+  }
+}
+
 async function consume(rt: Runtime) {
   let failed: string | null = null
   try {
-    for await (const msg of rt.q) onMessage(rt, msg as any)
+    for await (const msg of rt.q) {
+      saveConversationEvent(rt, msg)
+      onMessage(rt, msg as any)
+    }
   } catch (e: any) {
     if (!rt.abort.signal.aborted) failed = String(e?.message ?? e)
   }
@@ -1768,6 +1790,7 @@ async function deleteUnlocked(taskId: string) {
     try { await sdk.deleteSession(part.id) } catch (e) {
       if (await findSession(part.id)) throw new Error('部分会话记录未能删除，已保留任务。')
     }
+    await deleteArchivedConversation(part.id)
   }
   deleteTaskMeta(taskId)
   resolveForTask(taskId, ['approval', 'question', 'done', 'error'])

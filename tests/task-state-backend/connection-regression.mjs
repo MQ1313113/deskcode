@@ -12,6 +12,7 @@ function replace(old, next) {
   assert.equal(source.split(old).length - 1, 1, 'Adapter must match exactly one original source block')
   source = source.replace(old, next)
 }
+replace("    './sessions': {", "    './conversationArchive': { recordConversationMessage() {}, deleteArchivedConversation: async () => {} },\n    './sessions': {")
 replace("      if (id === './connection-config') return load(join(repo, 'src/main/connection-config.ts'))", "      if (id === './taskTurns') return load(join(repo, 'src/main/taskTurns.ts'))\n      if (id === './connection-config') return load(join(repo, 'src/main/connection-config.ts'))")
 replace("    assert.equal(h.queries[0].inputs.length, 2)\n    assert.equal(h.runtime().queuedInputs, 2)", "    assert.equal(h.queries[0].inputs.length, 1, 'Supplementary input remains in local FIFO until first result')\n    assert.equal(h.runtime().queuedInputs, 2)")
 replace("" + `  await test('queued input after interrupt blocks refresh even when public state is idle', async (h) => {

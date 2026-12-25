@@ -946,9 +946,9 @@ export function Sidebar() {
           }
         >
           {delTasks.length > 1 ? (
-            <p>将永久删除选中的 {delTasks.length} 个任务的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl），终端里的 <code>claude --resume</code> 也将无法再恢复它们。此操作不可撤销。</p>
+            <p>将永久删除选中的 {delTasks.length} 个任务的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl）及 DeskCode 独立聊天存档，终端里的 <code>claude --resume</code> 也将无法再恢复它们。此操作不可撤销。</p>
           ) : (
-            <p>将永久删除「{delTasks[0].title}」的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl），终端里的 <code>claude --resume</code> 也将无法再恢复它。此操作不可撤销。</p>
+            <p>将永久删除「{delTasks[0].title}」的会话记录（<code>~/.claude/projects</code> 下对应的 .jsonl）及 DeskCode 独立聊天存档，终端里的 <code>claude --resume</code> 也将无法再恢复它。此操作不可撤销。</p>
           )}
           {delTasks.some((t) => t.state === 'running' || t.state === 'waiting') && <p className="muted">其中有正在运行的任务，删除时会先停止它。</p>}
         </Modal>

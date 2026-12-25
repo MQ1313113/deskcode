@@ -1,5 +1,6 @@
 import type { Query, SessionMessage } from '@anthropic-ai/claude-agent-sdk'
-import { expandCompactHistory } from './compactHistory'
+import { expandCompactHistory, historyWarning } from './compactHistory'
+import { archiveConversation, readArchivedConversation } from './conversationArchive'
 import type { TaskMeta } from '@shared/types'
 import type { ContextInfo, SessionPart } from '@shared/context'
 
@@ -19,15 +20,48 @@ export function sessionOwners(metas: Record<string, TaskMeta>): Map<string, stri
   return owners
 }
 
-/** 保留原有的按编号查找后备路径，以支持重命名项目、整理工作目录。 */
+/** 原始会话用于确认当前分支，本地存档独立保留展示原文；异常不再静默返回空数组。 */
 export async function readConversation(sdk: Sdk, sessionId: string, cwd?: string): Promise<SessionMessage[]> {
+  let archived: SessionMessage[] = []
+  const warnings: SessionMessage[] = []
+  try { archived = await readArchivedConversation(sessionId) }
+  catch (error) {
+    console.error('[history] 读取独立存档失败', sessionId, error)
+    warnings.push(historyWarning('独立聊天存档读取失败，已保留原文件；当前尝试从 Claude Code 原始会话恢复。'))
+  }
+  let rows: SessionMessage[] = []
+  let readError: unknown
+  let succeeded = false
   if (cwd) {
     try {
-      const rows = await sdk.getSessionMessages(sessionId, { dir: cwd, includeSystemMessages: true })
-      if (rows.length) return expandCompactHistory(sessionId, rows)
-    } catch { /* 继续在本机按编号查询 */ }
+      rows = await sdk.getSessionMessages(sessionId, { dir: cwd, includeSystemMessages: true })
+      succeeded = true
+    } catch (error) { readError = error }
   }
-  try { return await expandCompactHistory(sessionId, await sdk.getSessionMessages(sessionId, { includeSystemMessages: true })) } catch { return [] }
+  if (!rows.length) {
+    try {
+      rows = await sdk.getSessionMessages(sessionId, { includeSystemMessages: true })
+      succeeded = true
+    } catch (error) { readError = error }
+  }
+  if (!rows.length) {
+    if (archived.length) return [...archived, ...warnings, historyWarning('暂时无法从 Claude Code 读取会话，当前显示 DeskCode 本地存档；原始文件未被修改。')]
+    if (!succeeded || readError !== undefined || warnings.length) throw new Error('历史记录读取失败，原有记录未被清空。请重试，并检查本地会话目录及磁盘空间。', { cause: readError })
+    return []
+  }
+  const restored = await expandCompactHistory(sessionId, rows, cwd)
+  const notices = restored.filter((row: any) => row.type === 'deskcode_history_warning')
+  const complete = restored.filter((row: any) => row.type !== 'deskcode_history_warning')
+  try {
+    await archiveConversation(sessionId, complete)
+    const saved = await readArchivedConversation(sessionId)
+    return [...saved, ...warnings, ...notices]
+  } catch (error) {
+    console.error('[history] 合并或保存独立存档失败', sessionId, error)
+    // 分支不确定时宁可提示、保留原件，也不无锚点拼接或覆盖已有历史。
+    return [...(archived.length ? archived : complete), ...warnings, ...notices,
+      historyWarning(archived.length ? '原始会话与本地存档暂时无法安全合并，当前保留已有存档；请重试，两个原文件均未被覆盖。' : '聊天原文已读出，但独立存档保存失败；请检查磁盘空间和目录权限。')]
+  }
 }
 
 const names: Record<string, string> = {

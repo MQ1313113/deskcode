@@ -293,7 +293,8 @@ npm run release        # 一条龙：类型检查 → 打 mac 的 .dmg + .pkg + 
 
 | 内容 | 位置 |
 | --- | --- |
-| 对话历史 | 直接读取 Claude Code 自己的 `~/.claude/projects/…`（DeskCode 不复制、不另存） |
+| Claude Code 原始会话 | 默认 `~/.claude/projects/…`，设置了 `CLAUDE_CONFIG_DIR` 时随该目录；只读恢复，不改写原始日志 |
+| 独立聊天展示存档（0.3.22 起） | macOS：`~/Library/Application Support/DeskCode/data/conversations/`<br>Windows：`%APPDATA%\DeskCode\data\conversations\`；按会话编号保存，原文为本地明文，不参与模型上下文 |
 | 置顶/重命名/归档、任务所属的项目、站内信、操作记录、设置 | macOS：`~/Library/Application Support/DeskCode/data/`<br>Windows：`%APPDATA%\DeskCode\data\` |
 | 项目列表：新建 / 添加的项目、显示名称、置顶和顺序、移除记录、文件夹改名记录、上次的存放位置 | 同上目录里的 `projects.json`（项目文件本身就在你选的文件夹里） |
 | 每个任务单独的记忆（选「按任务」的任务） | 同上目录里的 `memory/tasks/<任务编号>/`；按项目的记忆仍在 Claude Code 自己的 `~/.claude/projects/…/memory/` |
@@ -303,6 +304,7 @@ npm run release        # 一条龙：类型检查 → 打 mac 的 .dmg + .pkg + 
 | 自定义 API Key | 用系统钥匙串/凭据管理器加密后保存（Electron safeStorage） |
 
 卸载应用不会删除 `~/.claude`。
+独立聊天存档不按时间、条数或大小自动清理；首次打开旧任务时归档可恢复原文，之后持续保存实际派发输入、完整助手消息和压缩边界。明确删除任务会同时删除其原始会话和独立存档。存档不是异地备份，不能保证源文件已删除、磁盘损坏或用户手动删除后的恢复；重要记录应另做备份。
 
 ---
 

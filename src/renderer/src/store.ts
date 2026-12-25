@@ -106,6 +106,7 @@ interface State {
   timelines: Record<string, TItem[]>
   followSendSeq: number
   loadingHistory: Record<string, boolean>
+  historyIssue: Record<string, { level: 'warn' | 'error'; message: string } | undefined>
   info: Record<string, TaskInfo>
   context: Record<string, ContextInfo | null | undefined>
   contextFull: Record<string, ContextInfo | null | undefined>
@@ -240,10 +241,37 @@ const removingNotifs = new Map<string, Promise<boolean>>()
 const respondingPerms = new Set<string>()
 const historyRequests = new Map<string, number>()
 const historyEvents = new Map<string, any[]>()
+// 本地 addUser 的临时 id 与历史 uuid 不同；只有已回放过的用户身份才参与缺失判断。
+const historyItemKeys = new Map<string, Set<string>>()
 const contextVersions = new Map<string, number>()
 let historySeq = 0
 let contextSeq = 0
 const taskStateOrder = new TaskStateOrder()
+
+function historyShape(items: TItem[], sessionId: string, known?: Set<string>) {
+  const keys = new Set<string>()
+  const users = new Set<string>()
+  const counts = new Map<string, number>()
+  const visit = (list: TItem[], session: string, parent = '') => {
+    for (const item of list) {
+      if (item.kind === 'session') session = item.sessionId
+      // 这些条目由本地状态生成，不能用随机 id 或条数判定持久化消息丢失。
+      // SDK getSessionMessages 通常也不返回 result 对应的 turn 统计。
+      if (item.kind === 'notice' || item.kind === 'risk' || item.kind === 'compact' || item.kind === 'turn') continue
+      const scope = JSON.stringify([session, parent, item.kind])
+      counts.set(scope, (counts.get(scope) ?? 0) + 1)
+      // 同一 SDK message 的流式占位与最终回复 id 不同，但 msgId 不变。
+      const identity = (item.kind === 'text' || item.kind === 'thinking') && item.msgId ? [item.msgId, /:(\d+)$/.exec(item.id)?.[1] ?? item.id] : item.id
+      const key = JSON.stringify([session, parent, item.kind, identity])
+      if (item.kind !== 'user' || !known || known.has(key)) keys.add(key)
+      if (item.kind === 'user') users.add(key)
+      if (item.kind === 'tool' && item.status !== 'running') keys.add(JSON.stringify([session, parent, 'tool-result', item.id]))
+      if (item.kind === 'tool' && item.children) visit(item.children, session, item.id)
+    }
+  }
+  visit(items, sessionId)
+  return { keys, counts, users }
+}
 
 export function taskOperationBlock(id: string): string | null {
   const s = useStore.getState()
@@ -329,6 +357,7 @@ export const useStore = create<State>((set, get) => ({
   timelines: {},
   followSendSeq: 0,
   loadingHistory: {},
+  historyIssue: {},
   info: {},
   context: {},
   contextFull: {},
@@ -400,7 +429,10 @@ export const useStore = create<State>((set, get) => ({
       historyEvents.get(taskId)?.push(msg)
       const b = builderFor(taskId)
       let changed = false
-      if (msg?.type === 'deskcode_error') {
+      if (msg?.type === 'deskcode_history_warning') {
+        b.addNotice('warn', typeof msg.message === 'string' && msg.message.trim() ? msg.message : '本地聊天存档不完整，请检查存储空间后重试')
+        changed = true
+      } else if (msg?.type === 'deskcode_error') {
         b.addNotice('error', `任务异常中断：${msg.error}`)
         changed = true
       } else changed = b.apply(msg)
@@ -703,27 +735,76 @@ export const useStore = create<State>((set, get) => ({
     const seq = ++historySeq
     historyRequests.set(id, seq)
     historyEvents.set(id, [])
-    set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true } }))
+    set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true }, historyIssue: { ...s.historyIssue, [id]: undefined } }))
     try {
       const msgs = await api.tasks.history(id)
       if (historyRequests.get(id) !== seq) return
+      if (!Array.isArray(msgs)) throw new Error('历史数据格式无效')
       const t = get().tasks.find((x) => x.id === id)
-      const b = new TimelineBuilder({ history: true, sessionId: t?.sessions?.find((p) => p.kind === 'original')?.id || t?.id || id })
+      const original = t?.sessions?.find((p) => p.kind === 'original')?.id || t?.id || id
+      let b = new TimelineBuilder({ history: true, sessionId: original })
       const seen = new Set<string>()
+      const warnings: string[] = []
+      let session = original
+      const eventKey = (m: any, fallback: string) => typeof m?.uuid === 'string' && m.uuid ? JSON.stringify([m.session_id || fallback, m.parent_tool_use_id || '', m.type, m.uuid]) : undefined
       for (const m of msgs) {
-        b.apply(m)
-        if (m?.uuid) seen.add(m.uuid)
+        if (m?.type === 'deskcode_history_warning') {
+          const message = typeof m.message === 'string' && m.message.trim() ? m.message : '历史记录只恢复了一部分，请重试加载'
+          warnings.push(message)
+          b.addNotice('warn', message)
+          continue
+        }
+        if (m?.type === 'desk_session') session = m.sessionId || session
+        if (m?.type === 'deskcode_error') b.addNotice('error', `任务异常中断：${m.error}`)
+        else b.apply(m)
+        const key = eventKey(m, session)
+        if (key) seen.add(key)
       }
       b.setHistoryMode(false)
       for (const m of historyEvents.get(id) ?? []) {
-        if (m?.uuid && seen.has(m.uuid)) continue
-        if (m?.type === 'deskcode_error') b.addNotice('error', `任务异常中断：${m.error}`)
+        const key = eventKey(m, t?.activeSessionId || id)
+        if (key && seen.has(key)) continue
+        if (m?.type === 'deskcode_history_warning') {
+          const message = typeof m.message === 'string' && m.message.trim() ? m.message : '本地聊天存档不完整，请检查存储空间后重试'
+          if (!b.items.some((item) => item.kind === 'notice' && item.level === 'warn' && item.text === message)) b.addNotice('warn', message)
+        } else if (m?.type === 'deskcode_error') b.addNotice('error', `任务异常中断：${m.error}`)
         else b.apply(m)
+        if (key) seen.add(key)
+      }
+      const current = builders.get(id)
+      const previous = current?.items ?? get().timelines[id] ?? []
+      // 首次读盘前 builderFor 可能只接收过活动分支的实时消息，不能当成原分支内容。
+      const previousOrigin = historyItemKeys.has(id) ? original : t?.activeSessionId || id
+      const before = historyShape(previous, previousOrigin, historyItemKeys.get(id) ?? new Set())
+      const after = historyShape(b.items, original)
+      const missing = [...before.keys].some((key) => !after.keys.has(key)) || [...before.counts].some(([key, count]) => (after.counts.get(key) ?? 0) < count)
+      if (missing) {
+        // 不把截断回包或另一分支的片段拼进旧记录。原 builder 已接收加载期间的实时事件，
+        // 保留其内部流式 / 工具索引，不能再次回放队列（会重复文本增量）。
+        b = current ?? new TimelineBuilder({ sessionId: t?.activeSessionId || id })
+        if (!current) b.items = previous
+        warnings.push('本次历史记录不完整或消息数量回退，已保留内存中的历史及加载期间收到的新消息；未合并无法确认的会话分支，请重试加载。')
+        for (const message of new Set(warnings)) {
+          if (!b.items.some((item) => item.kind === 'notice' && item.level === 'warn' && item.text === message)) b.addNotice('warn', message)
+        }
       }
       builders.set(id, b)
-      loaded.add(id)
+      if (warnings.length) loaded.delete(id)
+      else loaded.add(id)
+      if (!missing) historyItemKeys.set(id, after.users)
+      dirty.delete(id)
       // 同步发布，定位分隔线时不必等待批量刷新。
-      set((s) => ({ timelines: { ...s.timelines, [id]: b.items } }))
+      set((s) => ({ timelines: { ...s.timelines, [id]: b.items }, historyIssue: { ...s.historyIssue, [id]: warnings.length ? { level: 'warn', message: [...new Set(warnings)].join('\n') } : undefined } }))
+    } catch (error) {
+      if (historyRequests.get(id) !== seq) return
+      loaded.delete(id)
+      const current = builders.get(id)
+      // 读取失败不触碰现有构建器；把尚未批量刷新的实时内容也立即发布。
+      dirty.delete(id)
+      set((s) => ({
+        ...(current ? { timelines: { ...s.timelines, [id]: current.items } } : {}),
+        historyIssue: { ...s.historyIssue, [id]: { level: 'error', message: `历史记录加载失败：${errMsg(error)}。已有内容已保留，请重试加载。` } }
+      }))
     } finally {
       if (historyRequests.get(id) === seq) {
         historyEvents.delete(id)

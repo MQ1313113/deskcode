@@ -48,6 +48,8 @@ export function TaskView() {
   const task = useStore(selectActiveTask)
   const items = useStore((s) => (task ? (s.timelines[task.id] ?? EMPTY_ITEMS) : EMPTY_ITEMS))
   const loading = useStore((s) => (task ? !!s.loadingHistory[task.id] : false))
+  const historyIssue = useStore((s) => (task ? s.historyIssue[task.id] : undefined))
+  const reloadHistory = useStore((s) => s.reloadHistory)
   const rightOpen = useStore((s) => s.rightOpen)
   const toggleRight = useStore((s) => s.toggleRight)
   const git = useStore((s) => (task ? s.git[task.cwd] : null))
@@ -287,7 +289,13 @@ export function TaskView() {
                   <Spinner size={16} /> 正在载入历史记录…
                 </div>
               )}
-              {!loading && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
+              {historyIssue && (
+                <div className={cx('notice', historyIssue.level)} role="alert">
+                  <span>{historyIssue.message}</span>
+                  <button className="btn small" disabled={loading} onClick={() => void reloadHistory(task.id)}>重试加载历史</button>
+                </div>
+              )}
+              {!loading && !historyIssue && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
               <MdCtx.Provider value={mdContext}>
                 <TimelineList items={items} cwd={task.cwd} taskId={task.id} />
               </MdCtx.Provider>

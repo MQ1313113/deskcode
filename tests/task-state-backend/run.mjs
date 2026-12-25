@@ -53,6 +53,7 @@ function fixture() {
     verifyAppliedEffort: async () => { if (effortGate) await effortGate },
     buildContent: text => text, rememberAttached: (rt, files) => { for (const f of files) rt.attached.set(f.path, true) }, fileSummary: () => '',
     collectTurnOutputs: async () => {}, trackBackground() {}, contextUsage: async () => null, riskDetails: () => false,
+    saveConversationEvent() {}, // 存档落盘由 history-retention/integration.mjs 单独验收；这里不引入真实 IO。
     titleOf: () => '测试任务', summarizeToolInput: () => '', ATTACH_READ_TOOLS: {}, permTexts: () => ({ title: '确认', detail: '测试' }),
     isPermissionMode: mode => ['default', 'plan', 'acceptEdits', 'bypassPermissions'].includes(mode),
     bgRunningFor: () => false, bgEndForTask() {}, setTimeout(fn) { const t = { fn }; timers.add(t); return t }, clearTimeout(t) { timers.delete(t) },
