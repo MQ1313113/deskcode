@@ -185,6 +185,8 @@ function loadEngine(modules, overrides = {}) {
     buildAttachmentBlock: () => { throw new Error('本测试不使用附件') },
     getParts: modules.sessions.getParts, getTaskMeta: () => undefined,
     deleteArchivedConversation: modules.archive.deleteArchivedConversation,
+    // 派生缓存的真实删除/并发/任务隔离由 backend-disk 验证；此处继续验证原始多分支存档删除。
+    historyPages: { remove: async () => {} },
     retireRuntime: rt => { rt.retired = true; runtimes.delete(rt.taskId) },
     deleteTaskMeta() {}, loadSdk: async () => { throw new Error('未提供删除专用本地 SDK 夹具') },
     findSession: async () => undefined,

@@ -2,3 +2,8 @@
 .history-page-controls { display: flex; align-items: center; justify-content: center; min-height: 46px; padding: 8px 0; color: var(--text-3); }
 .history-page-controls .btn { max-width: 100%; }
 .history-page-gap { gap: 12px; flex-wrap: wrap; border-block: 1px dashed var(--border-strong); font-size: 12px; }
+.md-raw { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: inherit; }
+.render-budget-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; font: 12px/1.5 var(--font); color: var(--text-3); background: var(--bg-soft); }
+.diff-deferred details, .diff > details { padding: 8px 10px; }
+.diff-deferred summary, .diff > details > summary { cursor: pointer; color: var(--text-2); }
+.diff details .md-raw { max-height: 480px; overflow: auto; margin-top: 8px; font: 12px/1.5 var(--mono); }

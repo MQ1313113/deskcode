@@ -19,6 +19,11 @@ import { MessageNavigator, type NavigationReceipt, type UserMessage } from './Me
 
 type ReadingPosition = { id?: string; offset: number; top: number; follow: boolean; endId?: string }
 const readingPositions = new Map<string, ReadingPosition>()
+function rememberPosition(taskId: string, position: ReadingPosition) {
+  readingPositions.delete(taskId)
+  readingPositions.set(taskId, position)
+  while (readingPositions.size > 24) readingPositions.delete(readingPositions.keys().next().value!)
+}
 const readingTop = (root: HTMLElement) => root.getBoundingClientRect().top + (root.clientTop || 0)
 function readingOffset(root: HTMLElement, element: HTMLElement) {
   // getBoundingClientRect 含消息重挂载 fadeUp 的 translateY(6px)。用 offset 布局坐标，
@@ -131,6 +136,11 @@ export function TaskView() {
   const followSendSeq = useStore((s) => s.followSendSeq)
   const stick = useRef(true)
   const readingMessage = useRef(false)
+  const scrollMode = useRef<'following' | 'reading' | 'navigation'>('following')
+  const userScrollUntil = useRef(0)
+  const userDirection = useRef(0)
+  const programTop = useRef<number | null>(null)
+  const viewportAnchor = useRef<ReadingPosition | null>(null)
   const [showJump, setShowJump] = useState(false)
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState('')
@@ -139,7 +149,7 @@ export function TaskView() {
   const [windowState, setWindowState] = useState<{ taskId?: string; endId?: string }>({})
   const pendingAnchor = useRef<ReadingPosition | null>(null)
   const anchorWindow = useRef<{ first?: string; last?: string } | null>(null)
-  const endId = windowState.taskId === taskId ? windowState.endId : taskId ? readingPositions.get(taskId)?.endId : undefined
+  const endId = windowState.taskId === taskId ? windowState.endId : undefined
   const allUsers = useMemo(() => items.filter((item) => item.kind === 'user'), [items])
   const userMessages: UserMessage[] = useMemo(() => {
     const directory = paging?.users ?? []
@@ -190,6 +200,7 @@ export function TaskView() {
     anchorWindow.current = { first: visible.items[0]?.id, last: visible.items.at(-1)?.id }
     stick.current = false
     readingMessage.current = true
+    scrollMode.current = 'reading'
     setShowJump(true)
     if (visible.start > 0) {
       const next = Math.max(60, visible.end - 30)
@@ -216,6 +227,7 @@ export function TaskView() {
     pendingNavigation.current?.resolve(null)
     stick.current = false
     readingMessage.current = true
+    scrollMode.current = 'navigation'
     setShowJump(true)
     pendingAnchor.current = null
     return new Promise((resolve) => {
@@ -252,26 +264,33 @@ export function TaskView() {
   const followLatest = useCallback(() => {
     stick.current = true
     readingMessage.current = false
+    scrollMode.current = 'following'
+    userScrollUntil.current = 0
+    viewportAnchor.current = null
     setShowJump(false)
     setWindowState({ taskId, endId: undefined })
     pendingAnchor.current = null
     pendingNavigation.current?.resolve(null)
     pendingNavigation.current = null
     const el = scroller.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (el) { el.scrollTop = el.scrollHeight; programTop.current = el.scrollTop }
   }, [taskId])
   const previousSend = useRef(followSendSeq)
   useLayoutEffect(() => {
     const root = scroller.current
-    const saved = taskId ? readingPositions.get(taskId) : undefined
+    // 普通进入/切回始终从最新开始；只有显式 jump/sessionJump 可以打开历史。
     pendingAnchor.current = null
-    stick.current = saved?.follow ?? true
-    readingMessage.current = !!saved && !saved.follow
-    setShowJump(!stick.current)
-    setWindowState({ taskId, endId: saved?.endId })
+    anchorWindow.current = null
+    viewportAnchor.current = null
+    userScrollUntil.current = 0
+    stick.current = true
+    readingMessage.current = false
+    scrollMode.current = 'following'
+    setShowJump(false)
+    setWindowState({ taskId, endId: undefined })
     if (root) {
-      if (saved && !saved.follow) restoreAnchor(root, saved)
-      else root.scrollTop = root.scrollHeight
+      root.scrollTop = root.scrollHeight
+      programTop.current = root.scrollTop
     }
   }, [taskId])
   useLayoutEffect(() => {
@@ -286,11 +305,14 @@ export function TaskView() {
       // loading 状态改变时不抢回发起请求时的位置；滚轮仍可能继续移动。
       if (changed) {
         restoreAnchor(root, pendingAnchor.current)
-        if (taskId) readingPositions.set(taskId, { ...readingAnchor(root), follow: false, endId })
+        if (taskId) rememberPosition(taskId, { ...readingAnchor(root), follow: false, endId })
       }
       if (changed || (!paging?.loading && !loading)) { pendingAnchor.current = null; anchorWindow.current = null }
     }
     else if (stick.current) root.scrollTop = root.scrollHeight
+    else if (viewportAnchor.current) restoreAnchor(root, viewportAnchor.current)
+    programTop.current = root.scrollTop
+    if (!stick.current) viewportAnchor.current = readingAnchor(root)
   }, [visible.items, paging?.loading, loading, taskId, endId])
 
   // 图片加载、工具展开、多行输入框收起等也会改变高度。只在跟随时补齐，不打断上翻阅读。
@@ -300,6 +322,8 @@ export function TaskView() {
     if (!el || !content) return
     const observer = new ResizeObserver(() => {
       if (stick.current && el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) el.scrollTop = el.scrollHeight
+      else if (!stick.current && viewportAnchor.current && !pendingAnchor.current) restoreAnchor(el, viewportAnchor.current)
+      programTop.current = el.scrollTop
     })
     observer.observe(el)
     observer.observe(content, { box: 'border-box' })
@@ -333,9 +357,12 @@ export function TaskView() {
       }
       stick.current = false
       readingMessage.current = true
+      scrollMode.current = 'navigation'
       setShowJump(true)
       if (jump.kind === 'u') root.scrollTop += el.getBoundingClientRect().top - root.getBoundingClientRect().top - 24
       else el.scrollIntoView({ block: 'center' })
+      programTop.current = root.scrollTop
+      viewportAnchor.current = readingAnchor(root)
       flashMessage(el)
       setHighlight('dc-hit', collectRanges(el, tokensOf(jump.q), 200))
       setTimeout(() => clearHighlight('dc-hit'), 8000)
@@ -344,7 +371,7 @@ export function TaskView() {
         pendingNavigation.current = null
         navigation.resolve({ taskId: task.id, id: navigation.id, top: root.scrollTop })
       }
-      readingPositions.set(task.id, { ...readingAnchor(root), follow: false, endId: lastUser?.id })
+      rememberPosition(task.id, { ...readingAnchor(root), follow: false, endId: lastUser?.id })
       useStore.setState({ jump: null })
     }
     timer = setTimeout(run, 80)
@@ -360,6 +387,8 @@ export function TaskView() {
       const boundaries = [...root.querySelectorAll<HTMLElement>('[data-session-id]')]
       const el = sessionJump.sessionId ? boundaries.find((x) => x.dataset.sessionId === sessionJump.sessionId) : boundaries[boundaries.length - 1]
       stick.current = false
+      readingMessage.current = true
+      scrollMode.current = 'navigation'
       setShowJump(true)
       if (el) {
         el.scrollIntoView({ block: 'center' })
@@ -368,6 +397,8 @@ export function TaskView() {
         root.scrollTop = 0
         if (!sessionJump.sessionId) useStore.getState().toast('本任务尚无会话切换分隔线，已显示完整历史')
       }
+      programTop.current = root.scrollTop
+      viewportAnchor.current = readingAnchor(root)
       useStore.setState({ sessionJump: null })
     }, 80)
     return () => clearTimeout(timer)
@@ -444,15 +475,65 @@ export function TaskView() {
           <div
             className="scroller"
             ref={scroller}
+            onWheelCapture={(e) => {
+              if (!e.deltaY) return
+              userScrollUntil.current = performance.now() + 1200
+              userDirection.current = Math.sign(e.deltaY)
+              if (e.deltaY < 0) {
+                stick.current = false
+                readingMessage.current = false
+                scrollMode.current = 'reading'
+                viewportAnchor.current = readingAnchor(e.currentTarget)
+                setShowJump(true)
+              }
+            }}
+            onPointerDownCapture={(e) => {
+              const root = e.currentTarget
+              // 原生滚动条拖动；普通正文/工具点击不是滚动意图。
+              if (e.clientX >= root.getBoundingClientRect().right - 16) {
+                userScrollUntil.current = performance.now() + 60000
+                userDirection.current = 0
+                stick.current = false
+                readingMessage.current = false
+                scrollMode.current = 'reading'
+                viewportAnchor.current = readingAnchor(root)
+              }
+            }}
+            onPointerUpCapture={() => { userScrollUntil.current = Math.min(userScrollUntil.current, performance.now() + 1200) }}
+            onTouchMoveCapture={(e) => {
+              userScrollUntil.current = performance.now() + 1200
+              userDirection.current = 0
+              stick.current = false
+              readingMessage.current = false
+              scrollMode.current = 'reading'
+              viewportAnchor.current = readingAnchor(e.currentTarget)
+            }}
+            onKeyDownCapture={(e) => {
+              if ((e.target as HTMLElement).closest('input, textarea, [contenteditable="true"]') || !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) return
+              userScrollUntil.current = performance.now() + 1200
+              userDirection.current = ['ArrowUp', 'PageUp', 'Home'].includes(e.key) || (e.key === ' ' && e.shiftKey) ? -1 : 1
+              stick.current = false
+              readingMessage.current = false
+              scrollMode.current = 'reading'
+              viewportAnchor.current = readingAnchor(e.currentTarget)
+              setShowJump(true)
+            }}
             onScroll={(e) => {
               const el = e.currentTarget
-              const near = el.scrollHeight - el.scrollTop - el.clientHeight < 90
-              stick.current = near && !readingMessage.current
-              setShowJump(!near || readingMessage.current)
-              readingPositions.set(task.id, { ...readingAnchor(el), follow: stick.current, endId })
+              const near = el.scrollHeight - el.scrollTop - el.clientHeight < 3
+              const userMoved = performance.now() < userScrollUntil.current && (programTop.current === null || Math.abs(el.scrollTop - programTop.current) > 1)
+              if (userMoved) {
+                stick.current = near && userDirection.current >= 0 && scrollMode.current !== 'navigation'
+                readingMessage.current = false
+                scrollMode.current = stick.current ? 'following' : 'reading'
+                viewportAnchor.current = stick.current ? null : readingAnchor(el)
+                programTop.current = null
+              }
+              setShowJump(!stick.current || readingMessage.current)
+              rememberPosition(task.id, { ...readingAnchor(el), follow: stick.current, endId })
               // 只在旧窗口仍挂载时更新待恢复锚点；前插完成后的 scroll 不能重新捕获。
               if (pendingAnchor.current && anchorWindow.current?.first === visible.items[0]?.id && anchorWindow.current?.last === visible.items.at(-1)?.id) pendingAnchor.current = readingAnchor(el)
-              if (el.scrollTop < 160 && !stick.current && !pendingAnchor.current) void loadOlder()
+              if (userMoved && el.scrollTop < 160 && !stick.current && !pendingAnchor.current) void loadOlder()
             }}
           >
             <div className="column" ref={column}>

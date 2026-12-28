@@ -1,21 +1,38 @@
 import { randomUUID } from 'node:crypto'
 import { extractAttachments } from '@shared/attachments'
-import { HISTORY_CURSOR_EXPIRED, type HistoryPage, type HistoryRequest, type HistoryUser } from '@shared/history'
+import { HISTORY_CURSOR_EXPIRED, HISTORY_SOURCE_CHANGED, type HistoryPage, type HistoryRequest, type HistoryUser } from '@shared/history'
 
 type Loader = (taskId: string) => Promise<any[]>
 type Identity = (taskId: string) => string
-interface Group { start: number; end: number; bytes: number; turns: number; context?: any }
-interface Snapshot {
+export interface HistoryGroup { start: number; end: number; bytes: number; turns: number; context?: any }
+export interface HistorySnapshot {
   taskId: string
   identity: string
   key: string
   revision: string
-  rows: any[]
-  groups: Group[]
+  rows?: any[]
+  groups: HistoryGroup[]
   users: HistoryUser[]
   warnings: any[]
   bytes: number
   created: number
+  total: number
+  source?: string
+  userGroups?: Record<string, number>
+  targetGroups?: Record<string, number>
+  rowGroups?: Record<string, number>
+  disk?: { file: string; groups: { offset: number; length: number; checksum: string }[] }
+}
+export interface HistoryPageBackend {
+  /** 包含所有本地原始分支候选、存档及来源目录身份；每次最新页都检查，不靠 TTL。 */
+  source(taskId: string): Promise<string>
+  read(taskId: string, identity: string, source: string): Promise<HistorySnapshot | undefined>
+  write(snapshot: HistorySnapshot): Promise<HistorySnapshot>
+  rows(snapshot: HistorySnapshot, first: number, end: number): Promise<any[]>
+  measure?(row: any): Promise<number>
+  retained?(snapshot: HistorySnapshot): void
+  released?(snapshot: HistorySnapshot): void
+  remove?(taskId: string): Promise<void>
 }
 export interface HistoryPageLimits {
   turns?: number
@@ -27,9 +44,10 @@ export interface HistoryPageLimits {
 }
 const pause = () => new Promise<void>(resolve => setImmediate(resolve))
 const expired = () => Object.assign(new Error('历史分页快照已过期或会话已切换，请重新加载最新历史。'), { code: HISTORY_CURSOR_EXPIRED })
+const changed = () => Object.assign(new Error('历史来源仍在变化，未将旧缓存作为最新记录。请稍后重试。'), { code: HISTORY_SOURCE_CHANGED })
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
-// 与 TimelineBuilder.onUser 的展示过滤一致，但不解析/拷贝图片数据，也不建立 assistant/tool TItem。
+// 与 TimelineBuilder.onUser 的展示过滤一致，不解析图片正文、不建立 assistant/tool TItem。
 function userSummary(row: any, index: number, sessionId: string): HistoryUser | undefined {
   if (row?.type !== 'user' || row.parent_tool_use_id || row.parent_agent_id || row.isSidechain || row.isSideChain || row.is_sidechain ||
       row.isCompactSummary || row.is_compact_summary || row.isMeta || row.is_meta || row.isVisibleInTranscriptOnly) return
@@ -62,14 +80,12 @@ function userSummary(row: any, index: number, sessionId: string): HistoryUser | 
     sessionId: row.session_id || row.sessionId || sessionId
   }
 }
-
 function targetMatches(row: any, target: NonNullable<HistoryRequest['target']>): boolean {
   const id = target.id
   const blocks = Array.isArray(row.message?.content) ? row.message.content : []
   if (id) {
     if (row.uuid === id || (typeof row.uuid === 'string' && id.startsWith(row.uuid + ':'))) return true
-    if (blocks.some((block: any) => block?.id === id || block?.tool_use_id === id)) return true
-    return false // id 是明确身份；不能用同文 q 猜到另一个目标。
+    return blocks.some((block: any) => block?.id === id || block?.tool_use_id === id)
   }
   const q = target.q?.trim().toLocaleLowerCase()
   if (!q) return false
@@ -80,61 +96,84 @@ function targetMatches(row: any, target: NonNullable<HistoryRequest['target']>):
   for (const block of blocks) {
     if (block.type === 'text' && typeof block.text === 'string') values.push(block.text)
     if (block.type === 'thinking' && typeof block.thinking === 'string') values.push(block.thinking)
-    if (block.type === 'tool_use') {
-      for (const field of ['command', 'file_path', 'path', 'notebook_path', 'old_string', 'new_string']) {
-        if (typeof block.input?.[field] === 'string') values.push(block.input[field])
-      }
+    if (block.type === 'tool_use') for (const field of ['command', 'file_path', 'path', 'notebook_path', 'old_string', 'new_string']) {
+      if (typeof block.input?.[field] === 'string') values.push(block.input[field])
     }
   }
   if (typeof row.result === 'string') values.push(row.result)
   return values.some(value => value.toLocaleLowerCase().includes(q))
 }
 
-/** 完整恢复仅在缓存未命中/TTL/refresh 时运行；页请求不会把整份 rows 通过 IPC 返出。 */
+/** 无 backend 时保留完整内存兼容路径；生产路径派生磁盘索引命中后仅按完整工具组读取正文。 */
 export class HistoryPageService {
-  private snapshots = new Map<string, Snapshot>() // insertion order = LRU
+  private snapshots = new Map<string, HistorySnapshot>()
   private latest = new Map<string, string>()
-  private pending = new Map<string, Promise<Snapshot>>()
+  private pending = new Map<string, Promise<HistorySnapshot>>()
+  private deleted = new Set<string>()
   private readonly limits: Required<HistoryPageLimits>
-
-  constructor(private readonly loader: Loader, private readonly identity: Identity, limits: HistoryPageLimits = {}) {
-    this.limits = {
-      turns: 30, messages: 600, bytes: 2 * 1024 * 1024,
-      snapshots: 8, cacheBytes: 96 * 1024 * 1024, ttlMs: 5000, ...limits
-    }
+  constructor(private readonly loader: Loader, private readonly identity: Identity, limits: HistoryPageLimits = {}, private readonly backend?: HistoryPageBackend) {
+    this.limits = { turns: 30, messages: 600, bytes: 2 * 1024 * 1024, snapshots: 8, cacheBytes: 96 * 1024 * 1024, ttlMs: 5000, ...limits }
     for (const value of Object.values(this.limits)) if (!Number.isFinite(value) || value <= 0) throw new Error('无效的历史分页缓存限制')
   }
-
-  private touch(snapshot: Snapshot): Snapshot {
-    this.snapshots.delete(snapshot.revision)
-    this.snapshots.set(snapshot.revision, snapshot)
+  private active(taskId: string): void { if (this.deleted.has(taskId)) throw expired() }
+  /** 先撤销所有身份/游标，再等待旧 loader 收尾；调用方随后才能删除原始存档。 */
+  async remove(taskId: string): Promise<void> {
+    this.deleted.add(taskId)
+    for (const [revision, snapshot] of this.snapshots) if (snapshot.taskId === taskId) {
+      this.snapshots.delete(revision); this.latest.delete(snapshot.key)
+      this.backend?.released?.(snapshot)
+    }
+    const pending = [...this.pending].filter(([key]) => JSON.parse(key)[0] === taskId).map(([, work]) => work)
+    // backend 同步设删除屏障，使已进入 write 的任务也不能重新发布索引。
+    const removal = this.backend?.remove?.(taskId)
+    const results = await Promise.allSettled([...pending, ...(removal ? [removal] : [])])
+    if (removal && results[results.length - 1].status === 'rejected') throw (results[results.length - 1] as PromiseRejectedResult).reason
+  }
+  private touch(snapshot: HistorySnapshot): HistorySnapshot {
+    this.snapshots.delete(snapshot.revision); this.snapshots.set(snapshot.revision, snapshot)
     return snapshot
   }
-
-  private retain(snapshot: Snapshot): Snapshot {
-    this.snapshots.set(snapshot.revision, snapshot)
-    this.latest.set(snapshot.key, snapshot.revision)
+  private retain(snapshot: HistorySnapshot): HistorySnapshot {
+    this.backend?.retained?.(snapshot)
+    this.snapshots.set(snapshot.revision, snapshot); this.latest.set(snapshot.key, snapshot.revision)
     let bytes = 0
     for (const item of this.snapshots.values()) bytes += item.bytes
-    // 一份超大历史必须完整保留才能分页；字节上限对单快照是软限制，项数始终硬限制。
     while (this.snapshots.size > this.limits.snapshots || (bytes > this.limits.cacheBytes && this.snapshots.size > 1)) {
-      const first = this.snapshots.values().next().value as Snapshot
+      const first = this.snapshots.values().next().value as HistorySnapshot
       this.snapshots.delete(first.revision)
+      this.backend?.released?.(first)
       if (this.latest.get(first.key) === first.revision) this.latest.delete(first.key)
       bytes -= first.bytes
     }
     return snapshot
   }
-
-  private async build(taskId: string, identity: string, key: string): Promise<Snapshot> {
-    await pause() // IPC 启动不在同步栈中进行历史恢复。
-    const all = await this.loader(taskId)
+  private async build(taskId: string, identity: string, key: string, source?: string): Promise<HistorySnapshot> {
+    await pause()
+    this.active(taskId)
+    let all = await this.loader(taskId)
+    this.active(taskId)
+    // 首次恢复会创建/补全独立存档。只有再次恢复前后来源稳定，才能给派生页背书；
+    // 运行时追加或外部改分支持续发生时显式失败，不能标记稍旧 rows 为最新来源。
+    if (this.backend) {
+      let after = await this.backend.source(taskId)
+      if (after !== source) {
+        source = after
+        this.active(taskId)
+        all = await this.loader(taskId)
+        after = await this.backend.source(taskId)
+        if (after !== source) throw changed()
+      }
+    }
     if (!Array.isArray(all)) throw new Error('历史恢复未返回完整消息数组')
-    const rows: any[] = [], warnings: any[] = [], users: HistoryUser[] = [], groups: Group[] = []
+    this.active(taskId)
+    const rows: any[] = [], warnings: any[] = [], users: HistoryUser[] = [], groups: HistoryGroup[] = []
     const pendingTools = new Set<string>()
-    let context: any, group: Group | undefined, bytes = 0, sessionId = taskId
+    const userGroups: Record<string, number> = Object.create(null)
+    const targetGroups: Record<string, number> = Object.create(null)
+    const rowGroups: Record<string, number> = Object.create(null)
+    let context: any, group: HistoryGroup | undefined, bytes = 0, sessionId = taskId, deadline = Date.now() + 6
     for (let i = 0; i < all.length; i++) {
-      if (i % 64 === 0) await pause()
+      if (i % 64 === 0 || Date.now() >= deadline) { await pause(); this.active(taskId); deadline = Date.now() + 6 }
       const row = all[i]
       if (row?.type === 'deskcode_history_warning') { warnings.push(clone(row)); continue }
       const index = rows.length
@@ -142,102 +181,126 @@ export class HistoryPageService {
       const user = userSummary(row, index, sessionId)
       if (!group || row?.type === 'desk_session' || (user && group.turns > 0 && !pendingTools.size)) {
         if (group) group.end = index
-        group = { start: index, end: index, bytes: 0, turns: 0, context }
-        groups.push(group)
+        group = { start: index, end: index, bytes: 0, turns: 0, context }; groups.push(group)
       }
-      if (user) {
-        // 缺 UUID 的历史使用可复现的展示身份，分页回放与目录导航必须一致。
-        if (typeof row.uuid !== 'string') rows.push({ ...row, uuid: user.id })
-        else rows.push(row)
-        users.push(user)
-        group.turns++
-      } else rows.push(row)
-      // 实时排队输入可出现在上一轮工具完成之前；这两个用户轮次必须作为不可分组返回。
-      if (!row?.parent_tool_use_id && Array.isArray(row?.message?.content)) {
-        for (const block of row.message.content) {
-          if (row.type === 'assistant' && block?.type === 'tool_use' && typeof block.id === 'string') pendingTools.add(block.id)
-          if (row.type === 'user' && block?.type === 'tool_result') pendingTools.delete(block.tool_use_id)
-        }
+      rows.push(user && typeof row.uuid !== 'string' ? { ...row, uuid: user.id } : row)
+      if (user) { users.push(user); group.turns++; userGroups[user.id] = groups.length - 1 }
+      const indexTarget = (id: any) => { if (typeof id === 'string' && !Object.hasOwn(targetGroups, id)) targetGroups[id] = groups.length - 1 }
+      indexTarget(rows[rows.length - 1]?.uuid)
+      const rowId = rows[rows.length - 1]?.uuid
+      if (typeof rowId === 'string' && !Object.hasOwn(rowGroups, rowId)) rowGroups[rowId] = groups.length - 1
+      if (Array.isArray(row?.message?.content)) for (const block of row.message.content) { indexTarget(block?.id); indexTarget(block?.tool_use_id) }
+      if (!row?.parent_tool_use_id && Array.isArray(row?.message?.content)) for (const block of row.message.content) {
+        if (row.type === 'assistant' && block?.type === 'tool_use' && typeof block.id === 'string') pendingTools.add(block.id)
+        if (row.type === 'user' && block?.type === 'tool_result') pendingTools.delete(block.tool_use_id)
       }
-      if (row?.type === 'result') pendingTools.clear() // result 也会在回放器中结束/中断本轮工具。
-      const size = Buffer.byteLength(JSON.stringify(row), 'utf8')
-      group.bytes += size
-      bytes += size
-      group.end = rows.length
+      if (row?.type === 'result') pendingTools.clear()
+      const size = this.backend?.measure ? await this.backend.measure(row) : Buffer.byteLength(JSON.stringify(row), 'utf8')
+      group.bytes += size; bytes += size; group.end = rows.length
     }
     if (this.identity(taskId) !== identity) throw expired()
-    return this.retain({ taskId, identity, key, revision: randomUUID(), rows, groups, users, warnings, bytes, created: Date.now() })
+    if (this.backend && await this.backend.source(taskId) !== source) throw changed()
+    this.active(taskId)
+    let snapshot: HistorySnapshot = { taskId, identity, key, revision: randomUUID(), rows, groups, users, warnings, bytes, created: Date.now(), total: rows.length, source, userGroups, targetGroups, rowGroups }
+    if (this.backend && !warnings.length) {
+      try { snapshot = await this.backend.write(snapshot) }
+      catch (error) { console.error('[history] 派生分页索引写入失败，原存档不受影响', error) }
+      if (this.identity(taskId) !== identity) throw expired()
+      if (await this.backend.source(taskId) !== source) throw changed()
+    }
+    this.active(taskId)
+    return this.retain(snapshot)
   }
-
-  private async current(taskId: string, identity: string, refresh: boolean): Promise<Snapshot> {
+  private async current(taskId: string, identity: string, refresh: boolean): Promise<HistorySnapshot> {
     const key = JSON.stringify([taskId, identity])
-    // refresh 也合并正在恢复的请求；一次读取结果不可同时形成多个竞争 revision。
     const inflight = this.pending.get(key)
     if (inflight) return inflight
-    const revision = this.latest.get(key), found = revision ? this.snapshots.get(revision) : undefined
-    if (!refresh && found && Date.now() - found.created < this.limits.ttlMs) return this.touch(found)
-    const work = this.build(taskId, identity, key)
+    const work = (async () => {
+      const source = await this.backend?.source(taskId)
+      this.active(taskId)
+      const revision = this.latest.get(key), found = revision ? this.snapshots.get(revision) : undefined
+      if (!refresh && found && (this.backend ? found.source === source && !found.warnings.length : Date.now() - found.created < this.limits.ttlMs)) return this.touch(found)
+      if (!refresh && this.backend) {
+        try {
+          const disk = await this.backend.read(taskId, identity, source!)
+          this.active(taskId)
+          if (disk && !disk.warnings.length) return this.retain(disk)
+        } catch (error) { console.error('[history] 派生索引无效，将重新验证来源；保留失败文件', error) }
+      }
+      return this.build(taskId, identity, key, source)
+    })()
     this.pending.set(key, work)
     try { return await work } finally { if (this.pending.get(key) === work) this.pending.delete(key) }
   }
-
-  async load(taskId: string, request: HistoryRequest = {}): Promise<HistoryPage> {
+  private async readRows(snapshot: HistorySnapshot, first: number, end: number): Promise<any[]> {
+    if (!snapshot.rows) return this.backend!.rows(snapshot, first, end)
+    const start = snapshot.groups[first]?.start ?? 0, stop = end ? snapshot.groups[end - 1].end : 0
+    const rows: any[] = []
+    for (let i = start; i < stop; i++) { if ((i - start) % 64 === 0) await pause(); rows.push(clone(snapshot.rows[i])) }
+    return rows
+  }
+  async load(taskId: string, request: HistoryRequest = {}): Promise<HistoryPage> { return this.page(taskId, request, true) }
+  private async page(taskId: string, request: HistoryRequest, recover: boolean): Promise<HistoryPage> {
     if (typeof taskId !== 'string' || !taskId || !request || typeof request !== 'object' || Array.isArray(request)) throw new Error('无效的历史分页请求')
+    this.active(taskId)
     if ((request.before !== undefined && typeof request.before !== 'string') || (request.refresh !== undefined && typeof request.refresh !== 'boolean') ||
         (request.target !== undefined && (!request.target || typeof request.target !== 'object' || Array.isArray(request.target)))) throw new Error('无效的历史分页请求')
     if (request.before !== undefined && (request.refresh || request.target)) throw new Error('before 不能与 refresh/target 同时使用')
     if (request.target) for (const field of ['id', 'kind', 'q'] as const) if (request.target[field] !== undefined && typeof request.target[field] !== 'string') throw new Error('无效的历史定位请求')
     const identity = this.identity(taskId)
-    let snapshot: Snapshot, endGroup: number
+    let snapshot: HistorySnapshot, endGroup: number
     if (request.before !== undefined) {
       let cursor: any
       try { cursor = JSON.parse(Buffer.from(request.before, 'base64url').toString('utf8')) } catch { throw expired() }
       if (!Array.isArray(cursor) || cursor.length !== 2 || typeof cursor[0] !== 'string' || !Number.isInteger(cursor[1])) throw expired()
       const found = this.snapshots.get(cursor[0])
       if (!found || found.taskId !== taskId || found.identity !== identity || cursor[1] <= 0 || cursor[1] > found.groups.length) throw expired()
-      snapshot = this.touch(found)
-      endGroup = cursor[1]
-    } else {
-      snapshot = await this.current(taskId, identity, !!request.refresh)
-      endGroup = snapshot.groups.length
-    }
+      snapshot = this.touch(found); endGroup = cursor[1]
+    } else { snapshot = await this.current(taskId, identity, !!request.refresh); endGroup = snapshot.groups.length }
     let targetFound: boolean | undefined
     if (request.target) {
       targetFound = false
-      for (let i = 0; i < snapshot.rows.length; i++) {
-        if (i % 64 === 0) await pause()
-        if (!targetMatches(snapshot.rows[i], request.target)) continue
-        const at = snapshot.groups.findIndex(group => group.start <= i && i < group.end)
-        if (at >= 0) { endGroup = at + 1; targetFound = true }
-        break
+      // 消息/工具身份先走轻量索引；纯文本查询才渐进扫描正文。
+      const targets = snapshot.targetGroups ?? snapshot.userGroups ?? {}
+      let id = request.target.id, group: number | undefined
+      if (id && Object.hasOwn(targets, id)) group = targets[id]
+      while (id && group === undefined) {
+        const separator = id.lastIndexOf(':')
+        if (separator < 0) break
+        id = id.slice(0, separator)
+        if (Object.hasOwn(snapshot.rowGroups ?? {}, id)) group = snapshot.rowGroups![id]
+      }
+      if (group !== undefined) { endGroup = group + 1; targetFound = true }
+      else if (!request.target.id || !snapshot.targetGroups) for (let at = 0; at < snapshot.groups.length; at++) {
+        const rows = await this.readRows(snapshot, at, at + 1)
+        if (rows.some(row => targetMatches(row, request.target!))) { endGroup = at + 1; targetFound = true; break }
       }
     }
     let first = endGroup, turns = 0, count = 0, bytes = 0
     while (first > 0) {
       const group = snapshot.groups[first - 1], size = group.end - group.start
-      // 单个完整轮次即使超预算也保留，不截断 tool_use/tool_result 状态。
       if (first < endGroup && (turns + group.turns > this.limits.turns || count + size > this.limits.messages || bytes + group.bytes > this.limits.bytes)) break
       first--; turns += group.turns; count += size; bytes += group.bytes
     }
-    const start = snapshot.groups[first]?.start ?? 0
-    const end = endGroup ? snapshot.groups[endGroup - 1].end : 0
-    const messages: any[] = []
+    const start = snapshot.groups[first]?.start ?? 0, end = endGroup ? snapshot.groups[endGroup - 1].end : 0
+    let messages: any[]
+    try { messages = await this.readRows(snapshot, first, endGroup) }
+    catch (error) {
+      if (!recover || request.before !== undefined || !snapshot.disk) throw error
+      console.error('[history] 派生正文校验失败，将从原件重新恢复；保留失败文件', error)
+      this.snapshots.delete(snapshot.revision)
+      this.backend?.released?.(snapshot)
+      if (this.latest.get(snapshot.key) === snapshot.revision) this.latest.delete(snapshot.key)
+      return this.page(taskId, { ...request, refresh: true }, false)
+    }
     const context = snapshot.groups[first]?.context
-    if (context && snapshot.rows[start] !== context) messages.push(clone(context))
-    for (let i = start; i < end; i++) {
-      if ((i - start) % 64 === 0) await pause()
-      messages.push(clone(snapshot.rows[i]))
-    }
+    if (context && messages[0]?.type !== 'desk_session') messages.unshift(clone(context))
     const users: HistoryUser[] = []
-    for (let i = 0; i < snapshot.users.length; i++) {
-      if (i % 256 === 0) await pause()
-      users.push({ ...snapshot.users[i] })
-    }
+    for (let i = 0; i < snapshot.users.length; i++) { if (i % 256 === 0) await pause(); users.push({ ...snapshot.users[i] }) }
     if (this.identity(taskId) !== snapshot.identity) throw expired()
-    return {
-      messages, before: first ? Buffer.from(JSON.stringify([snapshot.revision, first])).toString('base64url') : null,
-      hasMore: first > 0, revision: snapshot.revision, users, warnings: snapshot.warnings.map(clone),
-      targetFound, start, end, total: snapshot.rows.length
-    }
+    if (request.before === undefined && this.backend && await this.backend.source(taskId) !== snapshot.source) throw changed()
+    this.active(taskId)
+    return { messages, before: first ? Buffer.from(JSON.stringify([snapshot.revision, first])).toString('base64url') : null,
+      hasMore: first > 0, revision: snapshot.revision, users, warnings: snapshot.warnings.map(clone), targetFound, start, end, total: snapshot.total }
   }
 }

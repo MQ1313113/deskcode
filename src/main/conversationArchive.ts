@@ -34,6 +34,34 @@ const cache = new Map<string, State>()
 const pendingArchives = new Set<Promise<any[]>>()
 const deleteEpochs = new Map<string, number>()
 const yieldArchive = () => new Promise<void>(resolve => setImmediate(resolve))
+interface ArchiveJSONCodec {
+  parse(text: string): Promise<any>
+  stringify(value: any): Promise<string>
+  canonical(value: any): Promise<string>
+}
+let jsonCodec: ArchiveJSONCodec | undefined
+/** 主进程注入 CPU worker；同步运行时落盘路径不变。 */
+export function configureArchiveJSON(codec: ArchiveJSONCodec): void { jsonCodec = codec }
+function heavy(value: any): boolean {
+  const queue = [value]
+  let count = 0
+  while (queue.length) {
+    const item = queue.pop()
+    if (typeof item === 'string' && item.length > 64 * 1024) return true
+    if (item && typeof item === 'object') {
+      if (Array.isArray(item) && item.length > 128) return true
+      if (++count > 128) return true
+      for (const key of Object.keys(item)) queue.push(item[key])
+    }
+  }
+  return false
+}
+const stringifyAsync = (value: any) => jsonCodec && heavy(value) ? jsonCodec.stringify(value) : Promise.resolve(JSON.stringify(value))
+const canonicalAsync = (value: any) => jsonCodec && heavy(value) ? jsonCodec.canonical(value) : Promise.resolve(canonical(value))
+async function copyAsync<T>(value: T): Promise<T> {
+  if (!jsonCodec || !heavy(value)) return copy(value)
+  return jsonCodec.parse(await jsonCodec.stringify(value))
+}
 function failure(code: Code, sid: string, message: string, cause?: unknown): ArchiveError {
   return Object.assign(new Error(`会话存档 ${sid}：${message}`), { code, sessionId: sid, cause })
 }
@@ -114,7 +142,7 @@ function eligible(row: any): boolean {
   // 内部压缩摘要和元数据不能冒充用户正文；真正的压缩边界仍需展示并可作为锚点。
   return boundary || !(row.isCompactSummary || row.is_compact_summary || row.isMeta || row.is_meta || row.isVisibleInTranscriptOnly)
 }
-function normalize(sid: string, raw: any): Row | null {
+function normalize(sid: string, raw: any, copied = false): Row | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.type !== 'string') {
     throw failure('ARCHIVE_INVALID_MESSAGE', sid, '消息必须是带 type 的对象')
   }
@@ -133,7 +161,7 @@ function normalize(sid: string, raw: any): Row | null {
     throw failure('ARCHIVE_INVALID_MESSAGE', sid, 'user/assistant 必须包含完整 message.content')
   }
   let row: Row
-  try { row = copy(raw) } catch (error) { throw failure('ARCHIVE_INVALID_MESSAGE', sid, '消息不能无损序列化为 JSON', error) }
+  try { row = copied ? raw : copy(raw) } catch (error) { throw failure('ARCHIVE_INVALID_MESSAGE', sid, '消息不能无损序列化为 JSON', error) }
   row.session_id = sid
   if (row.uuid) row.uuid = row.uuid.toLowerCase()
   return row
@@ -163,6 +191,29 @@ function compatible(sid: string, old: Row, incoming: Row): Row {
   }
   return merged
 }
+async function compatibleAsync(sid: string, old: Row, incoming: Row): Promise<Row> {
+  if (!jsonCodec || (!heavy(old) && !heavy(incoming))) return compatible(sid, old, incoming)
+  const compare = async (a: Row, b: Row, ignored: Set<string>) => {
+    for (const field of Object.keys(a)) {
+      if (!ignored.has(field) && a[field] !== undefined && b[field] !== undefined && await canonicalAsync(a[field]) !== await canonicalAsync(b[field])) {
+        throw failure('ARCHIVE_CONFLICT', sid, `同 UUID 消息载荷冲突：${old.uuid ?? '(无 UUID)'} / ${field}`)
+      }
+    }
+  }
+  await compare(old, incoming, new Set([...WRAPPERS, 'message']))
+  if (old.message != null && incoming.message != null) {
+    if (typeof old.message === 'object' && typeof incoming.message === 'object') await compare(old.message, incoming.message, new Set(['usage', 'stop_reason', 'stop_sequence']))
+    else if (await canonicalAsync(old.message) !== await canonicalAsync(incoming.message)) throw failure('ARCHIVE_CONFLICT', sid, `同 UUID 消息正文冲突：${old.uuid}`)
+  }
+  const merged = { ...incoming, ...old }
+  if (old.message && incoming.message && typeof old.message === 'object' && typeof incoming.message === 'object' && !Array.isArray(old.message) && !Array.isArray(incoming.message)) {
+    merged.message = { ...incoming.message, ...old.message }
+  }
+  return merged
+}
+async function keyAsync(row: Row): Promise<string> {
+  return typeof row.uuid === 'string' && UUID.test(row.uuid) ? 'uuid:' + row.uuid.toLowerCase() : 'value:' + await digestAsync(await canonicalAsync(row))
+}
 function normalizedRows(sid: string, raw: any[]): Row[] {
   if (!Array.isArray(raw)) throw failure('ARCHIVE_INVALID_MESSAGE', sid, '历史必须是消息数组')
   const rows: Row[] = [], index = new Map<string, number>()
@@ -180,11 +231,17 @@ async function normalizedRowsAsync(sid: string, raw: any[]): Promise<Row[]> {
   const rows: Row[] = [], index = new Map<string, number>()
   for (let i = 0; i < raw.length; i++) {
     if (i % 64 === 0) await yieldArchive()
-    const row = normalize(sid, raw[i])
+    if (raw[i] && typeof raw[i] === 'object' && !Array.isArray(raw[i]) && typeof raw[i].type === 'string' && !eligible(raw[i])) continue
+    let row: Row | null
+    try { row = normalize(sid, await copyAsync(raw[i]), true) }
+    catch (error) {
+      if (error && typeof error === 'object' && 'sessionId' in error) throw error
+      throw failure('ARCHIVE_INVALID_MESSAGE', sid, '消息不能无损序列化为 JSON', error)
+    }
     if (!row) continue
-    const id = key(row), at = index.get(id)
+    const id = await keyAsync(row), at = index.get(id)
     if (at === undefined) { index.set(id, rows.length); rows.push(row) }
-    else rows[at] = compatible(sid, rows[at], row)
+    else rows[at] = await compatibleAsync(sid, rows[at], row)
   }
   return rows
 }
@@ -192,7 +249,7 @@ async function sameRows(a: Row[], b: Row[]): Promise<boolean> {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
     if (i % 64 === 0) await yieldArchive()
-    if (canonical(a[i]) !== canonical(b[i])) return false
+    if (await canonicalAsync(a[i]) !== await canonicalAsync(b[i])) return false
   }
   return true
 }
@@ -200,7 +257,7 @@ async function copyRows(rows: Row[]): Promise<Row[]> {
   const result: Row[] = []
   for (let i = 0; i < rows.length; i++) {
     if (i % 64 === 0) await yieldArchive()
-    result.push(copy(rows[i]))
+    result.push(await copyAsync(rows[i]))
   }
   return result
 }
@@ -247,12 +304,12 @@ async function mergeAsync(sid: string, old: Row[], incoming: Row[]): Promise<Row
   const incomingIndex = new Map<string, number>()
   for (let i = 0; i < incoming.length; i++) {
     if (i % 64 === 0) await yieldArchive()
-    incomingIndex.set(key(incoming[i]), i)
+    incomingIndex.set(await keyAsync(incoming[i]), i)
   }
   const anchors: [number, number][] = []
   for (let i = 0; i < old.length; i++) {
     if (i % 64 === 0) await yieldArchive()
-    const id = key(old[i]), j = incomingIndex.get(id)
+    const id = await keyAsync(old[i]), j = incomingIndex.get(id)
     if (id.startsWith('uuid:') && j !== undefined) anchors.push([i, j])
   }
   if (!anchors.length) throw failure('ARCHIVE_CONFLICT', sid, '两段历史没有共同 UUID 锚点，拒绝拼接不同分支')
@@ -278,7 +335,7 @@ async function mergeAsync(sid: string, old: Row[], incoming: Row[]): Promise<Row
     const [i, j] = anchors[n]
     if (j < b) throw failure('ARCHIVE_CONFLICT', sid, '共同 UUID 顺序不一致，拒绝拼接不同分支')
     await gap(i, j)
-    output.push(compatible(sid, old[i], incoming[j]))
+    output.push(await compatibleAsync(sid, old[i], incoming[j]))
     a = i + 1; b = j + 1
   }
   await gap(old.length, incoming.length)
@@ -369,8 +426,8 @@ async function loadAsync(sid: string, file: string, cached = false, merging = fa
       const end = text.indexOf('\n', offset), line = text.slice(offset, end)
       offset = end + 1
       try {
-        const envelope = JSON.parse(line), data = envelope.data as Transaction
-        if (!data || envelope.checksum !== await digestAsync(JSON.stringify(data)) || data.version !== 1 || data.sessionId !== sid ||
+        const envelope = jsonCodec && line.length > 64 * 1024 ? await jsonCodec.parse(line) : JSON.parse(line), data = envelope.data as Transaction
+        if (!data || envelope.checksum !== await digestAsync(await stringifyAsync(data)) || data.version !== 1 || data.sessionId !== sid ||
             data.sequence !== i || data.previous !== (i ? checksum : null) || (data.kind !== 'checkpoint' && data.kind !== 'message') ||
             (!i && data.kind !== 'checkpoint')) throw new Error('事务校验或顺序无效')
         if (data.kind === 'checkpoint') {
@@ -382,14 +439,14 @@ async function loadAsync(sid: string, file: string, cached = false, merging = fa
           rowIndex = new Map<string, number>()
           for (let j = 0; j < rows.length; j++) {
             if (j % 64 === 0) await yieldArchive()
-            rowIndex.set(key(rows[j]), j)
+            rowIndex.set(await keyAsync(rows[j]), j)
           }
         } else {
-          const row = normalize(sid, data.message)
-          if (!row || canonical(row) !== canonical(data.message)) throw new Error('非完整消息事务')
-          const id = key(row), at = rowIndex.get(id)
+          const row = normalize(sid, await copyAsync(data.message), true)
+          if (!row || await canonicalAsync(row) !== await canonicalAsync(data.message)) throw new Error('非完整消息事务')
+          const id = await keyAsync(row), at = rowIndex.get(id)
           if (at === undefined) { rowIndex.set(id, rows.length); rows.push(row) }
-          else rows[at] = compatible(sid, rows[at], row)
+          else rows[at] = await compatibleAsync(sid, rows[at], row)
         }
         sequence = i; checksum = envelope.checksum
       } catch (error) {
@@ -419,12 +476,12 @@ function writeAll(fd: number, text: string): void {
     offset += written
   }
 }
-function persist(sid: string, file: string, previous: State | undefined, rows: Row[], message?: Row): void {
+function persist(sid: string, file: string, previous: State | undefined, rows: Row[], message?: Row, prepared?: { text: string; checksum: string }, preparedIndex?: Map<string, number>): void {
   const sequence = previous ? previous.sequence + 1 : 0
   const data: Transaction = { version: 1, sessionId: sid, sequence, previous: previous?.checksum ?? null, kind: message && previous ? 'message' : 'checkpoint' }
   if (data.kind === 'message') data.message = message
   else data.rows = rows
-  const encoded = frame(data)
+  const encoded = prepared ?? frame(data)
   let fd: number | undefined, temp: string | undefined
   try {
     if (previous) {
@@ -435,7 +492,7 @@ function persist(sid: string, file: string, previous: State | undefined, rows: R
       fs.fsyncSync(fd)
       const stat = fs.fstatSync(fd)
       fs.closeSync(fd); fd = undefined
-      const index = message ? previous.index : new Map(rows.map((row, index) => [key(row), index]))
+      const index = message ? previous.index : preparedIndex ?? new Map(rows.map((row, index) => [key(row), index]))
       if (message) { const id = key(message); index.set(id, index.get(id) ?? rows.length - 1) }
       cache.set(file, { rows, index, sequence, checksum: encoded.checksum, stat })
     } else {
@@ -482,24 +539,38 @@ export async function archiveConversation(sid: string, rows: any[]): Promise<any
   const operation = guardAsync(sid, async () => {
     const incoming = await normalizedRowsAsync(sid, rows)
     const file = await readLocation(sid)
-    const previous = await loadAsync(sid, file, true, true)
-    const old = previous?.rows.slice() ?? []
-    const prepared = await mergeAsync(sid, old, incoming)
-    const changed = !await sameRows(prepared, old)
-    // 以下最终检查、重新 merge、写入/fsync 之间不再 await。
-    // 读取及批量验证期间 runtime 可以追加；不能用稍旧快照覆盖新的主链消息。
-    const saved = guard(sid, () => {
-      if ((deleteEpochs.get(sid) ?? 0) !== epoch) return [] // 显式删除撤销在途导入，不重建原件。
-      const target = location(sid, incoming.length > 0)
-      const latest = load(sid, target, true)
-      const stable = (!previous && !latest) || (!!previous && !!latest && fingerprint(previous.stat, latest.stat))
-      const merged = stable ? prepared : merge(sid, latest?.rows ?? [], incoming)
-      const needsWrite = stable ? changed : !latest || canonical(merged) !== canonical(latest.rows)
-      if (merged.length && needsWrite) persist(sid, target, latest, merged)
-      return merged.slice()
-    })
-    // 返回已合并副本，调用方不必为获取结果第三次全文件验证。
-    return copyRows(saved)
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const previous = await loadAsync(sid, file, true, true)
+      const old = previous?.rows.slice() ?? []
+      const prepared = await mergeAsync(sid, old, incoming)
+      const changed = !await sameRows(prepared, old)
+      let encoded: { text: string; checksum: string } | undefined
+      const index = new Map<string, number>()
+      if (prepared.length && changed) {
+        for (let i = 0; i < prepared.length; i++) {
+          if (i % 64 === 0) await yieldArchive()
+          index.set(await keyAsync(prepared[i]), i)
+        }
+        const data: Transaction = { version: 1, sessionId: sid, sequence: previous ? previous.sequence + 1 : 0,
+          previous: previous?.checksum ?? null, kind: 'checkpoint', rows: prepared }
+        const body = await stringifyAsync(data), checksum = await digestAsync(body)
+        encoded = { text: '{"checksum":' + JSON.stringify(checksum) + ',"data":' + body + '}\n', checksum }
+      }
+      // 最终检查、写入/fsync 之间不 await。运行时追加导致重试异步验证，
+      // 不再退回同步解析/重合并巨型 checkpoint，也不覆盖其新主链消息。
+      const saved = guard(sid, () => {
+        if ((deleteEpochs.get(sid) ?? 0) !== epoch) return []
+        const target = location(sid, incoming.length > 0), stat = statOrMissing(target)
+        if (stat) regular(sid, stat)
+        const stable = (!previous && !stat) || (!!previous && !!stat && fingerprint(previous.stat, stat))
+        if (!stable) return undefined
+        if (prepared.length && changed) persist(sid, target, previous, prepared, undefined, encoded, index)
+        return prepared.slice()
+      })
+      if (saved) return copyRows(saved)
+      await yieldArchive()
+    }
+    throw failure('ARCHIVE_IO', sid, '历史合并期间来源持续变化，已保留原件，请稍后重试')
   })
   pendingArchives.add(operation)
   try { return await operation } finally { pendingArchives.delete(operation) }

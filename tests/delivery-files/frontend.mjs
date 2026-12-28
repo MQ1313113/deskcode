@@ -55,7 +55,8 @@ const files = await load('src/renderer/src/components/Files.tsx', {
   '../store': { useStore }, '../utils': utils, '../fileActions': { revealLabel: () => '在文件管理器中显示' }, './ui': {}
 })
 const timeline = await load('src/renderer/src/components/Timeline.tsx', {
-  '@shared/files': sharedFiles, './Markdown': {}, './ui': {}, './Files': files,
+  // 此套件验收交付而非视口：显式令工具可见，保留原工具正文/输出块断言。
+  '@shared/files': sharedFiles, './Markdown': { useNearViewport: () => ({ ref: { current: null }, near: true }), RenderBudget: { Provider: 'RenderBudget' } }, './ui': {}, './Files': files,
   './Services': {}, '../store': { useStore }, '../utils': utils,
   './SessionControls': {}, './ContextControl': {}, '../styles/task.css': {}
 })

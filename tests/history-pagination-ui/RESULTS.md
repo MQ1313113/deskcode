@@ -1,6 +1,20 @@
 # 历史分页真实 Electron UI 验收结果
 
-## 最新 0.3.23：13/13 通过
+## 最新 0.3.24：15/15 通过
+
+2026-12-28 在前后端源码统一冻结后，重新 `--build` 并运行真实 Electron。分页 **15/15**、导航 **14/14**、状态 **16/16**、历史保留 **6/6**、布局 **29/29**，各运行器退出码均为 0；所有套件的源码未变、生产 out 未变和临时配置清理完整性检查均为 true。该组共 80 个真实窗口场景，不包含后端磁盘和 worker 单测。
+
+本版分页证据：`artifacts/2026-12-28T09-37-33-140Z/`；其余为各目录下 `2026-12-28T09-38-29-970Z`（导航）、`2026-12-28T09-39-05-089Z`（状态）、`2026-12-28T09-39-30-898Z`（历史）、`2026-12-28T09-39-39-218Z`（布局）。外层完整日志分别为 `/tmp/dc0324-postfix-history-pagination-ui.log`、`/tmp/dc0324-postfix-message-navigation-ui.log`、`/tmp/dc0324-postfix-task-state-ui.log`、`/tmp/dc0324-postfix-history-retention-ui.log`、`/tmp/dc0324-postfix-task-panel-layout.log`。
+
+新增验收覆盖普通冷开与 A→B→A 默认到底、延迟图片解码持续跟随、用户仅上翻 30px 后图片和回复不抢位置、长代码及长修改前后原文逐字完整且不自动计算巨大 diff。全局搜索由真实 `Ctrl/Cmd+K` 键盘刺激打开，并按原跨页目标身份断言定位。旧上翻补页锚点、缓存、原文唯一性、IPC 请求数及 ≤3px 几何断言均保留；仅将切回恢复旧位置的产品策略更新为用户要求的默认到底。
+
+前端修改期间的首次旧策略失败、与并行后端编辑冲突而被完整性闸门中止的各轮证据，均保留于 `outputs/renderer-policy-2026-12-28/` 和各自 artifacts，不计作本轮最终通过。策略差异及原断言说明见 `RENDERER_POLICY_2026-12-28.md`。
+
+环境仍为 Linux arm64 的离线 Electron。它验证生产 renderer、CSS、store、preload 及可信原生输入，不证明 Mac/Windows 真机安装、真实 SDK 执行和任意规模磁盘性能。后端的真实磁盘分页、来源失效和 worker 证据另见 `tests/history-pagination/artifacts/backend-fast-path/`。
+
+后端边界修复后，全部离线回归合计 **374/374**（含原连接 47 项，不重复计包装器）；完整类型检查通过。独立最终复核关闭派生缓存删除及 cwd 链接改向两项问题，另有 3 项交叉探针通过。最终汇总为 `/tmp/dc0324-packaging/regression-results-final.json`，复核记录为 `/tmp/dc0324-review-final/REPORT.md`。修复前失败及随后适配日志保留，不计作最终失败。
+
+## 0.3.23 归档：13/13 通过
 
 2026-12-28 对父代理固定后的最新源码完成一轮真实独立构建和 Electron UI 复验，实际 **13 项通过、0 项失败，运行器退出码 0**。构建与测试装载均成功，无需适配或第二轮。suite、native、fixture 未修改，原 13 项断言、原生输入、离线保护保持原样，没有设置伪 ready。
 

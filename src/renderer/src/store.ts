@@ -288,6 +288,7 @@ const historyItemKeys = new Map<string, Set<string>>()
 const contextVersions = new Map<string, number>()
 let historySeq = 0
 let contextSeq = 0
+let openTaskSeq = 0
 const taskStateOrder = new TaskStateOrder()
 const pageJobs = new Map<string, { seq: number; promise: Promise<boolean> }>()
 const pageCache = new Map<string, Map<string, HistoryPage>>()
@@ -302,6 +303,15 @@ function pageEventKey(m: any, fallback: string): string | undefined {
 
 function itemIdentity(item: TItem) {
   return item.id // 完整消息只按 SDK uuid/块编号，不按正文或 msgId 合并不同消息。
+}
+
+// 列表回包会重新分配对象；未变化的任务保留引用，避免正文和全部侧栏跟着重渲染。
+function sameTaskValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length && keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && sameTaskValue(left[key], right[key]))
 }
 
 /** 提升页中权威完整状态，保留原对象（toolIndex 正指向它）、实时 children 与流式索引。 */
@@ -333,6 +343,8 @@ function mergeHistoryPage(previous: TItem[], incoming: TItem[], users: HistoryUs
   const ranks = new Map(users.map((u, i) => [JSON.stringify([u.sessionId, u.id]), i]))
   const seen = new Map<string, { item: TItem; order: number; index: number }>()
   const rows: { item: TItem; order: number; index: number }[] = []
+  const placeholders = new Set<string>()
+  const placeholderKey = (item: Extract<TItem, { kind: 'text' | 'thinking' }>, session: string) => JSON.stringify([session, item.kind, item.msgId, /:(\d+)$/.exec(item.id)?.[1]])
   const add = (list: TItem[], initial: string) => {
     let session = initial
     const firstUser = list.find((item) => item.kind === 'user')
@@ -354,7 +366,11 @@ function mergeHistoryPage(previous: TItem[], incoming: TItem[], users: HistoryUs
         continue
       }
       // 正在阅读的实时占位继续收 delta；页快照不能替换其流式状态。
-      if ((item.kind === 'text' || item.kind === 'thinking') && item.final && rows.some((row) => itemSessions.get(row.item) === session && row.item.kind === item.kind && 'msgId' in row.item && row.item.msgId === item.msgId && row.item.id.startsWith('s:') && /:(\d+)$/.exec(row.item.id)?.[1] === /:(\d+)$/.exec(item.id)?.[1])) continue
+      if (item.kind === 'text' || item.kind === 'thinking') {
+        const alias = placeholderKey(item, session)
+        if (item.final && placeholders.has(alias)) continue
+        if (item.id.startsWith('s:')) placeholders.add(alias)
+      }
       const row = { item, order, index: rows.length }
       seen.set(key, row)
       rows.push(row)
@@ -738,8 +754,9 @@ export const useStore = create<State>((set, get) => ({
       const context = { ...s.context }
       const contextFull = { ...s.contextFull }
       const historyPaging = { ...s.historyPaging }
+      const oldTasks = new Map(s.tasks.map(task => [task.id, task]))
       for (const t of tasks) {
-        const old = s.tasks.find((x) => x.id === t.id)
+        const old = oldTasks.get(t.id)
         if (old && (old.activeSessionId || old.id) !== (t.activeSessionId || t.id)) {
           loaded.delete(t.id)
           pageCache.delete(t.id)
@@ -754,7 +771,12 @@ export const useStore = create<State>((set, get) => ({
           contextVersions.set(t.id, ++contextSeq)
         }
       }
-      return { tasks: tasks.map((t) => ({ ...t, permissionMode: normalizePermissionMode(t.permissionMode) })), context, contextFull, historyPaging }
+      const shared = tasks.map(t => {
+        const normalized = { ...t, permissionMode: normalizePermissionMode(t.permissionMode) }
+        const old = oldTasks.get(t.id)
+        return old && sameTaskValue(old, normalized) ? old : normalized
+      })
+      return { tasks: shared.length === s.tasks.length && shared.every((task, index) => task === s.tasks[index]) ? s.tasks : shared, context, contextFull, historyPaging }
     })
   },
 
@@ -856,16 +878,22 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async openTask(id) {
+    const openSeq = ++openTaskSeq
     if (dirty.has(id)) flushTimelines()
     set((s) => ({ view: 'task', activeId: id, allFilesTask: s.activeId === id ? s.allFilesTask : null, findOpen: s.activeId === id ? s.findOpen : false, ...(s.preview && s.preview.taskId !== id ? { preview: null, previewFull: false } : {}) }))
     void api.ui.setActiveTask(id)
     const t = get().tasks.find((x) => x.id === id)
-    if (t?.cwd) void get().refreshGit(t.cwd)
-    if (t?.cwd) void get().loadModels(t.cwd)
-    void get().loadOutputs(id)
-    void get().loadContext(id)
     if (!loaded.has(id) && !get().loadingHistory[id] && !get().historyPaging[id]?.ready) await get().loadHistoryPage(id)
     if (t?.unread) patchTask(id, { unread: false })
+    // 最近正文先发布，再刷新附带信息；快速切过的任务不争用前台查询资源。
+    setTimeout(() => {
+      const current = get().tasks.find(task => task.id === id)
+      if (openTaskSeq !== openSeq || get().activeId !== id || get().view !== 'task' || !current || (current.activeSessionId || id) !== (t?.activeSessionId || id)) return
+      if (t?.cwd) void get().refreshGit(t.cwd)
+      if (t?.cwd) void get().loadModels(t.cwd)
+      void get().loadOutputs(id)
+      void get().loadContext(id)
+    }, 0)
   },
 
   async reloadHistory(id) {
@@ -1007,6 +1035,7 @@ export const useStore = create<State>((set, get) => ({
         const pendingTools = new Set<string>()
         let group = '', groupUsers = 0
         const userKeys = new Set(page.users.map((u) => JSON.stringify([u.sessionId, u.id])))
+        let sliceStart = performance.now()
         for (let i = 0; i < page.messages.length; i++) {
           const msg = page.messages[i]
           if (msg?.type === 'desk_session') { session = msg.sessionId || session; pendingTools.clear(); group = ''; groupUsers = 0 }
@@ -1027,10 +1056,11 @@ export const useStore = create<State>((set, get) => ({
           if (msg?.type === 'result') pendingTools.clear()
           if (key) keys.add(key)
           if (key && msg?.message?.id && builders.get(id)?.items.some((item) => (item.kind === 'text' || item.kind === 'thinking') && item.streaming && item.msgId === msg.message.id)) streamingKeys.add(key)
-          // 完整轮次内分批让出 CPU；让出后必须再检查请求和会话身份。
-          if ((i + 1) % 80 === 0 && i + 1 < page.messages.length) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 0))
+          // 按时间预算而不是只按条数让出；已切离的旧页降低优先级，不拖住新任务。
+          if (((i + 1) % 80 === 0 || performance.now() - sliceStart >= 6) && i + 1 < page.messages.length) {
+            await new Promise<void>((resolve) => setTimeout(resolve, get().activeId === id ? 0 : 16))
             if (!valid()) return false
+            sliceStart = performance.now()
           }
         }
         for (const warning of page.warnings) warnings.push(typeof warning === 'string' ? warning : typeof warning?.message === 'string' ? warning.message : '历史页只恢复了一部分，请重试加载')

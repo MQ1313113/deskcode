@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto'
+import { app } from 'electron'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { Options, PermissionUpdate, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
-import { buildSpawnEnv, findClaude, NONESSENTIAL_OFF, resolveClaudeConnection, trustedByClaudeCode } from './claude'
+import { buildSpawnEnv, findClaude, loadShellEnv, NONESSENTIAL_OFF, resolveClaudeConnection, trustedByClaudeCode } from './claude'
 import { oplog, summarizeToolInput } from './oplog'
 import type { SessionAction, SessionKind, SessionPart, ContextInfo } from '@shared/context'
 import { riskDetails } from '@shared/context'
-import { summarizeContext, getParts, sessionOwners, readConversation, sessionOf } from './sessions'
+import { summarizeContext, getParts, sessionOwners, readConversation, sessionOf, configureSessionReader } from './sessions'
 import { commitTaskSession, addOutputs, setDeliveryOutputs, allTaskMeta, getSettings, getTaskMeta, isTrustedByApp, deleteTaskMeta, myProjects, projectCreatedAt, projectNames, projectPrefs, touchProject, trustPath, upsertTaskMeta } from './store'
 import { carryProjectMemory, clearMemory, copyMemory, createTaskDir, listMemory, memoryZoneOf, projectMemoryDir, readMemoryFile, samePlace, taskMemoryDir } from './taskdir'
 import { closeStale, notify, resolveForTask } from './notify'
@@ -26,9 +27,21 @@ import { isPermissionMode, normalizePermissionMode } from '@shared/permissions'
 import { deriveTaskState, type TaskStateSnapshot } from '@shared/task-state'
 import { TaskTurns } from './taskTurns'
 import { validateDeliveryPaths } from '@shared/delivery-records'
-import { recordConversationMessage, deleteArchivedConversation } from './conversationArchive'
+import { recordConversationMessage, deleteArchivedConversation, configureArchiveJSON } from './conversationArchive'
 import { HistoryPageService } from './historyPages'
 import type { HistoryPage, HistoryRequest } from '@shared/history'
+import { HistoryDiskCache } from './historyDiskCache'
+import { historySourceFingerprint } from './historySources'
+import { parseHistoryJSON, stringifyHistoryJSON, canonicalHistoryJSON, readLocalSessionMessages, restoreHistoryInBackground } from './historyWork'
+import { configureHistoryParsing } from './compactHistory'
+
+configureArchiveJSON({ parse: parseHistoryJSON, stringify: stringifyHistoryJSON, canonical: canonicalHistoryJSON })
+configureSessionReader(async (sessionId, options) => readLocalSessionMessages(sessionId, options, await historyClaudeRoot()))
+configureHistoryParsing({ parse: parseHistoryJSON, restore: restoreHistoryInBackground })
+async function historyClaudeRoot(): Promise<string> {
+  try { return process.env.CLAUDE_CONFIG_DIR || (await loadShellEnv()).CLAUDE_CONFIG_DIR || join(homedir(), '.claude') }
+  catch { return process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude') }
+}
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -1787,6 +1800,7 @@ async function deleteUnlocked(taskId: string) {
   if (rt) {
     retireRuntime(rt, '任务已删除，未处理许可已取消。')
   }
+  await historyPages.remove(taskId)
   const sdk = await loadSdk()
   for (const part of getParts(taskId, getTaskMeta(taskId))) {
     try { await sdk.deleteSession(part.id) } catch (e) {
@@ -1941,9 +1955,13 @@ const historyPages = new HistoryPageService(loadHistory, taskId => {
     sessions: getParts(taskId, meta), activeSessionId: sessionOf(taskId, meta),
     cwd: meta?.cwd, pending: meta?.sessionPending, lastError: meta?.lastError
   })
-})
+}, {}, new HistoryDiskCache(() => join(app.getPath('userData'), 'data', 'history-pages-v1'), async taskId => {
+  const meta = getTaskMeta(taskId)
+  const base = await historyClaudeRoot()
+  return historySourceFingerprint(getParts(taskId, meta).map(part => part.id), app.getPath('userData'), base, meta?.cwd)
+}))
 
-/** 返回真正一页；旧 tasks:history 保持完整恢复兼容，不改变实时 builder。 */
+/** 已建索引仅从磁盘读取一页；旧 tasks:history 及首次迁移仍完整验证，不改变实时 builder。 */
 export function loadHistoryPage(taskId: string, request?: HistoryRequest): Promise<HistoryPage> {
   return historyPages.load(taskId, request)
 }

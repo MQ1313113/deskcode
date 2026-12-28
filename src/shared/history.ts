@@ -39,3 +39,6 @@ export interface HistoryPage {
 
 /** 缓存游标过期须显式重开初页，不能悄悄拼接新 revision。 */
 export const HISTORY_CURSOR_EXPIRED = 'HISTORY_CURSOR_EXPIRED'
+
+/** 最新页恢复/索引期间来源持续变化；拒绝将稍旧缓存标为最新，调用方可提示稍后重试。 */
+export const HISTORY_SOURCE_CHANGED = 'HISTORY_SOURCE_CHANGED'

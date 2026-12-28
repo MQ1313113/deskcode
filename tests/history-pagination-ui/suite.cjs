@@ -10,7 +10,7 @@ const ADAPTER_STATUS = 'final-source-reviewed'
 const CASE_NAMES = [
   '120轮首次仅载入近30轮，目录保留全历史轻量摘要',
   '真实原生上滚触发旧页，追加前后可见消息身份及偏移保持',
-  '原生切B再A保留已加载缓存、阅读位置且不重复首次请求',
+  '原生切B再A保留已加载缓存且默认到底，不重复首次请求',
   '原生点击我的消息未加载早期目标，实际请求目标页并精确定位',
   '原生全历史搜索命中旧消息，真实jump先加载目标页再定位',
   '运行中旧页挂起收到delta和完整event，完成后内容完整唯一',
@@ -20,6 +20,8 @@ const CASE_NAMES = [
   '刷新拒绝与原生重试保留旧原文并恢复更早内容',
   '部分恢复警告不吞原文，截断刷新保留内存并可重试',
   '刷新期间流式前中后与完整事件去重功能回归',
+  '冷开默认到底，延迟图片解码持续跟随；用户小幅上翻后不抢位',
+  '代码与diff重内容完整原文可达，屏外不集中格式化且长diff不自动计算',
   '离线安全、冻结preload与可信原生交互审计'
 ]
 const SCROLL = '.task-view .scroller', RETRY = '.task-view [role="alert"] button'
@@ -82,6 +84,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
     assert.ok(s.items.some(x => x.id === 'a-u-091')); assert.ok(!s.items.some(x => x.id === 'a-u-001'))
     assert.match(s.trigger, /120/); assert.equal(s.nodes.filter(x => x.id === 'a-u-001').length, 0)
     assert.equal(f.calls.filter(c => c.channel === 'tasks:history').length, 0, '分页初次不走全量兼容通道')
+    assert.ok(s.height - s.client - s.top <= 3, '冷开最近正文加载后默认在底部')
     await shot('01-initial-near-page')
     await seed({ a: { source: 'terminal' } }); const terminal = await snapshot('terminal-initial-near-page')
     assert.equal(terminal.items.filter(x => x.kind === 'user').length, 30); assert.equal(terminal.directory.length, 120)
@@ -100,8 +103,12 @@ async function runSuite(win, reports, { fixture: f, events }) {
     const before = await snapshot('cached-reading-a'), count = pageCalls('a').length
     await click(taskSelector('b')); await until(() => evaluate(() => window.__taskStateStore.getState().activeId === 'b' && !window.__taskStateStore.getState().loadingHistory.b), 'B完成')
     await click(taskSelector('a')); await settle(); const after = await snapshot('cached-reading-return-a')
-    assert.equal(pageCalls('a').length, count); assert.deepEqual(after.items, before.items); assert.ok(Math.abs(after.top - before.top) <= 3)
-    await shot('03-cached-a-reading-position')
+    assert.equal(pageCalls('a').length, count); assert.deepEqual(after.items, before.items)
+    // 产品策略已由“恢复历史阅读位置”明确改为“普通进入/切回默认最新”；
+    // before/after原证据继续写入state-snapshots，不削弱缓存、原文或IPC断言。
+    assert.ok(after.height - after.client - after.top <= 3, '普通A-B-A回到最新而非旧阅读位置')
+    assert.ok(after.top > before.top + 100, '确实离开之前的历史阅读位置')
+    await shot('03-cached-a-default-bottom')
   })
   await test(3, async () => {
     await seed(); const gate = f.holdPage('a', { target: true }), before = pageCalls('a').length
@@ -110,7 +117,8 @@ async function runSuite(win, reports, { fixture: f, events }) {
     assert.equal(pageCalls('a').length, before + 1); await finishOlder(gate); await targetVisible('a-u-005'); await shot('04-native-navigator-target-page')
   })
   await test(4, async () => {
-    await seed(); await evaluate(() => window.__taskStateStore.getState().openSearch())
+    await seed(); await n.key('k', [process.platform === 'darwin' ? 'meta' : 'control'])
+    await until(() => evaluate(() => !!document.querySelector('.sp-input input[aria-label="搜索任务、对话、命令和文件"]')), '真实Ctrl/Cmd+K打开全历史搜索')
     await n.text('.sp-input input[aria-label="搜索任务、对话、命令和文件"]', 'a-needle-006')
     await until(() => evaluate(() => document.querySelectorAll('.sp-row').length === 1), '真实搜索旧消息结果')
     const gate = f.holdPage('a', { target: true }); await click('.sp-row'); await until(() => gate.entered, '搜索选择经jump请求目标页')
@@ -227,6 +235,55 @@ async function runSuite(win, reports, { fixture: f, events }) {
     await shot('12-legacy-refresh-live-dedup')
   })
   await test(12, async () => {
+    await seed(); let before = await snapshot('delayed-layout-cold-open')
+    assert.ok(before.height - before.client - before.top <= 3)
+    await evaluate(() => {
+      const img = new Image(); img.alt = '离线延迟解码图片'; img.style.width = '300px'; img.style.maxWidth = '100%'
+      document.querySelector('.task-view .msg-user:last-of-type .bubble')?.append(img)
+      // :last-of-type受兄弟类型影响，按真实user集合取末条。
+      ;[...document.querySelectorAll('.task-view .msg-user .bubble')].at(-1).append(img)
+      window.__rendererDelayedImage = img
+      window.__rendererLoadImage = height => new Promise((resolve, reject) => {
+        img.onload = () => resolve(img.naturalHeight); img.onerror = reject
+        img.src = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="300" height="${height}"><rect width="300" height="${height}" fill="#42647a"/></svg>`)
+      })
+    })
+    assert.equal(await evaluate(() => window.__rendererLoadImage(1200)), 1200)
+    await until(async () => { const s = await observe(); return s.height > before.height + 1000 && s.height - s.client - s.top <= 3 }, '真实图片解码增高后仍持续跟随')
+    await shot('13-delayed-image-follows-bottom')
+    await wheel(SCROLL, 30)
+    before = await snapshot('small-user-scroll-before-late-layout')
+    assert.ok(before.height - before.client - before.top > 10, '小幅可信上翻已离开底部')
+    assert.equal(await evaluate(() => window.__rendererLoadImage(2200)), 2200)
+    f.emitEvent('a', assistant('late-layout-ai', '图片晚到后新增回复不得抢位置。'.repeat(80)))
+    await settle(); const after = await snapshot('small-user-scroll-after-late-layout')
+    assert.ok(Math.abs(after.top - before.top) <= 3, '上翻后的延迟图片和新增回复均不抢位')
+    assert.ok(after.height - after.client - after.top > 1000)
+    assert.ok(await evaluate(() => !!document.querySelector('.task-view .jump')))
+    await shot('13-small-user-scroll-no-steal')
+  })
+  await test(13, async () => {
+    const code = '```javascript\n' + 'const fullOriginal = "代码不得截断";\n'.repeat(1800) + '// 完整代码末尾标记\n```'
+    const rows = historyRows('a', 30)
+    for (const row of rows) if (row.type === 'assistant') row.message.content[0].text = '```js\n' + 'const screenBudget = 1;\n'.repeat(150) + '```'
+    rows.at(-1).message.content[0].text = code
+    const oldText = 'old_line 不得丢弃\n'.repeat(2400) + '旧内容末尾标记', newText = 'new_line 不得丢弃\n'.repeat(2400) + '新内容末尾标记'
+    rows.push({ type: 'assistant', uuid: 'heavy-edit-event', session_id: 'a', message: { id: 'heavy-edit-message', role: 'assistant', content: [{ type: 'tool_use', id: 'heavy-edit', name: 'Edit', input: { file_path: '/offline/heavy.txt', old_string: oldText, new_string: newText } }] } })
+    rows.push({ type: 'user', uuid: 'heavy-edit-result', session_id: 'a', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'heavy-edit', content: '修改完成' }] } })
+    await seed({ histories: { a: rows, b: historyRows('b', 2) } })
+    const modes = await evaluate(() => ({ raw: document.querySelectorAll('.msg-ai .md[data-render-mode="raw"]').length, formatted: document.querySelectorAll('.msg-ai .md[data-render-mode="formatted"]').length, spans: document.querySelectorAll('.msg-ai .hljs span').length, diffRows: document.querySelectorAll('[data-tid="heavy-edit"] .diff-row').length, toolText: document.querySelector('[data-tid="heavy-edit"]')?.textContent, originals: [...document.querySelectorAll('[data-tid="heavy-edit"] details pre')].map(e => e.textContent), code: [...document.querySelectorAll('.msg-ai .md-raw')].find(e => e.textContent.includes('完整代码末尾标记'))?.textContent }))
+    assert.ok(modes.raw >= 20, '多数屏外重回复仍为完整原文，不执行Markdown/高亮')
+    assert.ok(modes.formatted <= 10, '首屏完整格式化量受可见性与少数近轮限制')
+    assert.equal(modes.code, code); assert.equal(modes.diffRows, 0, '长diff不在首屏同步计算')
+    assert.deepEqual(modes.originals, [oldText, newText]); assert.match(modes.toolText, /差异按需计算/)
+    await click('[data-tid="heavy-edit"] details:last-child summary')
+    const original = await evaluate(() => document.querySelector('[data-tid="heavy-edit"] details:last-child pre')?.textContent)
+    assert.equal(original, newText, '原生点击可展开修改后完整原文')
+    metrics.push({ mode: 'heavy-code-diff', ...modes, code: code.length, originals: modes.originals.map(s => s.length), caveat: '只记录当前Linux离线UI，非用户设备性能承诺' })
+    fs.writeFileSync(path.join(reports, 'dom-metrics.json'), JSON.stringify(metrics, null, 2) + '\n')
+    await shot('14-heavy-code-diff-originals')
+  })
+  await test(14, async () => {
     assert.deepEqual(events.filter(e => e.kind === 'forbidden-operation'), []); assert.deepEqual(n.errors, [])
     assert.equal(await evaluate(() => Object.isFrozen(window.api)), true)
     assert.ok(n.inputs.some(i => i.type === 'wheel')); assert.ok(n.inputs.some(i => i.selector === RETRY)); assert.ok(n.inputs.some(i => /任务.*b/.test(i.selector)))

@@ -6,6 +6,9 @@ import type { ContextInfo, SessionPart } from '@shared/context'
 
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
 type Usage = Awaited<ReturnType<Query['getContextUsage']>>
+let localReader: Sdk['getSessionMessages'] | undefined
+/** 生产使用后台线程读取本地 SDK 日志；不改变 SDK 当前分支确认的语义。 */
+export function configureSessionReader(reader: Sdk['getSessionMessages']): void { localReader = reader }
 export const sessionOf = (taskId: string, meta?: TaskMeta) => meta?.activeSessionId || taskId
 export function getParts(taskId: string, meta?: TaskMeta): SessionPart[] {
   return meta?.sessions?.length ? meta.sessions : [{ id: taskId, kind: 'original', at: meta?.createdAt ?? 0 }]
@@ -32,15 +35,16 @@ export async function readConversation(sdk: Sdk, sessionId: string, cwd?: string
   let rows: SessionMessage[] = []
   let readError: unknown
   let succeeded = false
+  const getMessages = localReader ?? sdk.getSessionMessages
   if (cwd) {
     try {
-      rows = await sdk.getSessionMessages(sessionId, { dir: cwd, includeSystemMessages: true })
+      rows = await getMessages(sessionId, { dir: cwd, includeSystemMessages: true })
       succeeded = true
     } catch (error) { readError = error }
   }
   if (!rows.length) {
     try {
-      rows = await sdk.getSessionMessages(sessionId, { includeSystemMessages: true })
+      rows = await getMessages(sessionId, { includeSystemMessages: true })
       succeeded = true
     } catch (error) { readError = error }
   }

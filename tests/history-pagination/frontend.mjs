@@ -60,13 +60,13 @@ function create(initializer) {
 async function fixture(initial = [task(), task('b')]) {
   const handlers = new Map(), timers = new Map()
   let serial = 0
-  const f = { calls: [], fullCalls: [], next: page(), initial }
+  const f = { calls: [], fullCalls: [], ancillary: [], next: page(), initial }
   const api = {
     on: (name, callback) => handlers.set(name, callback),
     app: { info: async () => ({ platform: 'linux', home: '/offline' }) },
     settings: { get: async () => ({ setupDone: true, notifySound: false, defaultPermissionMode: 'default', defaultModel: '' }) },
     tasks: {
-      list: async () => structuredClone(f.initial), pending: async () => [], commands: async () => [], context: async () => null,
+      list: async () => structuredClone(f.initial), pending: async () => [], commands: async () => [], context: async (id) => { f.ancillary.push(['context', id]); return null },
       historyPage: (id, request) => { f.calls.push({ id, request: plain(request) }); return f.request ? f.request(id, request) : Promise.resolve(structuredClone(f.next)) },
       history: async (id) => { f.fullCalls.push(id); return f.history ? f.history(id) : structuredClone(page(1, 120).messages) },
       runDir: async () => '/offline', send: async () => ({ ok: true }),
@@ -76,7 +76,7 @@ async function fixture(initial = [task(), task('b')]) {
     update: { state: async () => null }, env: { check: async () => ({ ready: true }) },
     notify: { list: async () => [] }, services: { list: async () => ({ services: [], bg: [] }) },
     organize: { state: async () => null }, models: { list: async () => ({ models: [], source: 'fallback', updatedAt: 0 }) },
-    ui: { setActiveTask: async () => {} }, git: { info: async () => null }, files: { outputs: async () => [] }
+    ui: { setActiveTask: async () => {} }, git: { info: async (cwd) => { f.ancillary.push(['git', cwd]); return null } }, files: { outputs: async (id) => { f.ancillary.push(['outputs', id]); return [] } }
   }
   const module = { exports: {} }
   vm.runInNewContext(storeCode, {
@@ -85,7 +85,7 @@ async function fixture(initial = [task(), task('b')]) {
     fetch() { throw new Error('禁止网络') },
     document: { hidden: false, hasFocus: () => true, addEventListener() {}, documentElement: { dataset: {}, classList: { toggle() {} } } },
     window: { addEventListener() {} }, performance: { now: () => 0 }, crypto: { randomUUID: () => 'offline-id' },
-    setTimeout(callback, delay) { if (delay === 0) return setTimeout(callback, 0); const id = ++serial; timers.set(id, callback); return id }, clearTimeout(id) { timers.delete(id) }
+    setTimeout(callback, delay) { if (delay <= 16) return setTimeout(callback, delay); const id = ++serial; timers.set(id, callback); return id }, clearTimeout(id) { timers.delete(id) }
   }, { filename: 'actual-pagination-store.cjs', timeout: 3000 })
   f.store = module.exports.useStore; f.probe = module.exports.__pageTest; f.window = module.exports.historyWindow
   f.state = () => f.store.getState(); f.items = (id = 'a') => f.state().timelines[id] ?? []
@@ -241,9 +241,10 @@ test('showSessions 始终使用完整 reloadHistory 兼容入口', async () => {
   assert.equal(f.state().historyPaging.a.full, true); assert.equal(f.items().filter((x) => x.kind === 'user').length, 120)
 })
 
-test('TaskView 保留阅读缓存与锚点；followLatest 不订阅 loading 改变', async () => {
+test('TaskView 普通进入默认最新，阅读锚点仅供本次上翻；followLatest 不订阅 loading 改变', async () => {
   const source = await readFile(resolve(repo, 'src/renderer/src/components/TaskView.tsx'), 'utf8')
-  assert.match(source, /readingPositions\.set\(task\.id/); assert.match(source, /restoreAnchor\(root, saved\)/)
+  assert.match(source, /rememberPosition\(task\.id/); assert.doesNotMatch(source, /restoreAnchor\(root, saved\)/)
+  assert.match(source, /readingPositions\.size > 24/)
   assert.match(source, /pendingAnchor\.current/); assert.doesNotMatch(source, /useLayoutEffect\(followLatest,\s*\[[^\]]*loading/)
   assert.match(source, /return null \/\/ 给定身份/)
 })
@@ -449,6 +450,7 @@ function hookRuntime() {
       useEffect: (fn, deps) => effect(effects, fn, deps), useLayoutEffect: (fn, deps) => effect(layouts, fn, deps), useId: () => memo(() => 'runtime-nav', [])
     },
     globals: {
+      performance: { now: () => 100 },
       CSS: { escape: (id) => id }, ResizeObserver: class { observe() {} disconnect() {} },
       document: { activeElement: null, addEventListener() {}, removeEventListener() {} },
       setTimeout(fn, delay) { const id = ++serial; timers.set(id, { fn, delay }); return id }, clearTimeout: (id) => timers.delete(id),
@@ -519,6 +521,7 @@ test('真实TaskView等待旧页时滚轮继续飞行119.6875px，前插后最�
   const f = await fixture(); await f.load()
   const root = domRoot(), node = root.add('u91', 162, 240), view = viewRuntime(f.store, root)
   root.scrollTop = 100; const gate = deferred(); f.request = () => gate.promise
+  view.scroll.props.onWheelCapture({ currentTarget: root, deltaY: -450 })
   view.scroll.props.onScroll({ currentTarget: root }); await microtasks()
   assert.equal(f.calls.filter((call) => call.request.before).length, 1)
   view.view(); view.layout()
@@ -534,15 +537,16 @@ test('真实TaskView等待旧页时滚轮继续飞行119.6875px，前插后最�
   view.dispose()
 })
 
-test('6px容器border及padding基准一致，真实TaskView切B再A保留scrollTop≤3px而非累积6px', async () => {
+test('6px容器border及padding下，真实TaskView普通切B再A回到底部而非恢复历史阅读位置', async () => {
   const f = await fixture(); await f.load(); await f.load(page(61, 90), { before: 'before-91' })
   const root = domRoot(), node = root.add('u91', 4840, 160), view = viewRuntime(f.store, root)
-  root.scrollTop = 4787; view.scroll.props.onScroll({ currentTarget: root }); const before = root.scrollTop
+  root.scrollTop = 4787; view.scroll.props.onWheelCapture({ currentTarget: root, deltaY: -450 }); view.scroll.props.onScroll({ currentTarget: root }); const before = root.scrollTop
   f.store.setState({ activeId: 'b' }); root.clientTop = 0; root.rectTop = 106; view.view(); view.layout()
   f.store.setState({ activeId: 'a' }); root.clientTop = 6; root.rectTop = 100; node.transformY = 6; view.view(); view.layout()
-  assert.ok(Math.abs(root.scrollTop - before) <= 3, `${before}→${root.scrollTop}`)
-  node.transformY = 0 // fadeUp结束后的真实稳定坐标仍应与切换前一致。
-  assert.equal(node.getBoundingClientRect().top - root.getBoundingClientRect().top, 59)
+  assert.ok(root.scrollTop > before + 1000, `${before}→${root.scrollTop}`)
+  assert.equal(root.scrollTop, root.scrollHeight, 'VM不做浏览器钳制，真实UI另断言distance≤3px')
+  node.transformY = 0
+  assert.equal(walk(view.tree).some((x) => x.props?.className === 'jump'), false)
   view.dispose()
 })
 
@@ -550,6 +554,7 @@ test('真实onScroll旧页reject后不自动重发同before或清错；首次上
   const f = await fixture(); await f.load(); const root = domRoot(), view = viewRuntime(f.store, root)
   root.add('u91', 162, 240); root.scrollTop = 100
   f.request = async () => { throw new Error('旧页拒绝保持可见') }
+  view.scroll.props.onWheelCapture({ currentTarget: root, deltaY: -450 })
   view.scroll.props.onScroll({ currentTarget: root }); await microtasks(); view.view(); view.layout()
   assert.equal(f.calls.filter((call) => call.request.before).length, 1)
   for (let i = 0; i < 4; i++) { view.scroll.props.onScroll({ currentTarget: root }); await microtasks(); view.view(); view.layout() }
@@ -622,4 +627,41 @@ test('兼容完整reload后转分页refresh，仍保留原完整不可分工具�
   await f.load(page(32, 61, { users: directory(61), revision: 'refresh-after-full' }), { refresh: true })
   const w = f.window(f.items()); assert.equal(w.total, 61); assert.equal(w.items[0].id, 'u1'); assert.equal(w.items.filter((item) => item.kind === 'user').length, 61)
   assert.equal(w.items.find((item) => item.id === 'legacy-queued').status, 'done')
+})
+
+// 2026-12 新策略：首屏正文优先，普通返回到底；不削弱历史身份/完整性断言。
+test('refreshTasks无变化时数组和各任务引用稳定，仅变b时a引用不变', async () => {
+  const f = await fixture(), before = f.state().tasks
+  await f.state().refreshTasks()
+  assert.equal(f.state().tasks, before)
+  assert.equal(f.state().tasks[0], before[0]); assert.equal(f.state().tasks[1], before[1])
+  f.initial[1].title = '仅B更新'
+  await f.state().refreshTasks()
+  assert.notEqual(f.state().tasks, before); assert.equal(f.state().tasks[0], before[0])
+  assert.notEqual(f.state().tasks[1], before[1]); assert.equal(f.state().tasks[1].title, '仅B更新')
+})
+
+test('openTask近页挂起期间不提前查outputs/context/git，近页发布后下个事件循环才查', async () => {
+  const f = await fixture(), gate = deferred()
+  f.ancillary.length = 0; f.request = () => gate.promise
+  const opening = f.state().openTask('a'); await microtasks()
+  assert.equal(f.state().activeId, 'a'); assert.deepEqual(f.ancillary, [])
+  gate.resolve(page()); await opening
+  assert.ok(f.items().length > 0); assert.deepEqual(f.ancillary, [])
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(f.ancillary.some(x => x[0] === 'outputs' && x[1] === 'a'))
+  assert.ok(f.ancillary.some(x => x[0] === 'context' && x[1] === 'a'))
+  assert.ok(f.ancillary.some(x => x[0] === 'git'))
+})
+
+test('近页未完成就切离，旧任务附带查询不启动且后台页可正常完成', async () => {
+  const f = await fixture(), gate = deferred()
+  f.ancillary.length = 0; f.request = (id) => id === 'a' ? gate.promise : Promise.resolve(page(1, 2))
+  const a = f.state().openTask('a'); await microtasks()
+  await f.state().openTask('b'); await new Promise(resolve => setTimeout(resolve, 25))
+  const count = f.ancillary.length
+  gate.resolve(page()); await a; await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(f.state().activeId, 'b'); assert.ok(f.items('a').length > 0)
+  assert.equal(f.ancillary.length, count)
+  assert.ok(!f.ancillary.some(x => ['outputs', 'context'].includes(x[0]) && x[1] === 'a'))
 })

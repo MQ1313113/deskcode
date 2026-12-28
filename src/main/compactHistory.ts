@@ -11,8 +11,18 @@ const validSession = (id: string) => /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$
 export const historyWarning = (message: string): SessionMessage => ({ type: 'deskcode_history_warning', message } as unknown as SessionMessage)
 const isBoundary = (row: any) => row?.type === 'system' && row.subtype === 'compact_boundary'
 
+interface HistoryParsing {
+  parse(text: string): Promise<any>
+  restore(sessionId: string, rows: SessionMessage[], byId: Map<string, any>, code: string): Promise<SessionMessage[]>
+}
+let backgroundParsing: HistoryParsing | undefined
+export function configureHistoryParsing(parser: HistoryParsing): void { backgroundParsing = parser }
+
 /** 只沿 SDK 当前分支中实际存在的压缩边界追溯，不按磁盘顺序拼入撤回分支。 */
 export function restoreCompactRows(sid: string, rows: SessionMessage[], byId: Map<string, any>): SessionMessage[] {
+  // 自包含，生产环境将此同一函数交给 worker；不维护第二套分支恢复算法。
+  const isBoundary = (row: any) => row?.type === 'system' && row.subtype === 'compact_boundary'
+  const historyWarning = (message: string): SessionMessage => ({ type: 'deskcode_history_warning', message } as unknown as SessionMessage)
   const visible = rows.filter((m: any) => !m.isCompactSummary)
   const canonical = new Map(visible.map((m) => [m.uuid, m]))
   const emitted = new Set<string>()
@@ -133,14 +143,14 @@ export async function expandCompactHistory(sid: string, rows: SessionMessage[], 
           if (pendingInvalid) malformed = true
           pendingInvalid = false
           try {
-            const row = JSON.parse(line)
+            const row = backgroundParsing && line.length > 64 * 1024 ? await backgroundParsing.parse(line) : JSON.parse(line)
             if (row.sessionId === sid && row.uuid && !row.isSidechain && !row.teamName) byId.set(row.uuid, row)
           } catch { pendingInvalid = true }
         }
       } finally { lines.close(); input.destroy() }
       if (rows.length && !rows.some((row) => byId.has(row.uuid))) continue
       if (!rows.length) continue // 无 SDK 分支锚点，不从全目录猜测当前分支。
-      const result = restoreCompactRows(sid, rows, byId)
+      const result = backgroundParsing ? await backgroundParsing.restore(sid, rows, byId, restoreCompactRows.toString()) : restoreCompactRows(sid, rows, byId)
       if (malformed) result.push(historyWarning('原始历史中有无法解析的记录，当前展示可能不完整；原文件未被修改。'))
       return result
     }

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react'
 import type { TItem } from '@shared/timeline'
 import { resolveIn } from '@shared/files'
-import { DiffView, Markdown, diffStat } from './Markdown'
+import { DiffView, Markdown, RenderBudget, diffStat, useNearViewport } from './Markdown'
 import { Spinner } from './ui'
 import { AttachChips, FileChip, ImageCard, OutputsBlock, isIntercepted, segmentFiles, useStats } from './Files'
 import { findServiceIn } from './Services'
@@ -311,6 +311,7 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
   const intercepted = isIntercepted(t)
   const meta = intercepted ? { icon: <Eye size={14} />, verb: '在应用内预览' } : metaOf(t.name)
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
+  const { ref, near } = useNearViewport(userOpen === true)
   // 从历史搜索跳转过来时强制展开
   const forced = useStore((s) => (s.jump?.id === t.id ? s.jump.seq : 0))
   useEffect(() => {
@@ -320,10 +321,10 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
   const auto = (AUTO_OPEN.has(t.name) && t.status !== 'running') || status === 'error' || ((t.name === 'Task' || t.name === 'Agent') && t.status === 'running')
   const open = userOpen ?? auto
   const target = targetOf(t, cwd)
-  const stat = t.name === 'Edit' ? diffStat(t.input?.old_string ?? '', t.input?.new_string ?? '') : t.name === 'Write' ? diffStat('', t.input?.content ?? '') : t.name === 'MultiEdit' ? (t.input?.edits ?? []).reduce((a: any, e: any) => { const s = diffStat(e.old_string ?? '', e.new_string ?? ''); return { add: a.add + s.add, del: a.del + s.del } }, { add: 0, del: 0 }) : null
+  const stat = useMemo(() => !near ? null : t.name === 'Edit' ? diffStat(t.input?.old_string ?? '', t.input?.new_string ?? '') : t.name === 'Write' ? diffStat('', t.input?.content ?? '') : t.name === 'MultiEdit' ? (t.input?.edits ?? []).reduce((a: any, e: any) => { const s = diffStat(e.old_string ?? '', e.new_string ?? ''); return { add: a.add + s.add, del: a.del + s.del, deferred: a.deferred || s.deferred } }, { add: 0, del: 0 }) : null, [near, t.name, t.input])
   const dur = t.endTs ? fmtDuration(t.endTs - t.ts) : ''
   return (
-    <div className={cx('tool', status, open && 'open', intercepted && 'intercepted')} data-tid={t.id}>
+    <div ref={ref} className={cx('tool', status, open && 'open', intercepted && 'intercepted')} data-tid={t.id} data-render-mode={near ? 'visible' : 'deferred'}>
       <button className="tool-head" data-tip={open ? '收起工具调用详情' : '查看工具参数与执行结果'} aria-expanded={open} onClick={() => setUserOpen(!open)}>
         <ChevronRight size={13} className="tool-caret" />
         <span className="tool-icon">{meta.icon}</span>
@@ -335,12 +336,13 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
             <i className="d">-{stat.del}</i>
           </span>
         )}
+        {stat?.deferred && <span className="tool-dur">差异按需计算</span>}
         <span className="tool-dur">{dur}</span>
         <span className="tool-status">{status === 'running' ? <Spinner size={13} /> : status === 'error' ? <CircleX size={14} /> : <CircleCheck size={14} />}</span>
       </button>
       {open && (
         <div className="tool-body">
-          <Body t={t} cwd={cwd} />
+          {near ? <Body t={t} cwd={cwd} /> : <div className="render-budget-note">接近视口时展示完整工具内容</div>}
         </div>
       )}
     </div>
@@ -462,10 +464,15 @@ export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; c
     for (const s of segmentFiles(items, cwd, home, outputs)) m.set(s.end, s)
     return m
   }, [items, cwd, home, outputs, nested, taskId])
+  const eagerStart = useMemo(() => {
+    let turns = 0
+    for (let i = items.length - 1; i >= 0; i--) if (items[i].kind === 'user' && ++turns === 2) return i
+    return 0
+  }, [items])
   return (
     <div className={cx('timeline', nested && 'nested-tl')}>
       {items.flatMap((it, i) => {
-        const el = <Item key={it.id} it={it} cwd={cwd} taskId={taskId} />
+        const el = <RenderBudget.Provider key={it.id} value={i >= eagerStart}><Item it={it} cwd={cwd} taskId={taskId} /></RenderBudget.Provider>
         const seg = segs.get(i)
         return seg ? [el, <OutputsBlock key={`out-${seg.start}`} paths={seg.paths} taskId={taskId!} cwd={cwd!} />] : [el]
       })}
