@@ -28,13 +28,16 @@ async function runSuite(win, reports, { fixture: f, events }) {
       await window.__taskStateStore.getState().openTask('b')
       await window.__taskStateStore.getState().openTask('a')
     })
-    await until(() => evaluate(() => !!document.querySelector('.task-h') && !window.__taskStateStore.getState().loadingHistory.a), '真实 TaskView 与原始历史加载完成')
+    await until(() => evaluate(() => !!document.querySelector('.task-h') && window.__taskStateStore.getState().historyPaging.a?.ready && !window.__taskStateStore.getState().historyPaging.a.loading), '真实 TaskView 与单页历史加载完成')
+    // 原流式/底部钳制用例验收完整长历史几何，明确走全量读取而非单页覆盖。
+    if (stream) await evaluate(async () => { await window.__taskStateStore.getState().reloadHistory('a') })
     items = empty ? [] : navigationItems(f.cwd)
     if (!stream) await evaluate((a, b) => window.__taskStateStore.setState(s => ({ timelines: { ...s.timelines, a, b } })), items, [user('b:user:only', '只属于任务 B 的消息。'), reply('b:assistant', 'B 助手也不能混入。')])
     await click(TA); await move(TA); await settle()
     assert.equal(await evaluate(() => window.__taskStateStore.getState().trustPrompt), null, 'fixture 已预置信任')
     assert.equal(f.calls.filter(c => c.channel === 'tasks:send').length, 0)
     assert.equal(await evaluate(() => typeof window.api.tasks.history), 'function', '原始 preload API 存在')
+    assert.equal(await evaluate(() => typeof window.api.tasks.historyPage), 'function', '新增原始 preload historyPage API 存在，不依赖 fallback')
     f.calls = []
   }
   async function move(selector) {
@@ -59,6 +62,15 @@ async function runSuite(win, reports, { fixture: f, events }) {
   async function closed() { await until(async () => !await isOpen(), '我的消息面板关闭'); assert.equal(await evaluate(s => document.querySelector(s)?.getAttribute('aria-expanded'), TRIGGER), 'false') }
   async function open() { if (!await isOpen()) await click(TRIGGER); await opened() }
   async function pick(id) {
+    const mounted = () => evaluate(id => [...document.querySelectorAll('.message-nav-item')].some(e => e.dataset.messageId === id), id)
+    if (!await mounted()) {
+      // 新目录最多挂载 64 条；通过原生键盘滚动目录，不写 scrollTop 或伪造节点。
+      const before = (await state()).scroll.top
+      await key('End')
+      if (!await mounted()) await key('Home')
+      await until(mounted, '真实键盘使目标目录项挂载：' + id)
+      assert.ok(Math.abs((await state()).scroll.top - before) <= 2, '挂载目录条目不能滚动对话')
+    }
     const selector = await evaluate(id => {
       document.querySelectorAll('[data-message-nav-test-pick]').forEach(e => e.removeAttribute('data-message-nav-test-pick'))
       const el = [...document.querySelectorAll('.message-nav-item')].find(e => e.dataset.messageId === id)
@@ -73,7 +85,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
       const root = document.querySelector('.task-view .scroller'), wrap = document.querySelector('.task-main > .scroll-wrap')
       const rect = el => el?.getBoundingClientRect().toJSON()
       const el = id ? root?.querySelector('.msg-user[data-tid="' + CSS.escape(id) + '"]') : null
-      return { activeTask: window.__taskStateStore.getState().activeId, scroll: root && { top: root.scrollTop, height: root.scrollHeight, client: root.clientHeight, distance: root.scrollHeight - root.clientHeight - root.scrollTop }, scrollerRect: rect(root), wrapRect: rect(wrap), targetRect: rect(el), flashIds: [...document.querySelectorAll('.msg-user.flash')].map(e => e.dataset.tid), ids: [...document.querySelectorAll('.message-nav-item')].map(e => e.dataset.messageId), currentIds: [...document.querySelectorAll('.message-nav-item[aria-current="location"]')].map(e => e.dataset.messageId), activeMarks: document.querySelectorAll('.message-nav-mark.active').length, jump: !!document.querySelector('.task-view .jump'), followSendSeq: window.__taskStateStore.getState().followSendSeq }
+      return { activeTask: window.__taskStateStore.getState().activeId, scroll: root && { top: root.scrollTop, height: root.scrollHeight, client: root.clientHeight, distance: root.scrollHeight - root.clientHeight - root.scrollTop }, scrollerRect: rect(root), wrapRect: rect(wrap), targetRect: rect(el), flashIds: [...document.querySelectorAll('.msg-user.flash')].map(e => e.dataset.tid), directoryCount: Number(/（(\d+) 条）/.exec(document.querySelector('.message-nav-trigger')?.getAttribute('aria-label') || '')?.[1] || 0), ids: [...document.querySelectorAll('.message-nav-item')].map(e => e.dataset.messageId), currentIds: [...document.querySelectorAll('.message-nav-item[aria-current="location"]')].map(e => e.dataset.messageId), activeMarks: document.querySelectorAll('.message-nav-mark.active').length, jump: !!document.querySelector('.task-view .jump'), followSendSeq: window.__taskStateStore.getState().followSendSeq }
     }, id)
   }
   async function snap(tag, id) {
@@ -83,6 +95,8 @@ async function runSuite(win, reports, { fixture: f, events }) {
   }
   async function jumped(id) {
     await until(async () => (await state(id)).flashIds.includes(id), '准确 user 节点 flash：' + id)
+    await snap('jump-first-flash-' + id, id)
+    await until(async () => { const s = await state(id); return s.flashIds.length === 1 && s.flashIds[0] === id && s.currentIds.length === 1 && s.currentIds[0] === id && s.activeMarks === 1 && s.targetRect?.bottom > s.scrollerRect.top && s.targetRect.top < s.scrollerRect.bottom }, '真实异步 jumpTo 与 flash 生命周期完成、唯一当前 ID 和位置一致：' + id)
     await settle()
     const s = await snap('jump-immediate-' + id, id)
     assert.deepEqual(s.flashIds, [id], '不能高亮正文相同的另一条或助手')
@@ -98,7 +112,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
   }
   async function clampedStream(id) {
     await seed({ stream: true, clamp: true })
-    await until(async () => { const s = await state(); return s.ids.length === 72 && s.scroll.distance <= 3 }, '真实历史与两条末尾 user 已载入')
+    await until(async () => { const s = await state(); return s.directoryCount === 72 && s.scroll.distance <= 3 }, '真实全目录 72 条与两条末尾 user 已载入；DOM 目录按 64 条窗口化')
     f.emitState('a', 'running')
     emitStream({ type: 'message_start', message: { id } })
     emitStream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
@@ -244,7 +258,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
   })
   await test('真实 preload task:event 流式增量经过生产 builder/store，导航回溯期间不抢回底部', async () => {
     await seed({ stream: true })
-    await until(async () => { const s = await state(); return s.ids.length === 70 && s.scroll.distance <= 3 }, '70 对真实历史和底部跟随完成')
+    await until(async () => { const s = await state(); return s.directoryCount === 70 && s.scroll.distance <= 3 }, '70 对真实完整历史、全目录计数和底部跟随完成')
     await open(); await pick('history-user-8'); await jumped('history-user-8')
     const before = await snap('stream-before', 'history-user-8')
     assert.ok(before.scroll.distance > 1000 && before.jump)
@@ -339,7 +353,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
       await settle(); await open()
       const geometry = await evaluate(() => {
         const get = s => document.querySelector(s).getBoundingClientRect().toJSON()
-        const p = document.querySelector('.message-nav-panel'), summary = document.querySelector('.message-nav-item:last-child .message-nav-summary')
+        const p = document.querySelector('.message-nav-panel'), summary = document.querySelector('.message-nav-item:last-of-type .message-nav-summary')
         return { win: { w: innerWidth, h: innerHeight }, wrap: get('.task-main > .scroll-wrap'), nav: get('.message-navigator'), trigger: get('.message-nav-trigger'), popover: get('.message-nav-popover'), panel: get('.message-nav-panel'), scroller: get('.task-view .scroller'), column: get('.task-view .scroller .column'), panelOverflowX: p.scrollWidth - p.clientWidth, summary: { overflow: getComputedStyle(summary).overflow, whiteSpace: getComputedStyle(summary).whiteSpace, ellipsis: getComputedStyle(summary).textOverflow } }
       })
       snapshots.push({ tag: `layout-${width}-${rightOpen ? 'files' : 'chat'}`, geometry })

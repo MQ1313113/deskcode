@@ -33,6 +33,7 @@ import { normalizePermissionMode } from '@shared/permissions'
 import { STATUS_LABEL, projectKey, type BgTaskView, type ServiceView } from '@shared/services'
 import { beep, baseName } from './utils'
 import { TaskStateOrder } from './task-state'
+import type { HistoryPage, HistoryRequest, HistoryUser } from '@shared/history'
 
 export type View = 'new' | 'task' | 'inbox' | 'oplog'
 export type RightTab = 'services' | 'changes' | 'files' | 'plan' | 'activity'
@@ -66,6 +67,43 @@ export interface TaskInfo {
   model?: string
   commands: SlashCommandInfo[]
   tools?: string[]
+}
+
+export interface HistoryPaging {
+  ready: boolean
+  full: boolean
+  loading: boolean
+  revision: string
+  before: string | null
+  hasMore: boolean
+  start: number
+  users: HistoryUser[]
+  failed?: HistoryRequest
+}
+const EMPTY_PAGING: HistoryPaging = { ready: false, full: false, loading: false, revision: '', before: null, hasMore: false, start: Infinity, users: [] }
+
+/** 按完整用户轮次切窗；未渲染的已读轮次仍保存在 timelines 中。 */
+export function historyWindow(items: TItem[], endId?: string, limit = 60) {
+  const starts: number[] = []
+  for (let i = 0; i < items.length; i++) if (items[i].kind === 'user') starts.push(i)
+  let end = endId ? starts.findIndex((i) => items[i].id === endId) + 1 : starts.length
+  if (end <= 0) end = starts.length
+  // 工具尚未结束时插入的排队 user 与上一轮不可分；60 轮是软上限。
+  while (end < starts.length && itemGroups.get(items[starts[end]]) && itemGroups.get(items[starts[end]]) === itemGroups.get(items[starts[end - 1]])) end++
+  let start = Math.max(0, end - limit)
+  while (start > 0 && itemGroups.get(items[starts[start]]) && itemGroups.get(items[starts[start]]) === itemGroups.get(items[starts[start - 1]])) start--
+  // 实时工具也不能因窗口化被隐藏（实时 user 未必已写入历史组元数据）。
+  const activeTool = items.findIndex((item) => item.kind === 'tool' && item.status === 'running')
+  if (activeTool >= 0 && activeTool < (starts[start] ?? 0)) {
+    while (start > 0 && starts[start] > activeTool) start--
+  }
+  const from = start > 0 ? starts[start] : 0
+  const to = end < starts.length ? starts[end] : items.length
+  return { items: items.slice(from, to), start, end, total: starts.length, starts }
+}
+
+function hasHistoryTarget(items: TItem[], id: string): boolean {
+  return items.some((item) => item.id === id || ((item.kind === 'text' || item.kind === 'thinking') && item.msgId === id) || (item.kind === 'tool' && !!item.children && hasHistoryTarget(item.children, id)))
 }
 
 /** 新建项目对话框 */
@@ -107,6 +145,7 @@ interface State {
   followSendSeq: number
   loadingHistory: Record<string, boolean>
   historyIssue: Record<string, { level: 'warn' | 'error'; message: string } | undefined>
+  historyPaging: Record<string, HistoryPaging | undefined>
   info: Record<string, TaskInfo>
   context: Record<string, ContextInfo | null | undefined>
   contextFull: Record<string, ContextInfo | null | undefined>
@@ -185,6 +224,9 @@ interface State {
   refreshGit(cwd: string): Promise<void>
   openTask(id: string): Promise<void>
   reloadHistory(id: string): Promise<void>
+  historyWindow: typeof historyWindow
+  loadHistoryPage(id: string, request?: HistoryRequest): Promise<boolean>
+  retryHistory(id: string): Promise<void>
   loadContext(id: string, full?: boolean): Promise<ContextInfo | null>
   compactTask(id: string, focus: string): Promise<boolean>
   requestRecovery(id: string, kind: 'fork' | 'fresh'): void
@@ -247,6 +289,83 @@ const contextVersions = new Map<string, number>()
 let historySeq = 0
 let contextSeq = 0
 const taskStateOrder = new TaskStateOrder()
+const pageJobs = new Map<string, { seq: number; promise: Promise<boolean> }>()
+const pageCache = new Map<string, Map<string, HistoryPage>>()
+const pageEventKeys = new Map<string, Set<string>>()
+const itemSessions = new WeakMap<TItem, string>()
+const itemGroups = new WeakMap<TItem, string>()
+
+function pageEventKey(m: any, fallback: string): string | undefined {
+  // stream_event 的多个增量可共享 uuid，绝不能用完整消息去重规则过滤。
+  return m?.type !== 'stream_event' && typeof m?.uuid === 'string' && m.uuid ? JSON.stringify([m.session_id || fallback, m.parent_tool_use_id || '', m.type, m.uuid]) : undefined
+}
+
+function itemIdentity(item: TItem) {
+  return item.id // 完整消息只按 SDK uuid/块编号，不按正文或 msgId 合并不同消息。
+}
+
+/** 提升页中权威完整状态，保留原对象（toolIndex 正指向它）、实时 children 与流式索引。 */
+function mergePageItem(old: TItem, incoming: TItem, session: string): TItem {
+  if (old.kind !== 'tool' || incoming.kind !== 'tool') return old
+  const children = old.children ? [...old.children] : []
+  for (const child of incoming.children ?? []) {
+    const match = children.find((item) => item.kind === child.kind && itemIdentity(item) === itemIdentity(child))
+    if (match) mergePageItem(match, child, session)
+    else { itemSessions.set(child, session); children.push(child) }
+  }
+  const input = old.input && incoming.input && typeof old.input === 'object' && typeof incoming.input === 'object'
+    ? { ...incoming.input, ...old.input, ...(incoming.status !== 'running' || old.status === 'running' ? incoming.input : {}) }
+    : old.input ?? incoming.input
+  const completed = old.status === 'running' && incoming.status !== 'running'
+  Object.assign(old, {
+    name: incoming.name || old.name, input,
+    ...(completed ? { status: incoming.status, result: incoming.result, resultData: incoming.resultData, endTs: incoming.endTs } : {}),
+    ...(incoming.status !== 'running' && old.result == null ? { result: incoming.result } : {}),
+    ...(incoming.status !== 'running' && old.resultData == null ? { resultData: incoming.resultData } : {}),
+    ...(incoming.status !== 'running' && old.endTs == null ? { endTs: incoming.endTs } : {}),
+    ...(children.length ? { children } : {})
+  })
+  return old
+}
+
+/** 只做单方向身份合并，不把部分页交给全快照缺失保护，也不重放实时队列。 */
+function mergeHistoryPage(previous: TItem[], incoming: TItem[], users: HistoryUser[], fallback: string, incomingSession: string) {
+  const ranks = new Map(users.map((u, i) => [JSON.stringify([u.sessionId, u.id]), i]))
+  const seen = new Map<string, { item: TItem; order: number; index: number }>()
+  const rows: { item: TItem; order: number; index: number }[] = []
+  const add = (list: TItem[], initial: string) => {
+    let session = initial
+    const firstUser = list.find((item) => item.kind === 'user')
+    let rank = firstUser ? (ranks.get(JSON.stringify([itemSessions.get(firstUser) ?? initial, firstUser.id])) ?? users.length) - 0.5 : users.length
+    let within = 0
+    for (const item of list) {
+      if (item.kind === 'session') session = item.sessionId
+      session = itemSessions.get(item) ?? session
+      itemSessions.set(item, session)
+      if (item.kind === 'user') { rank = ranks.get(JSON.stringify([session, item.id])) ?? users.length + rows.length; within = 0 }
+      const identity = itemIdentity(item)
+      const key = JSON.stringify([session, item.kind, identity])
+      const order = rank + (within++ / 1000000)
+      const old = seen.get(key)
+      if (old) {
+        old.order = Math.min(old.order, order)
+        mergePageItem(old.item, item, session)
+        if (itemGroups.has(item)) itemGroups.set(old.item, itemGroups.get(item)!)
+        continue
+      }
+      // 正在阅读的实时占位继续收 delta；页快照不能替换其流式状态。
+      if ((item.kind === 'text' || item.kind === 'thinking') && item.final && rows.some((row) => itemSessions.get(row.item) === session && row.item.kind === item.kind && 'msgId' in row.item && row.item.msgId === item.msgId && row.item.id.startsWith('s:') && /:(\d+)$/.exec(row.item.id)?.[1] === /:(\d+)$/.exec(item.id)?.[1])) continue
+      const row = { item, order, index: rows.length }
+      seen.set(key, row)
+      rows.push(row)
+    }
+  }
+  // 原条目优先，保留流式占位、工具 children、异常、临时用户消息及对象身份。
+  add(previous, fallback)
+  add(incoming, incomingSession)
+  rows.sort((a, b) => a.order - b.order || a.index - b.index)
+  return rows.map((row) => row.item)
+}
 
 function historyShape(items: TItem[], sessionId: string, known?: Set<string>) {
   const keys = new Set<string>()
@@ -255,6 +374,7 @@ function historyShape(items: TItem[], sessionId: string, known?: Set<string>) {
   const visit = (list: TItem[], session: string, parent = '') => {
     for (const item of list) {
       if (item.kind === 'session') session = item.sessionId
+      else session = itemSessions.get(item) ?? session
       // 这些条目由本地状态生成，不能用随机 id 或条数判定持久化消息丢失。
       // SDK getSessionMessages 通常也不返回 result 对应的 turn 统计。
       if (item.kind === 'notice' || item.kind === 'risk' || item.kind === 'compact' || item.kind === 'turn') continue
@@ -358,6 +478,7 @@ export const useStore = create<State>((set, get) => ({
   followSendSeq: 0,
   loadingHistory: {},
   historyIssue: {},
+  historyPaging: {},
   info: {},
   context: {},
   contextFull: {},
@@ -426,6 +547,8 @@ export const useStore = create<State>((set, get) => ({
 
     // ---- 事件接线 ----
     api.on('task:event', ({ taskId, msg }) => {
+      const eventKey = pageEventKey(msg, get().tasks.find((t) => t.id === taskId)?.activeSessionId || taskId)
+      if (eventKey && pageEventKeys.get(taskId)?.has(eventKey)) return
       historyEvents.get(taskId)?.push(msg)
       const b = builderFor(taskId)
       let changed = false
@@ -436,6 +559,11 @@ export const useStore = create<State>((set, get) => ({
         b.addNotice('error', `任务异常中断：${msg.error}`)
         changed = true
       } else changed = b.apply(msg)
+      if (changed && eventKey) {
+        const keys = pageEventKeys.get(taskId) ?? new Set<string>()
+        keys.add(eventKey)
+        pageEventKeys.set(taskId, keys)
+      }
       if (changed) scheduleFlush(taskId, msg.type === 'stream_event' && msg.event?.type === 'content_block_delta')
       if (msg?.type === 'result' || msg?.type === 'deskcode_error' || msg?.error) flushTimelines()
       if (msg?.type === 'system' && msg.subtype === 'status' && msg.status === 'compacting') {
@@ -609,15 +737,24 @@ export const useStore = create<State>((set, get) => ({
       if (!tasks) return s
       const context = { ...s.context }
       const contextFull = { ...s.contextFull }
+      const historyPaging = { ...s.historyPaging }
       for (const t of tasks) {
         const old = s.tasks.find((x) => x.id === t.id)
+        if (old && (old.activeSessionId || old.id) !== (t.activeSessionId || t.id)) {
+          loaded.delete(t.id)
+          pageCache.delete(t.id)
+          pageEventKeys.delete(t.id)
+          if (pageJobs.has(t.id)) { historyRequests.set(t.id, ++historySeq); pageJobs.delete(t.id) }
+          // recover 的完整 reload 与列表刷新并行：不能使完整恢复请求失效。
+          if (!historyPaging[t.id]?.full) historyPaging[t.id] = { ...EMPTY_PAGING }
+        }
         if (old && ((old.activeSessionId || old.id) !== (t.activeSessionId || t.id) || old.model !== t.model)) {
           context[t.id] = undefined
           contextFull[t.id] = undefined
           contextVersions.set(t.id, ++contextSeq)
         }
       }
-      return { tasks: tasks.map((t) => ({ ...t, permissionMode: normalizePermissionMode(t.permissionMode) })), context, contextFull }
+      return { tasks: tasks.map((t) => ({ ...t, permissionMode: normalizePermissionMode(t.permissionMode) })), context, contextFull, historyPaging }
     })
   },
 
@@ -727,13 +864,17 @@ export const useStore = create<State>((set, get) => ({
     if (t?.cwd) void get().loadModels(t.cwd)
     void get().loadOutputs(id)
     void get().loadContext(id)
-    if (!loaded.has(id) && !get().loadingHistory[id]) await get().reloadHistory(id)
+    if (!loaded.has(id) && !get().loadingHistory[id] && !get().historyPaging[id]?.ready) await get().loadHistoryPage(id)
     if (t?.unread) patchTask(id, { unread: false })
   },
 
   async reloadHistory(id) {
     const seq = ++historySeq
     historyRequests.set(id, seq)
+    pageJobs.delete(id)
+    // 失败/截断回退会继续使用原 builder，其已应用的完整消息身份也必须保留。
+    pageCache.delete(id)
+    set((s) => ({ historyPaging: { ...s.historyPaging, [id]: { ...EMPTY_PAGING, full: true } } }))
     historyEvents.set(id, [])
     set((s) => ({ loadingHistory: { ...s.loadingHistory, [id]: true }, historyIssue: { ...s.historyIssue, [id]: undefined } }))
     try {
@@ -746,7 +887,9 @@ export const useStore = create<State>((set, get) => ({
       const seen = new Set<string>()
       const warnings: string[] = []
       let session = original
-      const eventKey = (m: any, fallback: string) => typeof m?.uuid === 'string' && m.uuid ? JSON.stringify([m.session_id || fallback, m.parent_tool_use_id || '', m.type, m.uuid]) : undefined
+      const pendingTools = new Set<string>()
+      let group = '', groupUsers = 0
+      const eventKey = pageEventKey
       for (const m of msgs) {
         if (m?.type === 'deskcode_history_warning') {
           const message = typeof m.message === 'string' && m.message.trim() ? m.message : '历史记录只恢复了一部分，请重试加载'
@@ -754,10 +897,21 @@ export const useStore = create<State>((set, get) => ({
           b.addNotice('warn', message)
           continue
         }
-        if (m?.type === 'desk_session') session = m.sessionId || session
+        if (m?.type === 'desk_session') { session = m.sessionId || session; pendingTools.clear(); group = ''; groupUsers = 0 }
+        else if (!m?.parent_tool_use_id && typeof m?.session_id === 'string') session = m.session_id
+        const key = eventKey(m, session)
+        if (key && seen.has(key)) continue
         if (m?.type === 'deskcode_error') b.addNotice('error', `任务异常中断：${m.error}`)
         else b.apply(m)
-        const key = eventKey(m, session)
+        const newUser = b.items.findLast((item) => item.kind === 'user' && !itemGroups.has(item))
+        if (!group || (newUser && groupUsers > 0 && !pendingTools.size)) { group = JSON.stringify([session, newUser?.id ?? `context:${seen.size}`]); groupUsers = 0 }
+        if (newUser) groupUsers++
+        for (const item of b.items) if (!itemSessions.has(item)) { itemSessions.set(item, item.kind === 'session' ? item.sessionId : session); itemGroups.set(item, group) }
+        if (!m?.parent_tool_use_id && Array.isArray(m?.message?.content)) for (const block of m.message.content) {
+          if (m.type === 'assistant' && block?.type === 'tool_use' && typeof block.id === 'string') pendingTools.add(block.id)
+          if (m.type === 'user' && block?.type === 'tool_result') pendingTools.delete(block.tool_use_id)
+        }
+        if (m?.type === 'result') pendingTools.clear()
         if (key) seen.add(key)
       }
       b.setHistoryMode(false)
@@ -791,7 +945,10 @@ export const useStore = create<State>((set, get) => ({
       builders.set(id, b)
       if (warnings.length) loaded.delete(id)
       else loaded.add(id)
-      if (!missing) historyItemKeys.set(id, after.users)
+      if (!missing) {
+        historyItemKeys.set(id, after.users)
+        pageEventKeys.set(id, seen)
+      }
       dirty.delete(id)
       // 同步发布，定位分隔线时不必等待批量刷新。
       set((s) => ({ timelines: { ...s.timelines, [id]: b.items }, historyIssue: { ...s.historyIssue, [id]: warnings.length ? { level: 'warn', message: [...new Set(warnings)].join('\n') } : undefined } }))
@@ -812,6 +969,137 @@ export const useStore = create<State>((set, get) => ({
       }
     }
   },
+
+  async loadHistoryPage(id, request = {}) {
+    // 老测试/旧宿主仅提供 history；完整读取仍保留原安全语义。
+    if (typeof api.tasks.historyPage !== 'function') { await get().reloadHistory(id); return loaded.has(id) }
+    const existingJob = pageJobs.get(id)
+    if (existingJob && !request.refresh && !request.target) return existingJob.promise
+    if (get().loadingHistory[id]) return false
+    const previous = get().historyPaging[id] ?? EMPTY_PAGING
+    if (request.before && previous.full) return false
+    if (request.target?.id && hasHistoryTarget(get().timelines[id] ?? [], request.target.id)) return true
+    const seq = ++historySeq
+    historyRequests.set(id, seq)
+    const sessionId = get().tasks.find((t) => t.id === id)?.activeSessionId || id
+    const valid = () => {
+      const task = get().tasks.find((t) => t.id === id)
+      return historyRequests.get(id) === seq && !!task && (task.activeSessionId || id) === sessionId
+    }
+    const cacheKey = JSON.stringify(request)
+    set((s) => ({ historyPaging: { ...s.historyPaging, [id]: { ...previous, full: false, loading: true } } }))
+    const promise = (async () => {
+      try {
+        const cache = pageCache.get(id)
+        const page = await ((!request.refresh && cache?.get(cacheKey)) || api.tasks.historyPage(id, request))
+        if (!valid()) return false
+        if (!page || !Array.isArray(page.messages) || !Array.isArray(page.users) || !Array.isArray(page.warnings) || typeof page.revision !== 'string' || typeof page.start !== 'number') throw new Error('历史分页数据格式无效')
+        if (request.before && previous.revision && page.revision !== previous.revision) throw new Error('HISTORY_CURSOR_EXPIRED：历史游标已过期，请刷新近页')
+        let pages = pageCache.get(id)
+        if (!pages || (previous.revision && previous.revision !== page.revision)) { pages = new Map(); pageCache.set(id, pages) }
+        const original = get().tasks.find((t) => t.id === id)?.sessions?.find((s) => s.kind === 'original')?.id || id
+        const firstSession = (page.messages[0]?.type === 'desk_session' ? page.messages[0].sessionId : undefined) || page.messages.find((m) => typeof m?.session_id === 'string')?.session_id || original
+        const pageBuilder = new TimelineBuilder({ history: true, sessionId: firstSession })
+        const keys = new Set<string>()
+        const streamingKeys = new Set<string>()
+        let session = firstSession
+        const warnings: string[] = []
+        const pendingTools = new Set<string>()
+        let group = '', groupUsers = 0
+        const userKeys = new Set(page.users.map((u) => JSON.stringify([u.sessionId, u.id])))
+        for (let i = 0; i < page.messages.length; i++) {
+          const msg = page.messages[i]
+          if (msg?.type === 'desk_session') { session = msg.sessionId || session; pendingTools.clear(); group = ''; groupUsers = 0 }
+          else if (!msg?.parent_tool_use_id && typeof msg?.session_id === 'string') session = msg.session_id
+          const key = pageEventKey(msg, session)
+          if (key && keys.has(key)) continue
+          const pageUser = msg?.type === 'user' && !msg.parent_tool_use_id && userKeys.has(JSON.stringify([session, msg.uuid]))
+          if (!group || (pageUser && groupUsers > 0 && !pendingTools.size)) { group = JSON.stringify([session, pageUser ? msg.uuid : `context:${page.start}:${i}`]); groupUsers = 0 }
+          if (pageUser) groupUsers++
+          if (msg?.type === 'deskcode_history_warning') warnings.push(typeof msg.message === 'string' ? msg.message : '历史页只恢复了一部分，请重试加载')
+          else if (msg?.type === 'deskcode_error') pageBuilder.addNotice('error', `任务异常中断：${msg.error}`)
+          else pageBuilder.apply(msg)
+          for (const item of pageBuilder.items) if (!itemSessions.has(item)) { itemSessions.set(item, item.kind === 'session' ? item.sessionId : session); itemGroups.set(item, group) }
+          if (!msg?.parent_tool_use_id && Array.isArray(msg?.message?.content)) for (const block of msg.message.content) {
+            if (msg.type === 'assistant' && block?.type === 'tool_use' && typeof block.id === 'string') pendingTools.add(block.id)
+            if (msg.type === 'user' && block?.type === 'tool_result') pendingTools.delete(block.tool_use_id)
+          }
+          if (msg?.type === 'result') pendingTools.clear()
+          if (key) keys.add(key)
+          if (key && msg?.message?.id && builders.get(id)?.items.some((item) => (item.kind === 'text' || item.kind === 'thinking') && item.streaming && item.msgId === msg.message.id)) streamingKeys.add(key)
+          // 完整轮次内分批让出 CPU；让出后必须再检查请求和会话身份。
+          if ((i + 1) % 80 === 0 && i + 1 < page.messages.length) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0))
+            if (!valid()) return false
+          }
+        }
+        for (const warning of page.warnings) warnings.push(typeof warning === 'string' ? warning : typeof warning?.message === 'string' ? warning.message : '历史页只恢复了一部分，请重试加载')
+        pageBuilder.setHistoryMode(false)
+        // 即使构建期间有新 delta 到达，原 builder 的索引和流式状态也不能被覆盖。
+        const current = builders.get(id)
+        const b = current ?? pageBuilder
+        if (current) {
+          // 只注册活动会话缺少的工具索引；不回放 stream_event/result/user，且不改 msgId/toolBlocks。
+          const register = (list: TItem[], parent?: string) => {
+            for (const item of list) {
+              if (item.kind !== 'tool') continue
+              if (!hasHistoryTarget(current.items, item.id)) current.apply({ type: 'assistant', session_id: sessionId, parent_tool_use_id: parent, message: { id: item.msgId, content: [{ type: 'tool_use', id: item.id, name: item.name, input: item.input }] } })
+              if (item.children) register(item.children, item.id)
+            }
+          }
+          for (const item of pageBuilder.items) if (itemSessions.get(item) === sessionId) register([item])
+        }
+        const oldItems = current?.items ?? get().timelines[id] ?? []
+        b.items = mergeHistoryPage(oldItems, pageBuilder.items, page.users, sessionId, firstSession)
+        builders.set(id, b)
+        const knownUsers = historyItemKeys.get(id) ?? new Set<string>()
+        for (const key of historyShape(pageBuilder.items, firstSession).users) knownUsers.add(key)
+        historyItemKeys.set(id, knownUsers)
+        if (!warnings.length) {
+          pages.set(cacheKey, page)
+          const allKeys = pageEventKeys.get(id) ?? new Set<string>()
+          for (const key of keys) if (!streamingKeys.has(key)) allKeys.add(key)
+          pageEventKeys.set(id, allKeys)
+        }
+        dirty.delete(id)
+        // target/refresh 可改变 revision，但不丢缓存中的已读条目；更旧游标只随最早页前移。
+        const latest = get().historyPaging[id] ?? previous
+        const earliest = !latest.ready || request.refresh || latest.revision !== page.revision || page.start <= latest.start
+        set((s) => ({
+          timelines: { ...s.timelines, [id]: b.items },
+          historyPaging: { ...s.historyPaging, [id]: { ...latest, ready: !warnings.length || latest.ready, full: false, loading: true, revision: page.revision, users: page.users, ...(earliest ? { start: page.start, before: page.before, hasMore: page.hasMore } : {}), failed: warnings.length ? request : undefined } },
+          historyIssue: { ...s.historyIssue, [id]: warnings.length ? { level: 'warn', message: [...new Set(warnings)].join('\n') } : undefined }
+        }))
+        return !warnings.length && page.targetFound !== false
+      } catch (error) {
+        if (!valid()) return false
+        const b = builders.get(id)
+        const message = errMsg(error)
+        const expired = (error as { code?: string })?.code === 'HISTORY_CURSOR_EXPIRED' || /HISTORY_CURSOR_EXPIRED|历史分页快照已过期|历史游标已过期/.test(message)
+        dirty.delete(id)
+        set((s) => ({
+          ...(b ? { timelines: { ...s.timelines, [id]: b.items } } : {}),
+          historyPaging: { ...s.historyPaging, [id]: { ...(s.historyPaging[id] ?? previous), failed: expired ? { refresh: true } : request } },
+          historyIssue: { ...s.historyIssue, [id]: { level: 'error', message: `历史页加载失败：${message}。已有内容已保留，请重试加载。` } }
+        }))
+        return false
+      } finally {
+        if (historyRequests.get(id) === seq) set((s) => ({ historyPaging: { ...s.historyPaging, [id]: { ...(s.historyPaging[id] ?? previous), loading: false } } }))
+        if (pageJobs.get(id)?.seq === seq) pageJobs.delete(id)
+      }
+    })()
+    pageJobs.set(id, { seq, promise })
+    return promise
+  },
+
+  async retryHistory(id) {
+    if (typeof api.tasks.historyPage !== 'function') return get().reloadHistory(id)
+    const failed = get().historyPaging[id]?.failed
+    const expired = get().historyIssue[id]?.message.includes('HISTORY_CURSOR_EXPIRED')
+    await get().loadHistoryPage(id, expired || !failed || get().historyPaging[id]?.full ? { refresh: true } : { ...failed, ...(failed.before ? {} : { refresh: true }) })
+  },
+
+  historyWindow,
 
   async loadContext(id, full = false) {
     const version = ++contextSeq
@@ -920,9 +1208,9 @@ export const useStore = create<State>((set, get) => ({
 
   async showSessions(id, sessionId) {
     try {
-      const alreadyLoaded = loaded.has(id)
       await get().openTask(id)
-      if (alreadyLoaded && !get().loadingHistory[id]) await get().reloadHistory(id)
+      // 分页 loaded 不等于完整历史；会话查看始终走完整兼容入口。
+      if (!get().loadingHistory[id]) await get().reloadHistory(id)
       if (get().activeId === id && get().view === 'task') set({ sessionJump: { taskId: id, sessionId, seq: ++jumpSeq } })
     } catch (error) {
       get().toast(`未能刷新历史会话：${errMsg(error)}`)
@@ -1251,11 +1539,18 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async jumpTo(t) {
+    const seq = ++jumpSeq
     set({ paletteOpen: false })
     if (!get().tasks.some((x) => x.id === t.taskId)) await get().refreshTasks()
     if (!get().tasks.some((x) => x.id === t.taskId)) return get().toast('这个会话已无法打开（可能已被删除）')
     await get().openTask(t.taskId)
-    set({ jump: { ...t, seq: ++jumpSeq } })
+    if (seq !== jumpSeq || get().activeId !== t.taskId || get().view !== 'task') return
+    if (t.kind !== 'task' && (!t.id || !hasHistoryTarget(get().timelines[t.taskId] ?? [], t.id))) {
+      const found = await get().loadHistoryPage(t.taskId, { target: { id: t.id, kind: t.kind, q: t.q } })
+      if (seq !== jumpSeq || get().activeId !== t.taskId || get().view !== 'task') return
+      if (!found) return get().toast('未能载入目标消息；已有历史已保留，请重试')
+    }
+    set({ jump: { ...t, seq } })
   },
 
   openSettings(section) {

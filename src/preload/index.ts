@@ -48,6 +48,7 @@ const api = {
     interrupt: (id: string) => invoke('tasks:interrupt', id),
     setMemory: (id: string, mode: string) => invoke('tasks:setMemory', id, mode),
     history: (id: string) => invoke('tasks:history', id),
+    historyPage: (id: string, request?: import('@shared/history').HistoryRequest) => invoke('tasks:historyPage', id, request),
     context: (id: string, full?: boolean) => invoke('tasks:context', id, full),
     compact: (id: string, focus: string) => invoke('tasks:compact', id, focus),
     recover: (id: string, kind: 'fresh' | 'fork', expected: string) => invoke('tasks:recover', id, kind, expected),

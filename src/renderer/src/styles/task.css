@@ -1,0 +1,4 @@
+.task-view .scroller { overflow-anchor: none; }
+.history-page-controls { display: flex; align-items: center; justify-content: center; min-height: 46px; padding: 8px 0; color: var(--text-3); }
+.history-page-controls .btn { max-width: 100%; }
+.history-page-gap { gap: 12px; flex-wrap: wrap; border-block: 1px dashed var(--border-strong); font-size: 12px; }

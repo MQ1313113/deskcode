@@ -20,6 +20,9 @@ async function runSuite(win, reports, { fixture: f, events }) {
     wc.setZoomFactor(1); win.setSize(1280, 800); f.reset(options)
     await reload()
     await evaluate(async () => { await window.__taskStateStore.getState().openTask('a') })
+    await until(() => evaluate(() => window.__taskStateStore.getState().historyPaging.a?.ready && !window.__taskStateStore.getState().historyPaging.a.loading), '真实单页 historyPage 完成')
+    // 本用例明确验收完整长历史及全部 140 节点，不把单页当作全量。
+    if (options.long) await evaluate(async () => { await window.__taskStateStore.getState().reloadHistory('a') })
     await until(() => evaluate(() => !!document.querySelector('.task-h')), '真实TaskView已打开')
     const head = '.group-head[aria-label="项目：trusted-offline-project"]'
     if (await evaluate(s => document.querySelector(s)?.getAttribute('aria-expanded') === 'false', head)) await click(head)
@@ -174,7 +177,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
     await until(async () => { const s = await observe(); return s.scroll?.distance <= 3 && !s.jump && await evaluate(() => !window.__taskStateStore.getState().loadingHistory.a && window.__taskStateStore.getState().timelines.a.length === 140) }, '真实140条历史加载完成且生产跟随已到底')
     const before = await observe()
     assert.ok(before.scroll.height > before.scroll.client + 1000, '真实TimelineList长历史，不注入假滚动DOM')
-    assert.equal(await evaluate(() => document.querySelectorAll('.task-view .scroller .timeline > [data-tid]').length), 140, '当前TimelineList未虚拟化，全部真实历史节点已挂载')
+    assert.equal(await evaluate(() => document.querySelectorAll('.task-view .scroller .timeline > [data-tid]').length), 140, '显式完整 reloadHistory 路径下全部 140 真实历史节点已挂载')
     // sendInputEvent uses the native (positive-up) sign, not DOM WheelEvent's positive-down sign.
     const input = await wheel('.task-view .scroller', 1400)
     assert.ok(input.deltaY < 0, '可信DOM wheel确实向上翻历史')
@@ -211,7 +214,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
   })
   await test('成功的空交付清单替换前清单；底部不恢复三个旧成品，默认文件页不拿过程文件补数', async () => {
     await seed({ delivery: 'empty' })
-    await until(() => evaluate(() => !window.__taskStateStore.getState().loadingHistory.a), '空清单历史加载完成')
+    await until(() => evaluate(() => !window.__taskStateStore.getState().historyPaging.a?.loading), '空清单分页历史加载完成')
     assert.equal(await evaluate(() => document.querySelectorAll('.outputs').length), 0)
     await evaluate(() => window.__taskStateStore.getState().toggleRight('files'))
     await until(() => evaluate(() => !!document.querySelector('.ftab .panel-empty')), '默认最终交付空态')

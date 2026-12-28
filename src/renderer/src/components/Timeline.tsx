@@ -32,6 +32,7 @@ import { useStore } from '../store'
 import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
 import { RiskCard } from './SessionControls'
 import { tokensLabel } from './ContextControl'
+import '../styles/task.css'
 
 type Tool = Extract<TItem, { kind: 'tool' }>
 
@@ -389,7 +390,7 @@ const AssistantText = memo(function AssistantText({ it }: { it: Extract<TItem, {
 const Thinking = memo(function Thinking({ it }: { it: Extract<TItem, { kind: 'thinking' }> }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className={cx('think', open && 'open')}>
+    <div className={cx('think', open && 'open')} data-tid={it.id}>
       <button className="think-head" data-tip={open ? '收起思考过程' : '展开 Claude 的思考过程'} aria-expanded={open} onClick={() => setOpen(!open)}>
         <ChevronRight size={13} className="tool-caret" />
         <Brain size={13} />

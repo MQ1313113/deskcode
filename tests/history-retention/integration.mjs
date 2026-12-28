@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import * as readline from 'node:readline'
 import * as crypto from 'node:crypto'
+import * as timersPromises from 'node:timers/promises'
 import net from 'node:net'
 import vm from 'node:vm'
 import { spawnSync } from 'node:child_process'
@@ -58,7 +59,7 @@ function loadModules(root, faults = {}) {
     'node:fs': { ...fs, ...faults.fs },
     'node:fs/promises': { ...fsp, ...faults.fsp },
     'node:path': path, 'node:os': { ...os, homedir: () => root },
-    'node:crypto': crypto, 'node:readline': readline,
+    'node:crypto': crypto, 'node:readline': readline, 'node:timers/promises': timersPromises,
     './claude': { loadShellEnv: async () => ({}) }
   }
   function load(name) {
@@ -68,7 +69,7 @@ function loadModules(root, faults = {}) {
     const module = { exports: {} }
     cache.set(name, module)
     vm.runInNewContext(compile(fs.readFileSync(file, 'utf8'), file), {
-      module, exports: module.exports, Buffer, Error, process: localProcess,
+      module, exports: module.exports, Buffer, Error, setImmediate, process: localProcess,
       console: { error: (...args) => errors.push(args), warn: (...args) => errors.push(args), log() {} },
       require(specifier) {
         if (Object.hasOwn(imports, specifier)) return imports[specifier]

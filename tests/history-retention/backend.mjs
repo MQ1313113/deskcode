@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import * as readline from 'node:readline'
 import * as path from 'node:path'
+import * as timers from 'node:timers/promises'
 import * as os from 'node:os'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
@@ -23,7 +24,7 @@ const source = fs.readFileSync(new URL('../../src/main/compactHistory.ts', impor
 const module = { exports: {} }
 const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 vm.runInNewContext(code, { module, exports: module.exports, process, console, require(name) {
-  return ({ 'node:fs': fs, 'node:fs/promises': fsp, 'node:readline': readline, 'node:path': path, 'node:os': os, './claude': { loadShellEnv: async () => ({}) } })[name] ?? (() => { throw Error(name) })()
+  return ({ 'node:fs': fs, 'node:fs/promises': fsp, 'node:readline': readline, 'node:path': path, 'node:timers/promises': timers, 'node:os': os, './claude': { loadShellEnv: async () => ({}) } })[name] ?? (() => { throw Error(name) })()
 } })
 const { restoreCompactRows, expandCompactHistory } = module.exports
 const plain = (x) => JSON.parse(JSON.stringify(x))

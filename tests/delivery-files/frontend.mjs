@@ -57,7 +57,7 @@ const files = await load('src/renderer/src/components/Files.tsx', {
 const timeline = await load('src/renderer/src/components/Timeline.tsx', {
   '@shared/files': sharedFiles, './Markdown': {}, './ui': {}, './Files': files,
   './Services': {}, '../store': { useStore }, '../utils': utils,
-  './SessionControls': {}, './ContextControl': {}
+  './SessionControls': {}, './ContextControl': {}, '../styles/task.css': {}
 })
 const { TimelineBuilder } = await load('src/shared/timeline.ts', {
   './attachments': { extractAttachments: (text) => ({ text, files: [] }) },

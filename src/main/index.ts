@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import * as store from './store'
 import { oplog, onOpLog, readOpLog, exportOpLogCsv } from './oplog'
 import * as engine from './engine'
+import { flushConversationArchives } from './conversationArchive'
 import { streamDisplay } from './streamDisplay'
 import { initNotify, refreshBadge, setActiveTask } from './notify'
 import { cancelDownload, checkForUpdate, downloadUpdate, getUpdateState, initUpdater, installUpdate, openReleasePage, resolveUpdateNotifs, skipVersion } from './updater'
@@ -312,6 +313,7 @@ function registerIpc() {
   })
   h('tasks:interrupt', (id: string) => engine.interrupt(id))
   h('tasks:history', (id: string) => engine.loadHistory(id))
+  h('tasks:historyPage', (id: string, request?: import('@shared/history').HistoryRequest) => engine.loadHistoryPage(id, request))
   h('tasks:context', (id: string, full?: boolean) => engine.contextUsage(id, full === true))
   h('tasks:compact', (id: string, focus: string) => engine.compactTask(id, focus))
   h('tasks:recover', (id: string, kind: 'fresh' | 'fork', expected: string) => engine.recoverTask(id, kind, expected))
@@ -593,6 +595,7 @@ type ExitKind = 'quit' | 'update'
 type ServiceQuitMode = 'stop' | 'keep'
 let quitReady = false
 let quitDone = false
+let quitFlushing = false
 let exitKind: ExitKind | null = null
 let exitRequest: Promise<UpdateInstallResult> | null = null
 let installStarted = false
@@ -719,6 +722,8 @@ function requestExit(kind: ExitKind): Promise<UpdateInstallResult> {
       if (!mode) return { ok: false, canceled: true }
       // dry-run 仍走完整询问与 helper 流程，但不停止 / 脱离用户服务或退出应用。
       const dryRun = kind === 'update' && !!process.env.DESKCODE_UPDATE_DRYRUN
+      // 更新 helper 启动后不能取消退出；先等待已发起的导入，失败仍可留在窗口处理。
+      await flushConversationArchives()
       if (kind === 'update') {
         const result = await installUpdate()
         if (!result.ok) throw new Error(result.error || '更新程序启动失败。')
@@ -814,9 +819,22 @@ if (!gotLock) {
     }
     // 关窗口后 window-all-closed 还会再触发一次 app.quit()，收尾只做一次
     if (quitDone) return
-    quitDone = true
-    for (const cleanup of [() => oplog('system', 'app.quit'), () => engine.shutdownAll(), () => services.flushServices(), () => store.flushStore()]) {
+    e.preventDefault()
+    if (quitFlushing) return
+    quitFlushing = true
+    // 先中断运行任务，再等待在途异步合并；同步消息写入仍然成功即已 fsync。
+    for (const cleanup of [() => oplog('system', 'app.quit'), () => engine.shutdownAll()]) {
       try { cleanup() } catch (error) { console.error('[quit] 收尾失败', error) }
     }
+    void flushConversationArchives().catch(error => {
+      // helper 可能已经启动，不再出现可取消的询问；保存失败已由历史读取流程告知。
+      console.error('[quit] 等待历史存档失败', error)
+    }).finally(() => {
+      for (const cleanup of [() => services.flushServices(), () => store.flushStore()]) {
+        try { cleanup() } catch (error) { console.error('[quit] 收尾失败', error) }
+      }
+      quitDone = true
+      app.quit()
+    })
   })
 }

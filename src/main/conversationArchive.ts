@@ -28,9 +28,12 @@ interface Transaction {
   message?: Row
 }
 
-// 同一主进程内所有磁盘操作均同步完成，没有防抖、未等待的 Promise 或退出前丢失窗口。
-// 缓存只用于运行时追加；显式读取和历史合并始终重新验证磁盘全部内容。
+// 运行时消息最终写入仍同步 fsync；历史读取使用 promises，逐批让出事件循环。
+// 显式读取重新验证全部内容；合并可复用指纹未变化的已验证状态，提交前再次检查。
 const cache = new Map<string, State>()
+const pendingArchives = new Set<Promise<any[]>>()
+const deleteEpochs = new Map<string, number>()
+const yieldArchive = () => new Promise<void>(resolve => setImmediate(resolve))
 function failure(code: Code, sid: string, message: string, cause?: unknown): ArchiveError {
   return Object.assign(new Error(`会话存档 ${sid}：${message}`), { code, sessionId: sid, cause })
 }
@@ -68,6 +71,27 @@ function guard<T>(sid: string, action: () => T): T {
     if (error instanceof Error && 'sessionId' in error && 'code' in error) throw error
     throw failure('ARCHIVE_IO', sid, '本地读写失败；原有日志不会被清空或自动修复', error)
   }
+}
+async function guardAsync<T>(sid: string, action: () => Promise<T>): Promise<T> {
+  try { return await action() } catch (error) {
+    if (error instanceof Error && 'sessionId' in error && 'code' in error) throw error
+    throw failure('ARCHIVE_IO', sid, '本地读写失败；原有日志不会被清空或自动修复', error)
+  }
+}
+async function statOrMissingAsync(path: string): Promise<fs.Stats | undefined> {
+  try { return await fs.promises.lstat(path) } catch (error) {
+    if (isCode(error, 'ENOENT')) return undefined
+    throw error
+  }
+}
+async function readLocation(sid: string): Promise<string> {
+  let dir = app.getPath('userData')
+  for (const child of ['data', 'conversations']) {
+    dir = join(dir, child)
+    const stat = await statOrMissingAsync(dir)
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) throw failure('ARCHIVE_IO', sid, `存档目录不是普通目录：${dir}`)
+  }
+  return join(dir, `${sid}.jsonl`)
 }
 function digest(text: string): string {
   return createHash('sha256').update(text).digest('hex')
@@ -151,6 +175,35 @@ function normalizedRows(sid: string, raw: any[]): Row[] {
   }
   return rows
 }
+async function normalizedRowsAsync(sid: string, raw: any[]): Promise<Row[]> {
+  if (!Array.isArray(raw)) throw failure('ARCHIVE_INVALID_MESSAGE', sid, '历史必须是消息数组')
+  const rows: Row[] = [], index = new Map<string, number>()
+  for (let i = 0; i < raw.length; i++) {
+    if (i % 64 === 0) await yieldArchive()
+    const row = normalize(sid, raw[i])
+    if (!row) continue
+    const id = key(row), at = index.get(id)
+    if (at === undefined) { index.set(id, rows.length); rows.push(row) }
+    else rows[at] = compatible(sid, rows[at], row)
+  }
+  return rows
+}
+async function sameRows(a: Row[], b: Row[]): Promise<boolean> {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (i % 64 === 0) await yieldArchive()
+    if (canonical(a[i]) !== canonical(b[i])) return false
+  }
+  return true
+}
+async function copyRows(rows: Row[]): Promise<Row[]> {
+  const result: Row[] = []
+  for (let i = 0; i < rows.length; i++) {
+    if (i % 64 === 0) await yieldArchive()
+    result.push(copy(rows[i]))
+  }
+  return result
+}
 function merge(sid: string, old: Row[], incoming: Row[]): Row[] {
   if (!old.length) return incoming
   if (!incoming.length) return old
@@ -187,6 +240,49 @@ function merge(sid: string, old: Row[], incoming: Row[]): Row[] {
   gap(old.length, incoming.length)
   // 没有 UUID 的消息只按完全相同的 JSON 去重，绝不拿相似文本当分支锚点。
   return normalizedRows(sid, output)
+}
+async function mergeAsync(sid: string, old: Row[], incoming: Row[]): Promise<Row[]> {
+  if (!old.length) return incoming
+  if (!incoming.length || await sameRows(old, incoming)) return old
+  const incomingIndex = new Map<string, number>()
+  for (let i = 0; i < incoming.length; i++) {
+    if (i % 64 === 0) await yieldArchive()
+    incomingIndex.set(key(incoming[i]), i)
+  }
+  const anchors: [number, number][] = []
+  for (let i = 0; i < old.length; i++) {
+    if (i % 64 === 0) await yieldArchive()
+    const id = key(old[i]), j = incomingIndex.get(id)
+    if (id.startsWith('uuid:') && j !== undefined) anchors.push([i, j])
+  }
+  if (!anchors.length) throw failure('ARCHIVE_CONFLICT', sid, '两段历史没有共同 UUID 锚点，拒绝拼接不同分支')
+  const output: Row[] = []
+  let a = 0, b = 0
+  const auxiliary = (row: Row) => row.type === 'result' || (row.type === 'system' &&
+    (row.subtype ?? row.message?.subtype) !== 'compact_boundary' && !row.compact_metadata && !row.message?.compactMetadata)
+  const gap = async (endA: number, endB: number) => {
+    const left = old.slice(a, endA), right = incoming.slice(b, endB)
+    let selected = left.length ? left : right
+    if (left.length && right.length && !await sameRows(left, right)) {
+      if (left.every(auxiliary) && !right.every(auxiliary)) selected = a ? [...left, ...right] : [...right, ...left]
+      else if (right.every(auxiliary) && !left.every(auxiliary)) selected = a ? [...right, ...left] : [...left, ...right]
+      else throw failure('ARCHIVE_CONFLICT', sid, '共同锚点之间或两端存在不同分支，无法确认消息先后顺序')
+    }
+    for (let i = 0; i < selected.length; i++) {
+      if (i % 64 === 0) await yieldArchive()
+      output.push(selected[i])
+    }
+  }
+  for (let n = 0; n < anchors.length; n++) {
+    if (n % 64 === 0) await yieldArchive()
+    const [i, j] = anchors[n]
+    if (j < b) throw failure('ARCHIVE_CONFLICT', sid, '共同 UUID 顺序不一致，拒绝拼接不同分支')
+    await gap(i, j)
+    output.push(compatible(sid, old[i], incoming[j]))
+    a = i + 1; b = j + 1
+  }
+  await gap(old.length, incoming.length)
+  return normalizedRowsAsync(sid, output)
 }
 function fingerprint(a: fs.Stats, b: fs.Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs
@@ -241,6 +337,74 @@ function load(sid: string, file: string, cached = false): State | undefined {
     cache.set(file, state)
     return state
   } catch (error) { cache.delete(file); throw error } finally { if (fd !== undefined) fs.closeSync(fd) }
+}
+async function digestAsync(text: string): Promise<string> {
+  const hash = createHash('sha256')
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(at + 256 * 1024, text.length)
+    // 分块不能切断 UTF-16 代理对，否则与同步 checksum 不同。
+    if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--
+    hash.update(text.slice(at, end))
+    at = end
+    if (at < text.length) await yieldArchive()
+  }
+  return hash.digest('hex')
+}
+async function loadAsync(sid: string, file: string, cached = false, merging = false): Promise<State | undefined> {
+  const stat = await statOrMissingAsync(file)
+  if (!stat) { cache.delete(file); return undefined }
+  regular(sid, stat)
+  const known = cache.get(file)
+  if (cached && known && fingerprint(stat, known.stat)) return known
+  let handle: fs.promises.FileHandle | undefined
+  try {
+    handle = await fs.promises.open(file, fs.constants.O_RDONLY | NOFOLLOW)
+    if (!fingerprint(stat, await handle.stat())) throw failure('ARCHIVE_IO', sid, '读取期间存档已被其它写入者更改')
+    const text = await handle.readFile({ encoding: 'utf8' })
+    if (!text || !text.endsWith('\n')) throw failure('ARCHIVE_CORRUPT', sid, '日志为空或末尾事务未写完整；已保留原件')
+    let rows: Row[] = [], sequence = 0, checksum = '', offset = 0, i = 0
+    let rowIndex = new Map<string, number>()
+    while (offset < text.length) {
+      if (i % 64 === 0) await yieldArchive()
+      const end = text.indexOf('\n', offset), line = text.slice(offset, end)
+      offset = end + 1
+      try {
+        const envelope = JSON.parse(line), data = envelope.data as Transaction
+        if (!data || envelope.checksum !== await digestAsync(JSON.stringify(data)) || data.version !== 1 || data.sessionId !== sid ||
+            data.sequence !== i || data.previous !== (i ? checksum : null) || (data.kind !== 'checkpoint' && data.kind !== 'message') ||
+            (!i && data.kind !== 'checkpoint')) throw new Error('事务校验或顺序无效')
+        if (data.kind === 'checkpoint') {
+          const checkpoint = await normalizedRowsAsync(sid, data.rows!)
+          if (!await sameRows(checkpoint, data.rows!)) throw new Error('checkpoint 包含无效、重复或侧链消息')
+          const merged = i ? await mergeAsync(sid, rows, checkpoint) : checkpoint
+          if (!await sameRows(merged, checkpoint)) throw new Error('checkpoint 丢失了既有消息')
+          rows = checkpoint
+          rowIndex = new Map<string, number>()
+          for (let j = 0; j < rows.length; j++) {
+            if (j % 64 === 0) await yieldArchive()
+            rowIndex.set(key(rows[j]), j)
+          }
+        } else {
+          const row = normalize(sid, data.message)
+          if (!row || canonical(row) !== canonical(data.message)) throw new Error('非完整消息事务')
+          const id = key(row), at = rowIndex.get(id)
+          if (at === undefined) { rowIndex.set(id, rows.length); rows.push(row) }
+          else rows[at] = compatible(sid, rows[at], row)
+        }
+        sequence = i; checksum = envelope.checksum
+      } catch (error) {
+        throw failure('ARCHIVE_CORRUPT', sid, `第 ${i + 1} 行损坏或冲突；拒绝覆盖、截断或跳过原件`, error)
+      }
+      i++
+    }
+    const endStat = await handle.stat(), pathStat = await statOrMissingAsync(file)
+    const unchanged = fingerprint(stat, endStat) && !!pathStat && fingerprint(stat, pathStat)
+    if (!unchanged && !merging) throw failure('ARCHIVE_IO', sid, '读取期间存档发生变化')
+    const state = { rows, index: rowIndex, sequence, checksum, stat }
+    // 合并允许读到合法的稍旧快照，但绝不覆盖运行时已经追加的较新缓存。
+    if (unchanged) cache.set(file, state)
+    return state
+  } catch (error) { cache.delete(file); throw error } finally { if (handle) await handle.close() }
 }
 function frame(data: Transaction): { text: string; checksum: string } {
   const checksum = digest(JSON.stringify(data))
@@ -302,23 +466,43 @@ function persist(sid: string, file: string, previous: State | undefined, rows: R
 /** 不存在时返回 []；损坏/权限/IO 错误 reject，绝不把失败伪装成空历史。返回值可安全修改。 */
 export async function readArchivedConversation(sid: string): Promise<any[]> {
   sid = sessionId(sid)
-  return guard(sid, () => {
-    const file = location(sid, false)
-    return copy(load(sid, file)?.rows ?? [])
+  return guardAsync(sid, async () => {
+    const file = await readLocation(sid)
+    const state = await loadAsync(sid, file)
+    return copyRows(state?.rows.slice() ?? [])
   })
 }
 
 /** 保存成功读出的同会话历史。保留已验证前缀及较完整字段；空数组不清空历史。
  * 没有共同 UUID、顺序冲突或正文冲突均 reject，不猜测分支、不拿文本/时间戳作锚点。
  */
-export async function archiveConversation(sid: string, rows: any[]): Promise<void> {
+export async function archiveConversation(sid: string, rows: any[]): Promise<any[]> {
   sid = sessionId(sid)
-  guard(sid, () => {
-    const incoming = normalizedRows(sid, rows), file = location(sid, incoming.length > 0), previous = load(sid, file)
-    const merged = merge(sid, previous?.rows ?? [], incoming)
-    if (!merged.length || (previous && canonical(merged) === canonical(previous.rows))) return
-    persist(sid, file, previous, merged)
+  const epoch = deleteEpochs.get(sid) ?? 0
+  const operation = guardAsync(sid, async () => {
+    const incoming = await normalizedRowsAsync(sid, rows)
+    const file = await readLocation(sid)
+    const previous = await loadAsync(sid, file, true, true)
+    const old = previous?.rows.slice() ?? []
+    const prepared = await mergeAsync(sid, old, incoming)
+    const changed = !await sameRows(prepared, old)
+    // 以下最终检查、重新 merge、写入/fsync 之间不再 await。
+    // 读取及批量验证期间 runtime 可以追加；不能用稍旧快照覆盖新的主链消息。
+    const saved = guard(sid, () => {
+      if ((deleteEpochs.get(sid) ?? 0) !== epoch) return [] // 显式删除撤销在途导入，不重建原件。
+      const target = location(sid, incoming.length > 0)
+      const latest = load(sid, target, true)
+      const stable = (!previous && !latest) || (!!previous && !!latest && fingerprint(previous.stat, latest.stat))
+      const merged = stable ? prepared : merge(sid, latest?.rows ?? [], incoming)
+      const needsWrite = stable ? changed : !latest || canonical(merged) !== canonical(latest.rows)
+      if (merged.length && needsWrite) persist(sid, target, latest, merged)
+      return merged.slice()
+    })
+    // 返回已合并副本，调用方不必为获取结果第三次全文件验证。
+    return copyRows(saved)
   })
+  pendingArchives.add(operation)
+  try { return await operation } finally { pendingArchives.delete(operation) }
 }
 
 /** 同步落盘完整主链消息；成功返回即已 fsync，失败同步 throw，由调用方显示错误。
@@ -350,13 +534,19 @@ export async function deleteArchivedConversation(sid: string): Promise<void> {
     const file = location(sid, false), stat = statOrMissing(file)
     if (stat) { regular(sid, stat); fs.unlinkSync(file) }
     cache.delete(file)
+    deleteEpochs.set(sid, (deleteEpochs.get(sid) ?? 0) + 1)
   })
 }
 
-/** 退出屏障：本模块无延迟队列，调用返回前所有先前事务均已完成 fsync。
+/** 退出屏障：等待先前发起的历史合并完成；运行时写入返回即已 fsync。
  * 写入失败由对应 API 显式 throw/reject；调用方仍须逐个 catch，flush 不吞错或重试。
  * 删除同样同步完成事务，因此 await delete 之后没有旧队列重新创建文件。
  */
 export async function flushConversationArchives(): Promise<void> {
-  // 无待写队列；保留统一退出入口，未来若改异步实现也不能破坏屏障语义。
+  const failures: unknown[] = []
+  while (pendingArchives.size) {
+    const settled = await Promise.allSettled([...pendingArchives])
+    for (const result of settled) if (result.status === 'rejected') failures.push(result.reason)
+  }
+  if (failures.length) throw new AggregateError(failures, '部分历史存档保存失败。')
 }

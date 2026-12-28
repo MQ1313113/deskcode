@@ -48,7 +48,7 @@ function loadModule(root, overrides = {}) {
     'node:crypto': crypto
   }
   vm.runInNewContext(code, {
-    module, exports: module.exports, Buffer, process: { platform: process.platform },
+    module, exports: module.exports, Buffer, setImmediate, process: { platform: process.platform },
     require(name) {
       assert.ok(Object.hasOwn(imports, name), `禁止未授权导入：${name}`)
       return imports[name]
@@ -443,4 +443,79 @@ test('长任务追加仅写当前完整消息，不重读/重写整份历史；s
   assert.deepEqual({ reads, bytes, syncs }, baseline)
   t.diagnostic(`当前临时文件系统：200 条完整事件 ${elapsed.toFixed(1)}ms，${(elapsed / 200).toFixed(3)}ms/条；追加 ${bytes} 字节。耗时不是跨设备保证。`)
   assert.equal((await h.api.readArchivedConversation(SID)).length, 1200)
+})
+
+
+test('显式读取全程使用fs.promises，长checkpoint逐批让出事件循环', async t => {
+  const h = fixture(t), rows = Array.from({ length: 4096 }, (_, n) => user(n + 1, `原文 ${n}`))
+  await h.api.archiveConversation(SID, rows)
+  const forbidden = () => { throw new Error('历史读取不能调用同步文件读取') }
+  const cold = loadModule(h.root, { readFileSync: forbidden, openSync: forbidden, lstatSync: forbidden })
+  let ticks = 0, running = true
+  const beat = () => { if (running) { ticks++; setImmediate(beat) } }; setImmediate(beat)
+  const start = performance.now(), restored = await cold.readArchivedConversation(SID)
+  running = false
+  assert.equal(restored.length, 4096); assert.ok(ticks > 50, `事件循环应持续响应：${ticks}`)
+  assert.deepEqual(ids(restored), rows.map(row => row.uuid))
+  t.diagnostic(`4096条checkpoint异步完整验证：${(performance.now() - start).toFixed(1)}ms，heartbeat=${ticks}。`)
+})
+
+test('archive异步读到旧快照后runtime追加，最终检查重新merge且不丢新消息', async t => {
+  const h = fixture(t)
+  await h.api.archiveConversation(SID, [user(1)])
+  const prefix = fs.readFileSync(h.file)
+  let api, injected = false
+  const promises = { ...fs.promises, async open(...args) {
+    const handle = await fs.promises.open(...args)
+    return {
+      stat: (...args) => handle.stat(...args), close: () => handle.close(),
+      async readFile(...args) {
+        const text = await handle.readFile(...args)
+        if (!injected) {
+          injected = true
+          api.recordConversationMessage(SID, assistant(2))
+          api.recordConversationMessage(SID, user(3, 'await期间新追加，绝不能被旧checkpoint覆盖'))
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        return text
+      }
+    }
+  } }
+  api = loadModule(h.root, { promises })
+  const saved = await api.archiveConversation(SID, [user(1), assistant(2)])
+  assert.equal(injected, true)
+  assert.deepEqual(ids(saved), [1, 2, 3].map(id))
+  assert.deepEqual(ids(await h.reload().readArchivedConversation(SID)), [1, 2, 3].map(id))
+  assert.deepEqual(fs.readFileSync(h.file).subarray(0, prefix.length), prefix)
+})
+
+test('读取期间runtime追加仍显式报指纹变化，且保存完整最新原件', async t => {
+  const h = fixture(t)
+  await h.api.archiveConversation(SID, [user(1)])
+  let once = false
+  const promises = { ...fs.promises, async open(...args) {
+    const handle = await fs.promises.open(...args)
+    return {
+      stat: (...args) => handle.stat(...args), close: () => handle.close(),
+      async readFile(...args) {
+        const text = await handle.readFile(...args)
+        if (!once) { once = true; h.api.recordConversationMessage(SID, assistant(2)) }
+        return text
+      }
+    }
+  } }
+  await assert.rejects(loadModule(h.root, { promises }).readArchivedConversation(SID), hasCode('ARCHIVE_IO'))
+  assert.deepEqual(ids(await h.reload().readArchivedConversation(SID)), [1, 2].map(id))
+})
+
+test('flush等待异步历史导入完成并fsync，删除会撤销尚在await中的导入', async t => {
+  const h = fixture(t), rows = Array.from({ length: 2048 }, (_, n) => user(n + 1))
+  const pending = h.api.archiveConversation(SID, rows)
+  await h.api.flushConversationArchives()
+  assert.equal((await h.reload().readArchivedConversation(SID)).length, rows.length)
+  await pending
+  const second = h.api.archiveConversation(SID, [...rows, assistant(2049)])
+  await h.api.deleteArchivedConversation(SID)
+  await Promise.all([second, h.api.flushConversationArchives()])
+  assert.equal(fs.existsSync(h.file), false)
 })

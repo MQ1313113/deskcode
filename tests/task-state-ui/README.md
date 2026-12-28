@@ -1,6 +1,12 @@
 # Task state：真实 Electron 离线界面回归
 
+## 最新验收：2026-12-28，0.3.23
+
+稳定源码下实际重新 `--build` 并执行，**16/16 通过、0 失败、退出码 0**，见 [新 summary.json](artifacts/2026-12-28T02-41-32-656Z/summary.json) 与 [RESULTS.md](RESULTS.md)。本轮 run/suite/fixture 均未修改；原 140 个真实节点、1000px 高度、回底 3px、状态/pendingCount、身份与离线安全断言全部保留，没有伪 ready。四套最多两套并发，各只执行一轮，导航结束后才更新继承说明文件。四套源码 fingerprint 为 `c08012f0037237bab5ae2101d25c73206f7612e5959d31f23baa28f8b8bc52a0`，详细定义和审计见最新 RESULTS/final-audit；日志 `/tmp/dc0323-old-ui-final-task-state-ui.log`。不外推原生 Mac/Windows、SDK 或后端执行。
+
 本目录保留 0.3.19 的任务状态回归，并在 0.3.20 增加明确交付文件验收。受测对象是工程原始的 `src/renderer`、CSS、Zustand store 和 `src/preload`；测试构建只在 store 模块末尾附加 `window.__taskStateStore = useStore`，以调用生产操作和读取结果。没有替换状态归并、发送处理器、组件或样式，也不修改任何生产源码。
+
+2026-12-28 已适配新增 tasks:historyPage：初始加载真实单页协议并等待 historyPaging.ready/loading，不依赖前端 history fallback。共享夹具提供 messages、独立 warnings、轻量 users、null before、false hasMore、稳定 revision 与真实索引范围；不返回 TItem 全量快照。原 16 项状态/身份/安全断言保留，没有伪造 ready。长历史用例在初始分页完成后明确调用生产 reloadHistory，再检查全部 140 个真实 DOM 节点、原生上翻和发送回底。实际结果见 RESULTS.md。
 
 Electron 使用本目录的离线主进程封套创建窗口，并加载独立构建后的生产 renderer/preload。**不导入生产 main、engine、SDK 或真实 CLI**。主进程只提供明确列出的静态 seed/mock IPC；未知 IPC、子进程、TCP、DNS、外部 shell 和 Chromium 外部请求全部拒绝。fixture 的模型标签是静态 UI 数据，没有模型调用。项目提前标记 trusted，测试不会点击信任弹窗。
 
@@ -55,7 +61,7 @@ DC_STATE_UI_REPORT_DIR="$PWD/tests/task-state-ui/outputs/manual-001" \
 
 ### 长历史与原生上翻
 
-当前生产 `TimelineList` 使用 `items.flatMap`，没有虚拟化。长历史 fixture 是 70 对用户/回复共 140 条；测试先等待真实历史加载完成、140 个原始消息节点已挂载、滚动高度超过视口至少 1000px，且生产自动跟随已到底。滚轮命中点来自 `.task-view .scroller` 的真实视口中心，并用 `elementFromPoint` 检查命中，不创建假滚动容器。
+当前生产 TaskView 支持窗口化。长历史 fixture 是 70 对用户/回复共 140 条；此旧用例明确走完整 reloadHistory 路径，先等待完整历史加载完成、全部 140 个原始消息节点已挂载、滚动高度超过视口至少 1000px，且生产自动跟随已到底。不把单页故意当成全量。滚轮命中点来自 `.task-view .scroller` 的真实视口中心，并用 `elementFromPoint` 检查命中，不创建假滚动容器。
 
 Electron `webContents.sendInputEvent({ type: 'mouseWheel' })` 的原生 `deltaY` 与 DOM `WheelEvent.deltaY` 符号相反：原生 `+1400` 上翻，在受测 Chromium 中产生可信的 DOM `-1400`。初验使用原生 `-1400`，实际向下滚动；因为已经在底部，无法触发回底按钮。`native.cjs` 现在记录 `isTrusted`、命中匹配、原生/DOM 方向及容器滚动前后几何，并等待实际 `scrollTop` 减少；不写 `scrollTop`、不调用 `scrollTo`、不对历史执行 `scrollIntoView` 来替代用户上翻。
 

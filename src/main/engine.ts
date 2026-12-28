@@ -27,6 +27,8 @@ import { deriveTaskState, type TaskStateSnapshot } from '@shared/task-state'
 import { TaskTurns } from './taskTurns'
 import { validateDeliveryPaths } from '@shared/delivery-records'
 import { recordConversationMessage, deleteArchivedConversation } from './conversationArchive'
+import { HistoryPageService } from './historyPages'
+import type { HistoryPage, HistoryRequest } from '@shared/history'
 
 // SDK 是 ESM 包，主进程以 CJS 打包，因此使用动态 import
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
@@ -1916,6 +1918,7 @@ export async function loadHistory(taskId: string): Promise<any[]> {
     // SDK 副本会重写每条消息的编号。原件不存在或压缩重写了边界时，优先保留可读内容。
     const start = part.inheritedEnd && previousAvailable ? rows.findIndex((m) => m.uuid === part.inheritedEnd) + 1 : 0
     for (let i = start; i < rows.length; i++) {
+      if ((i - start) % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       const row = rows[i]
       const message = row.message as { model?: string; content?: { type: string; text?: string }[] } | null
       // getSessionMessages 不带 error；只认 CLI 合成的错误，不能把用户粘贴或模型引用当成 403。
@@ -1930,6 +1933,19 @@ export async function loadHistory(taskId: string): Promise<any[]> {
     output.push({ type: 'result', session_id: sessionOf(taskId, meta), is_error: true, result: meta.lastError })
   }
   return output
+}
+
+const historyPages = new HistoryPageService(loadHistory, taskId => {
+  const meta = getTaskMeta(taskId)
+  return JSON.stringify({
+    sessions: getParts(taskId, meta), activeSessionId: sessionOf(taskId, meta),
+    cwd: meta?.cwd, pending: meta?.sessionPending, lastError: meta?.lastError
+  })
+})
+
+/** 返回真正一页；旧 tasks:history 保持完整恢复兼容，不改变实时 builder。 */
+export function loadHistoryPage(taskId: string, request?: HistoryRequest): Promise<HistoryPage> {
+  return historyPages.load(taskId, request)
 }
 
 export function projectName(cwd: string) {

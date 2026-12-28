@@ -117,6 +117,7 @@ export interface Api {
     /** 改这个任务的记忆方式：从下一条消息起生效 */
     setMemory(id: string, mode: MemoryMode): Promise<{ ok: boolean; error?: string }>
     history(id: string): Promise<any[]>
+    historyPage(id: string, request?: import('@shared/history').HistoryRequest): Promise<import('@shared/history').HistoryPage>
     /** 默认仅读取已有用量；完整分类可能联网，仅由用户主动请求。 */
     context(id: string, full?: boolean): Promise<ContextInfo | null>
     compact(id: string, focus: string): Promise<{ ok: boolean; error?: string }>

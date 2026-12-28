@@ -21,7 +21,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
     return evaluate(() => {
       const s = window.__taskStateStore.getState(), id = s.activeId
       const alert = document.querySelector('.task-view [role="alert"]'), retry = alert?.querySelector('button')
-      return { activeId: id, view: s.view, loading: !!s.loadingHistory[id], loadingHistory: s.loadingHistory, issues: s.historyIssue, tasks: s.tasks.map(t => ({ id: t.id, state: t.state, pendingCount: t.pendingCount })), items: s.timelines[id] || [], timelines: s.timelines, domText: document.querySelector('.task-view .scroller')?.innerText || '', timelineNodes: [...document.querySelectorAll('.task-view .timeline > [data-tid]')].map(el => ({ id: el.getAttribute('data-tid'), text: el.innerText })), alert: alert && { text: alert.innerText, classes: [...alert.classList] }, retry: retry ? { text: retry.innerText, disabled: retry.disabled } : null, loadingText: document.querySelector('.loading-hist')?.textContent || '', empty: !!document.querySelector('.task-view .panel-empty') }
+      return { activeId: id, view: s.view, loading: !!s.loadingHistory[id] || !!s.historyPaging[id]?.loading, loadingHistory: s.loadingHistory, historyPaging: s.historyPaging, issues: s.historyIssue, tasks: s.tasks.map(t => ({ id: t.id, state: t.state, pendingCount: t.pendingCount })), items: s.timelines[id] || [], timelines: s.timelines, domText: document.querySelector('.task-view .scroller')?.innerText || '', timelineNodes: [...document.querySelectorAll('.task-view .timeline > [data-tid]')].map(el => ({ id: el.getAttribute('data-tid'), text: el.innerText })), alert: alert && { text: alert.innerText, classes: [...alert.classList] }, retry: retry ? { text: retry.innerText, disabled: retry.disabled } : null, loadingText: document.querySelector('.loading-hist')?.textContent || '', empty: !!document.querySelector('.task-view .panel-empty') }
     })
   }
   async function snapshot(tag) {
@@ -33,7 +33,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
     wc.setZoomFactor(1); win.setSize(1280, 800)
     f.reset({ histories: { a: base(), b: bRows() }, ...options }); await reload()
     await evaluate(async () => { await window.__taskStateStore.getState().openTask('a') })
-    await until(() => evaluate(() => document.querySelector('.task-view .timeline') && !window.__taskStateStore.getState().loadingHistory.a), '原始TaskView历史加载完成')
+    await until(() => evaluate(() => document.querySelector('.task-view .timeline') && window.__taskStateStore.getState().historyPaging.a?.ready && !window.__taskStateStore.getState().historyPaging.a.loading), '原始TaskView真实单页历史加载完成')
     const head = '.group-head[aria-label="项目：trusted-offline-project"]'
     if (await evaluate(s => document.querySelector(s)?.getAttribute('aria-expanded') === 'false', head)) await click(head)
     await until(() => evaluate(() => !!document.querySelector('.task-row[aria-label="任务：离线历史任务 b"]')), '真实侧栏任务可点击')
@@ -83,13 +83,14 @@ async function runSuite(win, reports, { fixture: f, events }) {
   await test('可信原生点击重试：经原始preload重新请求，成功恢复更早内容且清除错误', async () => {
     await rejected()
     const early = [user('early-user', 'A 更早用户历史：本次重试恢复。'), assistant('early-ai', 'A 更早助手历史：早于当前内存。')]
-    const gate = f.holdHistory('a'), before = calls('tasks:history').length
-    await click(RETRY); await until(() => gate.entered, '可信重试点击触发真实history IPC')
-    assert.equal(calls('tasks:history').length, before + 1)
-    assert.deepEqual(calls('tasks:history').at(-1).args, ['a'])
+    const gate = f.holdHistory('a', 'tasks:historyPage'), before = calls('tasks:historyPage').length, fullBefore = calls('tasks:history').length
+    await click(RETRY); await until(() => gate.entered, '可信重试点击触发真实historyPage IPC')
+    assert.equal(calls('tasks:historyPage').length, before + 1)
+    assert.equal(calls('tasks:history').length, fullBefore, '分页重试不冒充完整 reloadHistory')
+    assert.deepEqual(calls('tasks:historyPage').at(-1).args, ['a', { refresh: true }])
     const loading = await snapshot('native-retry-loading'); assert.equal(loading.loading, true); assertOriginal(loading)
     f.releaseHistory('a', [...early, ...base()])
-    await until(() => evaluate(() => !window.__taskStateStore.getState().loadingHistory.a && !window.__taskStateStore.getState().historyIssue.a), '重试成功清除issue')
+    await until(() => evaluate(() => !window.__taskStateStore.getState().historyPaging.a?.loading && !window.__taskStateStore.getState().historyIssue.a), '分页重试成功清除issue')
     await settle(); const s = await snapshot('native-retry-restored'); assertOriginal(s)
     assert.equal(s.items.filter(x => ['user', 'text'].includes(x.kind)).length, 4)
     assert.ok(s.timelineNodes[0].text.includes('A 更早用户历史'))
@@ -110,7 +111,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
   })
   await test('可信侧栏切任务：A迟到失败和后台实时消息不串B；B加载不改变A issue', async () => {
     await seed(); await beginHistory('a')
-    const bgate = f.holdHistory('b')
+    const bgate = f.holdHistory('b', 'tasks:historyPage')
     await click('.task-row[aria-label="任务：离线历史任务 b"]'); await until(() => bgate.entered, 'B点击触发独立history')
     await until(() => evaluate(() => window.__taskStateStore.getState().activeId === 'b'), 'B已激活')
     f.rejectHistory('a', '仅A的迟到错误'); await finishHistory('a')
@@ -119,7 +120,7 @@ async function runSuite(win, reports, { fixture: f, events }) {
     assert.match(s.issues.a.message, /仅A的迟到错误/); assert.equal(s.issues.b, undefined)
     assert.equal(s.alert, null); assert.doesNotMatch(s.domText, /A 旧|仅A的迟到错误/)
     f.releaseHistory('b', bRows())
-    await until(() => evaluate(() => !window.__taskStateStore.getState().loadingHistory.b), 'B历史加载完成')
+    await until(() => evaluate(() => !window.__taskStateStore.getState().historyPaging.b?.loading), 'B分页历史加载完成')
     f.emitEvent('a', assistant('a-background', 'A 后台实时回复，也不能串入 B。'))
     await until(() => evaluate(() => window.__taskStateStore.getState().timelines.a.some(x => x.text === 'A 后台实时回复，也不能串入 B。')), 'A后台实时消息进入独立timeline')
     s = await snapshot('switch-b-isolated')
@@ -127,10 +128,10 @@ async function runSuite(win, reports, { fixture: f, events }) {
     assert.doesNotMatch(s.domText, /A 旧|A 后台|仅A的迟到错误/); assert.equal(s.alert, null)
     assert.deepEqual(s.items.filter(x => ['user', 'text'].includes(x.kind)).map(x => x.text), bRows().map(x => x.type === 'user' ? x.message.content : x.message.content[0].text))
     await shot('04-switch-b-isolated')
-    const again = f.holdHistory('a')
+    const again = f.holdHistory('a', 'tasks:historyPage')
     await click('.task-row[aria-label="任务：离线历史任务 a"]'); await until(() => again.entered, '失败后重开A自动重试')
     f.releaseHistory('a', [...base(), assistant('a-background', 'A 后台实时回复，也不能串入 B。')])
-    await until(() => evaluate(() => !window.__taskStateStore.getState().loadingHistory.a), 'A重开恢复完成')
+    await until(() => evaluate(() => !window.__taskStateStore.getState().historyPaging.a?.loading), 'A重开分页恢复完成')
     s = await snapshot('switch-back-a'); assertOriginal(s); assert.match(s.domText, /A 后台实时回复/)
     assert.doesNotMatch(s.domText, /B 专属/); assert.equal(s.alert, null); assert.equal(s.timelines.b.length, 2)
   })

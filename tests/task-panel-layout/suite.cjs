@@ -75,7 +75,9 @@ async function runSuite(win, reports, fixture) {
       ]
       document.documentElement.dataset.platform = platform
       document.documentElement.dataset.theme = 'dark'
-      store.setState({ ready: true, app: { ...old.app, platform }, settings: { ...old.settings, sidebarWidth: 288 }, view: 'task', activeId: id, tasks: [task], timelines: { [id]: items }, loadingHistory: {}, git: { [cwd]: { branch: 'feature/very-long-unbroken-branch-name-' + 'branch'.repeat(24), dirty: 123 } }, outputs: { [id]: [{ path: previewPath, ts: 3, src: 'write' }] }, perms: [], services: [], bgTasks: [], settingsOpen: false, envOpen: false, rightOpen: false, rightTab: 'changes', preview: null, previewFull: false, toastMsg: null, update: null, findOpen: false, projects: [], organize: null })
+      if (!old.ready) throw new Error('必须由真实产品初始化完成 ready，布局 fixture 不伪造启动状态')
+      if (typeof window.api.tasks.historyPage !== 'function') throw new Error('真实 main/preload 必须支持新增 historyPage IPC')
+      store.setState({ app: { ...old.app, platform }, settings: { ...old.settings, sidebarWidth: 288 }, view: 'task', activeId: id, tasks: [task], timelines: { [id]: items }, loadingHistory: {}, historyPaging: {}, git: { [cwd]: { branch: 'feature/very-long-unbroken-branch-name-' + 'branch'.repeat(24), dirty: 123 } }, outputs: { [id]: [{ path: previewPath, ts: 3, src: 'write' }] }, perms: [], services: [], bgTasks: [], settingsOpen: false, envOpen: false, rightOpen: false, rightTab: 'changes', preview: null, previewFull: false, toastMsg: null, update: null, findOpen: false, projects: [], organize: null })
       if (!window.__layoutRecorder) {
         document.addEventListener('click', (e) => { window.__layoutClick = { trusted: e.isTrusted, matched: !!window.__layoutClickTarget?.contains(e.target) } }, true)
         window.__layoutRecorder = true

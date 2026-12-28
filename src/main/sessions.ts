@@ -53,8 +53,9 @@ export async function readConversation(sdk: Sdk, sessionId: string, cwd?: string
   const notices = restored.filter((row: any) => row.type === 'deskcode_history_warning')
   const complete = restored.filter((row: any) => row.type !== 'deskcode_history_warning')
   try {
-    await archiveConversation(sessionId, complete)
-    const saved = await readArchivedConversation(sessionId)
+    // archive 返回最终合并/提交后的副本；复用已验证指纹，不再第三次全文件读取。
+    // 上面的 SDK 原始会话读取仍必须执行，以确认当前分支，不能只相信展示缓存。
+    const saved = await archiveConversation(sessionId, complete)
     return [...saved, ...warnings, ...notices]
   } catch (error) {
     console.error('[history] 合并或保存独立存档失败', sessionId, error)

@@ -1,5 +1,23 @@
 # 任务面板布局验收记录
 
+## 2026-12-28 10:41–10:43（UTC+08:00）：0.3.23 稳定源码最终复验
+
+本轮实际执行 `DC_STATE_UI_NO_SANDBOX=1 xvfb-run -a node tests/task-panel-layout/run.mjs --build`；运行前显式导出本运行器读取的 `DC_LAYOUT_NO_SANDBOX=1`。新 [summary.json](artifacts/2026-12-28T02-42-00-138Z/summary.json) 为 **29/29 通过、0 失败，实际退出码 0**。根 package、lock 及本次独立 `.build/package.json` 为 **0.3.23**；本套原 summary/environment 未内置版本字段，不把其他套版本字段冒充本套观测。Linux arm64、Node 22.23.4、Electron 45.5.0 / Chromium 156.0.8078.109。
+
+四套最多两套同时运行，各只执行一轮。无需 fixture 装载适配，本套 run/suite/bootstrap/config 本轮逐文件 SHA-256 均未改。真实 main/preload 的 historyPage API、真实启动 ready 校验保留，不注入 ready:true。原 29 项真实最小 BrowserWindow、两平台 CSS、90%/100%/125% 缩放、长标题/目录/分支、状态标签、安全区、五页签可信点击、侧栏拖动、真实本地文件预览与交付身份检查全部执行，没有减少或放宽。
+
+[geometry.json](artifacts/2026-12-28T02-42-00-138Z/geometry.json) 保存 **132 个实际几何快照**；[window.json](artifacts/2026-12-28T02-42-00-138Z/window.json) 的真实最小尺寸为 980×620。离线 [events.jsonl](artifacts/2026-12-28T02-42-00-138Z/events.jsonl) 无 blocked-network/harness-error，但有 **1 次预期 `blocked-cli-probe`**，目标是临时目录中的 `NONEXISTENT-CLAUDE`，由封套在执行前拒绝；因此不声称本套“零 CLI 探测尝试”，也没有实际模型调用。
+
+新 [integrity.json](artifacts/2026-12-28T02-42-00-138Z/integrity.json) 三项均 true：src、生产 out 不变，临时 profile 已删除。四套 88 个 src 文件指纹相同，`sourceSha256` 对象按路径排序、紧凑 JSON 序列化后取 SHA-256，fingerprint 为 `c08012f0037237bab5ae2101d25c73206f7612e5959d31f23baa28f8b8bc52a0`，逐文件证据见 [environment.json](artifacts/2026-12-28T02-42-00-138Z/environment.json)，补充记录见 [final-audit.json](artifacts/2026-12-28T02-42-00-138Z/final-audit.json)。终端日志 `/tmp/dc0323-old-ui-final-task-panel-layout.log`。
+
+本轮只更新四套 README/RESULTS 和各自新测试产物，未改 src、新分页 UI 套件、package/lock、生产 out，未安装、提交、发布或调用模型 API。旧导航 10/14 失败目录全部保留且哈希未变。显式关闭 Linux Chromium 测试沙箱；win32/darwin 是真实产品 CSS 分支与安全预留区，不是原生 Windows/macOS 窗口验收。main 异步退出 flush 专项及旧 tooltip 未在本轮另行运行，不能由本套结果推算。以下保留此前全部历史结果。
+
+## 2026-12-28：新增 historyPage 源码复验
+
+执行 `DC_STATE_UI_NO_SANDBOX=1 DC_LAYOUT_NO_SANDBOX=1 xvfb-run -a node tests/task-panel-layout/run.mjs --build`。本轮 [summary.json](artifacts/2026-12-28T02-18-57-796Z/summary.json)：**29 项通过、0 失败，退出码 0**。Electron 45.5.0 / Chromium 156.0.8078.109，Linux 宿主；Windows/macOS 仍只验收真实产品 CSS 与安全预留，不声称原生系统窗口验收。
+
+真实 main 已提供 historyPage，未覆盖该生产 handler、未调用历史 loader 或模型。旧布局种子不再写 ready:true；真实启动 ready 校验和新增 preload API 存在校验通过。原 29 项未减少，几何、安全区、可信点击、真实本地预览内容及交付身份检查未放宽。[integrity.json](artifacts/2026-12-28T02-18-57-796Z/integrity.json) 三项均 true：src 与生产 out 未变，临时 profile 删除成功。未提交/发布，未改 src 或新分页套件。下文为旧验收记录，保留不覆盖。
+
 验收时间：2026-12-05。测试专用构建与运行不改产品源码、生产 `out/` 或包配置。旧 `tests/tooltips/` 无需改动。
 
 本记录里的报告路径均指本地复现时生成的文件，不随源码提交。

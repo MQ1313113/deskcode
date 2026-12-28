@@ -1,6 +1,12 @@
 # 任务面板布局：真实 Electron 回归
 
+## 最新验收：2026-12-28，0.3.23
+
+稳定源码下实际重新 `--build`，**29/29 通过、0 失败、退出码 0**，见 [新 summary.json](artifacts/2026-12-28T02-42-00-138Z/summary.json) 与 [RESULTS.md](RESULTS.md)。132 个真实几何快照，原 29 项 ready、几何/安全区、可信点击、侧栏拖动、本地预览及文件身份断言全部保留；本轮 run/suite/bootstrap/config 均未改。四套最多两套并发，各只执行一轮。日志 `/tmp/dc0323-old-ui-final-task-panel-layout.log`，四套源码 fingerprint 为 `c08012f0037237bab5ae2101d25c73206f7612e5959d31f23baa28f8b8bc52a0`，定义见最新 RESULTS/final-audit。事件中有 1 次预期、执行前已拒绝的临时 NONEXISTENT-CLAUDE 探测，无外网请求或实际模型调用；不将其描述为零 CLI 尝试。旧导航 10/14 原件完整保留，Linux arm64 中的 win32/darwin CSS 不外推原生系统窗口验收。
+
 使用仓库已安装的 Electron/Chromium、真实产品主进程、preload、完整 App、TaskView、RightPanel、PreviewPane 和原始 CSS；不是 jsdom，也不是复刻布局。只有测试构建会把原始 Zustand store 暴露给夹具，用来注入离线任务、长标题/目录/分支和本地文件。测试不替换布局、面板、页签、点击处理、状态切换或预览实现。
+
+2026-12-28 新增 historyPage 后，本套件已加载真实 main，其 tasks:historyPage 路由无需离线 mock 替换；种子确认原始 preload API 存在，清理真实 historyPaging 状态。删除旧种子中的 ready:true，必须由真实产品启动完成 ready，不伪造初始化。29 项原几何、安全区、文件身份和可信输入检查全部保留。本轮执行 `DC_STATE_UI_NO_SANDBOX=1 DC_LAYOUT_NO_SANDBOX=1 xvfb-run -a node tests/task-panel-layout/run.mjs --build`，实际结果见 RESULTS.md。
 
 ## 运行
 

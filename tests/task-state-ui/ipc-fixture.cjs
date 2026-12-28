@@ -1,5 +1,22 @@
 const assert = require('node:assert/strict')
 const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+// 旧套件使用单页完整 fixture，不模拟生产分页器；warnings 不混入 messages。
+function completeHistoryPage(id, rows, request = {}) {
+  assert.equal(request.before, undefined, '单页 fixture 没有更旧游标')
+  const messages = clone(rows.filter(row => row?.type !== 'deskcode_history_warning'))
+  const warnings = clone(rows.filter(row => row?.type === 'deskcode_history_warning'))
+  const users = messages.flatMap((row, index) => {
+    if (row.type !== 'user' || row.parent_tool_use_id || row.parent_agent_id || row.isSidechain || row.isMeta) return []
+    const content = row.message?.content
+    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => b.type === 'text').map(b => b.text || '').join('\n') : ''
+    const images = Array.isArray(content) ? content.filter(b => b.type === 'image' && b.source?.type === 'base64').length : 0
+    if (!text.trim() && !images) return []
+    return [{ kind: 'user', id: row.uuid || `history-user:${row.session_id || id}:${index}`, text: text.trim().slice(0, 300), images, ts: typeof row.timestamp === 'string' ? Date.parse(row.timestamp) || 0 : 0, sessionId: row.session_id || id }]
+  })
+  const revision = require('node:crypto').createHash('sha256').update(JSON.stringify([id, rows])).digest('hex')
+  const targetFound = request.target ? messages.some(row => request.target.id ? row.uuid === request.target.id : typeof row.message?.content === 'string' && row.message.content.includes(request.target.q || '')) : undefined
+  return { messages, warnings, users, before: null, hasMore: false, revision, start: 0, end: messages.length, total: messages.length, ...(request.target ? { targetFound } : {}) }
+}
 function makeFixture({ root, version, userData }) {
   const f = { calls: [], tasks: [], histories: {}, perms: [], wc: null, sendGate: null, listGate: null }
   f.cwd = require('node:path').join(root, 'trusted-offline-project')
@@ -66,6 +83,7 @@ function makeFixture({ root, version, userData }) {
     },
     'tasks:runDir': id => f.tasks.find(t => t.id === id)?.cwd || null,
     'tasks:history': id => clone(f.histories[id] || []),
+    'tasks:historyPage': (id, request = {}) => completeHistoryPage(id, f.histories[id] || [], request),
     'tasks:context': () => null,
     'tasks:pending': () => clone(f.perms), 'tasks:commands': () => [],
     'tasks:interrupt': id => { f.perms = f.perms.filter(p => { if (p.taskId !== id) return true; f.wc.send('perm:resolved', { taskId: id, requestId: p.requestId }); return false }); f.emitState(id, 'idle'); return undefined },
@@ -87,4 +105,4 @@ function makeFixture({ root, version, userData }) {
   f.reset()
   return f
 }
-module.exports = { makeFixture }
+module.exports = { makeFixture, completeHistoryPage }

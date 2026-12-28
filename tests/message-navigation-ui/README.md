@@ -1,10 +1,18 @@
 # 我的消息导航：真实 Electron 离线验收
 
+## 最新验收：2026-12-28，0.3.23
+
+最新异步导航回执 pin、单一 flash、fadeUp 6px 布局坐标和工具快照修复固定后，实际重新 `--build`，**14/14 通过、0 失败、退出码 0**，见 [新 summary.json](artifacts/2026-12-28T02-41-58-164Z/summary.json) 与 [RESULTS.md](RESULTS.md)。本轮 run/suite/fixture 未改，正常定位 24px±3px、唯一 flash、精确 currentIds、61/70/72 计数、流式位置及高度、离线安全全部原样执行；两项钳制用例后续真实增量与回底跟随也完整执行。四套最多两套并发、各只一轮，未再次适配或盲目重跑。日志 `/tmp/dc0323-old-ui-final-message-navigation-ui.log`；四套源码 fingerprint 为 `c08012f0037237bab5ae2101d25c73206f7612e5959d31f23baa28f8b8bc52a0`，定义见最新 RESULTS/final-audit。旧 `artifacts/2026-12-28T02-22-42-021Z/` 10/14 失败原件及逐文件哈希完整保留，以下适配描述中的失败属于修复前历史，不代表当前结果。仅 Linux arm64 Electron 实测，不外推原生 Mac/Windows。
+
 本目录独立验收对话右侧的“我的消息”导航。受测对象是当前工程的真实 renderer、CSS、preload 和 Zustand store。测试不修改 `src/`、生产 `out/` 或其他测试原文件，也不提交或发布。
+
+2026-12-28 适配新增 historyPage：继承的旧状态夹具提供真实单页 messages/warnings/users/revision/范围，首次加载等待真实 historyPaging.ready/loading，不依赖 fallback，不伪造 ready。原流式长历史几何用例明确调用完整 reloadHistory。新增目录最多挂载 64 条，70/72 条的总数读取真实触发器 aria-label；原 61 条混合目录的顺序与唯一 ID 断言保持不变。窗口外目标通过真实 End/Home 键盘挂载，不写目录或对话 scrollTop；末尾 spacer 只调整选择器为 last-of-type。
+
+原生导航现在异步调用真实 jumpTo；suite 等待 flash、当前 ID、唯一 active 刻度和真实视口位置共同稳定，仍要求 currentIds 精确为点击 ID，绝不接受最后一条代替。首个 flash 同时保存身份和几何证据。14 项全部保留，最终轮 10 过 4 失败，剩余特殊 ID、混合附件和两项底部钳制当前身份错误据实交回主代理；未改 src 掩盖失败。复验命令：`DC_STATE_UI_NO_SANDBOX=1 DC_MESSAGE_NAV_NO_SANDBOX=1 xvfb-run -a node tests/message-navigation-ui/run.mjs --build`。
 
 ## 运行指令
 
-在 `/home/ubuntu/deskcode-classic` 执行：
+在当前项目根目录执行：
 
 ```bash
 # 可在源码并行修改时执行；只检查测试语法、独立路径及 fixture。

@@ -15,7 +15,36 @@ import { TimelineList } from './Timeline'
 import { Spinner } from './ui'
 import { MEM_SHORT } from './TaskSetup'
 import { ActiveSessionTerminal, SessionMenu } from './SessionControls'
-import { MessageNavigator, type UserMessage } from './MessageNavigator'
+import { MessageNavigator, type NavigationReceipt, type UserMessage } from './MessageNavigator'
+
+type ReadingPosition = { id?: string; offset: number; top: number; follow: boolean; endId?: string }
+const readingPositions = new Map<string, ReadingPosition>()
+const readingTop = (root: HTMLElement) => root.getBoundingClientRect().top + (root.clientTop || 0)
+function readingOffset(root: HTMLElement, element: HTMLElement) {
+  // getBoundingClientRect 含消息重挂载 fadeUp 的 translateY(6px)。用 offset 布局坐标，
+  // 同时计入静态 scroller 被 offsetParent 跳过时的 border/padding；不追踪视觉动画。
+  const layoutTop = (node: HTMLElement) => {
+    let top = 0
+    for (let current: HTMLElement | null = node; current; current = current.offsetParent as HTMLElement | null) {
+      top += current.offsetTop
+      if (current.offsetParent) top += (current.offsetParent as HTMLElement).clientTop
+    }
+    return top
+  }
+  return typeof root.offsetTop === 'number' && typeof element.offsetTop === 'number'
+    ? layoutTop(element) - layoutTop(root) - root.clientTop - root.scrollTop
+    : element.getBoundingClientRect().top - readingTop(root)
+}
+function readingAnchor(root: HTMLElement): ReadingPosition {
+  const top = readingTop(root)
+  const element = [...root.querySelectorAll<HTMLElement>('.timeline > [data-tid]')].find((el) => el.getBoundingClientRect().bottom > top)
+  return { id: element?.dataset.tid, offset: element ? readingOffset(root, element) : 0, top: root.scrollTop, follow: false }
+}
+function restoreAnchor(root: HTMLElement, anchor: ReadingPosition) {
+  const element = anchor.id ? root.querySelector<HTMLElement>(`[data-tid="${CSS.escape(anchor.id)}"]`) : null
+  if (element) root.scrollTop += readingOffset(root, element) - anchor.offset
+  else root.scrollTop = anchor.top
+}
 
 // 面板只读取工具与会话分隔线；文字和思考增量不应反复计算历史文件差异。
 const TaskPanel = memo(function TaskPanel({ preview, ...props }: { preview: boolean } & Parameters<typeof RightPanel>[0]) {
@@ -27,12 +56,27 @@ const TaskPanel = memo(function TaskPanel({ preview, ...props }: { preview: bool
 
 const STATE_LABEL: Record<string, string> = { idle: '空闲', running: '运行中', waiting: '等待你确认', error: '出错' }
 
+// 分页会原位提升 toolIndex 指向的工具；渲染层保留不可变快照，避免同引用穿过 Item/TaskPanel memo。
+// 未变化的工具仍复用快照，连续 text delta 不应让全部旧工具重新渲染。
+const toolSnapshots = new WeakMap<typeof EMPTY_ITEMS[number], typeof EMPTY_ITEMS[number]>()
+function renderSnapshot(item: typeof EMPTY_ITEMS[number]): typeof EMPTY_ITEMS[number] {
+  if (item.kind !== 'tool') return item
+  const children = item.children?.map(renderSnapshot)
+  const old = toolSnapshots.get(item)
+  if (old?.kind === 'tool' && Object.keys(item).every((key) => key === 'children' || old[key as keyof typeof old] === item[key as keyof typeof item]) &&
+    ((!children && !old.children) || (children && old.children && children.length === old.children.length && children.every((child, i) => child === old.children![i])))) return old
+  const snapshot = { ...item, ...(children ? { children } : {}) }
+  toolSnapshots.set(item, snapshot)
+  return snapshot
+}
+
 /** 搜索跳转：按消息 id 找，找不到再按文字找 */
 function findTarget(root: HTMLElement, id: string | undefined, kind: string, q: string): HTMLElement | null {
   if (id) {
     const esc = CSS.escape(id)
     const el = root.querySelector<HTMLElement>(`[data-tid="${esc}"]`) ?? (id.includes(':') ? null : root.querySelector<HTMLElement>(`[data-tid^="${esc}:"]`))
     if (el) return el
+    return null // 给定身份时不能退化为正文匹配：重复正文必须定位原消息。
   }
   const toks = tokensOf(q)
   if (!toks.length) return null
@@ -46,10 +90,14 @@ function findTarget(root: HTMLElement, id: string | undefined, kind: string, q: 
 
 export function TaskView() {
   const task = useStore(selectActiveTask)
-  const items = useStore((s) => (task ? (s.timelines[task.id] ?? EMPTY_ITEMS) : EMPTY_ITEMS))
+  const sourceItems = useStore((s) => (task ? (s.timelines[task.id] ?? EMPTY_ITEMS) : EMPTY_ITEMS))
+  const items = useMemo(() => sourceItems.map(renderSnapshot), [sourceItems])
   const loading = useStore((s) => (task ? !!s.loadingHistory[task.id] : false))
   const historyIssue = useStore((s) => (task ? s.historyIssue[task.id] : undefined))
-  const reloadHistory = useStore((s) => s.reloadHistory)
+  const paging = useStore((s) => task ? s.historyPaging[task.id] : undefined)
+  const loadHistoryPage = useStore((s) => s.loadHistoryPage)
+  const retryHistory = useStore((s) => s.retryHistory)
+  const historyWindow = useStore((s) => s.historyWindow)
   const rightOpen = useStore((s) => s.rightOpen)
   const toggleRight = useStore((s) => s.toggleRight)
   const git = useStore((s) => (task ? s.git[task.cwd] : null))
@@ -87,9 +135,75 @@ export function TaskView() {
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState('')
   const messageFlash = useRef<{ element: HTMLElement; timer: ReturnType<typeof setTimeout> } | null>(null)
-  const userMessages = useMemo(() => items.filter((item): item is UserMessage => item.kind === 'user'), [items])
+  const pendingNavigation = useRef<{ taskId: string; id: string; seq?: number; resolve: (receipt: NavigationReceipt | null) => void } | null>(null)
+  const [windowState, setWindowState] = useState<{ taskId?: string; endId?: string }>({})
+  const pendingAnchor = useRef<ReadingPosition | null>(null)
+  const anchorWindow = useRef<{ first?: string; last?: string } | null>(null)
+  const endId = windowState.taskId === taskId ? windowState.endId : taskId ? readingPositions.get(taskId)?.endId : undefined
+  const allUsers = useMemo(() => items.filter((item) => item.kind === 'user'), [items])
+  const userMessages: UserMessage[] = useMemo(() => {
+    const directory = paging?.users ?? []
+    if (!directory.length) return allUsers
+    const ids = new Set(directory.map((item) => item.id))
+    return [...directory, ...allUsers.filter((item) => !ids.has(item.id))]
+  }, [paging?.users, allUsers])
+  const visible = useMemo(() => {
+    let focusEnd = endId
+    if (jump && jump.taskId === taskId && jump.id) {
+      const targetId = jump.id
+      const contains = (item: typeof items[number]): boolean => item.id === targetId || ((item.kind === 'text' || item.kind === 'thinking') && item.msgId === targetId) || (item.kind === 'tool' && !!item.children?.some(contains))
+      const at = items.findIndex(contains)
+      if (at >= 0) {
+        const users = items.filter((item) => item.kind === 'user')
+        const turn = items.slice(0, at + 1).filter((item) => item.kind === 'user').length - 1
+        focusEnd = users[Math.min(users.length - 1, Math.max(0, turn) + 30)]?.id
+      }
+    }
+    return historyWindow(items, focusEnd, paging?.full ? Math.max(allUsers.length, 60) : 60)
+  }, [items, endId, jump, taskId, historyWindow, paging?.full, allUsers.length])
+  const sections = useMemo(() => {
+    const ranks = new Map((paging?.users ?? []).map((item, i) => [item.id, i]))
+    const parts: { items: typeof items; gap?: { count: number; target: string } }[] = []
+    let start = 0, previousRank: number | undefined
+    let gap: { count: number; target: string } | undefined
+    for (let i = 0; i < visible.items.length; i++) {
+      const item = visible.items[i]
+      if (item.kind !== 'user') continue
+      const rank = ranks.get(item.id)
+      if (rank !== undefined && previousRank !== undefined && rank > previousRank + 1) {
+        parts.push({ items: visible.items.slice(start, i), gap })
+        start = i
+        gap = { count: rank - previousRank - 1, target: paging!.users[Math.min(rank - 1, previousRank + 30)].id }
+      }
+      if (rank !== undefined) previousRank = rank
+    }
+    parts.push({ items: visible.items.slice(start), gap })
+    return parts
+  }, [visible.items, paging?.users])
+
+  const loadOlder = useCallback(async (manual = false) => {
+    const root = scroller.current
+    if (!taskId || !root || paging?.loading || loading || paging?.full) return
+    if (!manual && (historyIssue || paging?.failed)) return
+    if (!visible.start && (!paging?.hasMore || !paging.before)) return
+    pendingAnchor.current = readingAnchor(root)
+    anchorWindow.current = { first: visible.items[0]?.id, last: visible.items.at(-1)?.id }
+    stick.current = false
+    readingMessage.current = true
+    setShowJump(true)
+    if (visible.start > 0) {
+      const next = Math.max(60, visible.end - 30)
+      setWindowState({ taskId, endId: allUsers[next - 1]?.id })
+    } else {
+      // 固定窗口下沿；前插后保留当前阅读锚点，而不是跟随 loading 变化贴底。
+      setWindowState({ taskId, endId: allUsers[visible.end - 1]?.id })
+      await loadHistoryPage(taskId, { before: paging!.before! })
+    }
+  }, [taskId, paging, loading, historyIssue, visible.items, visible.start, visible.end, allUsers, loadHistoryPage])
 
   useEffect(() => () => {
+    pendingNavigation.current?.resolve(null)
+    pendingNavigation.current = null
     if (messageFlash.current) {
       clearTimeout(messageFlash.current.timer)
       messageFlash.current.element.classList.remove('flash')
@@ -97,18 +211,26 @@ export function TaskView() {
     }
   }, [taskId])
 
-  const navigateMessage = useCallback((id: string) => {
-    const root = scroller.current
-    const element = root?.querySelector<HTMLElement>(`.msg-user[data-tid="${CSS.escape(id)}"]`)
-    if (!root || !element) {
-      useStore.getState().toast('这条消息尚未载入，请等待历史记录加载完成')
-      return
-    }
-    // 以消息身份定位，不按正文猜；长消息对齐顶部，回溯期间停止跟随流式回复。
+  const navigateMessage = useCallback((id: string): Promise<NavigationReceipt | null> => {
+    if (!taskId) return Promise.resolve(null)
+    pendingNavigation.current?.resolve(null)
     stick.current = false
     readingMessage.current = true
     setShowJump(true)
-    root.scrollTop += element.getBoundingClientRect().top - root.getBoundingClientRect().top - 24
+    pendingAnchor.current = null
+    return new Promise((resolve) => {
+      const navigation = { taskId, id, resolve, seq: undefined as number | undefined }
+      pendingNavigation.current = navigation
+      void useStore.getState().jumpTo({ taskId, id, q: '', kind: 'u' }).then(() => {
+        if (pendingNavigation.current !== navigation) return
+        const state = useStore.getState(), target = state.jump
+        if (state.activeId === taskId && state.view === 'task' && target?.taskId === taskId && target.id === id) navigation.seq = target.seq
+        else { pendingNavigation.current = null; resolve(null) }
+      }, () => { if (pendingNavigation.current === navigation) pendingNavigation.current = null; resolve(null) })
+    })
+  }, [taskId])
+
+  const flashMessage = useCallback((element: HTMLElement) => {
     if (messageFlash.current) {
       clearTimeout(messageFlash.current.timer)
       messageFlash.current.element.classList.remove('flash')
@@ -116,10 +238,11 @@ export function TaskView() {
     element.classList.remove('flash')
     void element.offsetWidth
     element.classList.add('flash')
-    messageFlash.current = { element, timer: setTimeout(() => {
+    const timer = setTimeout(() => {
       element.classList.remove('flash')
-      messageFlash.current = null
-    }, 2000) }
+      if (messageFlash.current?.element === element) messageFlash.current = null
+    }, 2000)
+    messageFlash.current = { element, timer }
   }, [])
 
   // 新建任务可能实际使用专属目录；目录改变后不能沿用父项目的能力。
@@ -130,10 +253,45 @@ export function TaskView() {
     stick.current = true
     readingMessage.current = false
     setShowJump(false)
+    setWindowState({ taskId, endId: undefined })
+    pendingAnchor.current = null
+    pendingNavigation.current?.resolve(null)
+    pendingNavigation.current = null
     const el = scroller.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [])
-  useLayoutEffect(followLatest, [followLatest, taskId, loading, followSendSeq])
+  }, [taskId])
+  const previousSend = useRef(followSendSeq)
+  useLayoutEffect(() => {
+    const root = scroller.current
+    const saved = taskId ? readingPositions.get(taskId) : undefined
+    pendingAnchor.current = null
+    stick.current = saved?.follow ?? true
+    readingMessage.current = !!saved && !saved.follow
+    setShowJump(!stick.current)
+    setWindowState({ taskId, endId: saved?.endId })
+    if (root) {
+      if (saved && !saved.follow) restoreAnchor(root, saved)
+      else root.scrollTop = root.scrollHeight
+    }
+  }, [taskId])
+  useLayoutEffect(() => {
+    if (previousSend.current !== followSendSeq) followLatest()
+    previousSend.current = followSendSeq
+  }, [followSendSeq, followLatest])
+  useLayoutEffect(() => {
+    const root = scroller.current
+    if (!root) return
+    if (pendingAnchor.current) {
+      const changed = anchorWindow.current?.first !== visible.items[0]?.id || anchorWindow.current?.last !== visible.items.at(-1)?.id
+      // loading 状态改变时不抢回发起请求时的位置；滚轮仍可能继续移动。
+      if (changed) {
+        restoreAnchor(root, pendingAnchor.current)
+        if (taskId) readingPositions.set(taskId, { ...readingAnchor(root), follow: false, endId })
+      }
+      if (changed || (!paging?.loading && !loading)) { pendingAnchor.current = null; anchorWindow.current = null }
+    }
+    else if (stick.current) root.scrollTop = root.scrollHeight
+  }, [visible.items, paging?.loading, loading, taskId, endId])
 
   // 图片加载、工具展开、多行输入框收起等也会改变高度。只在跟随时补齐，不打断上翻阅读。
   useLayoutEffect(() => {
@@ -154,33 +312,44 @@ export function TaskView() {
 
   // 历史搜索跳转：滚动到目标消息并高亮关键词
   useEffect(() => {
-    if (!jump || !task || jump.taskId !== task.id || loading || !items.length) return
+    if (!jump || !task || jump.taskId !== task.id || loading || paging?.loading || !items.length) return
+    const lastUser = visible.items.findLast((item) => item.kind === 'user')
+    setWindowState({ taskId: task.id, endId: lastUser?.id })
     let tries = 0
     let timer: ReturnType<typeof setTimeout>
     const run = () => {
+      const state = useStore.getState()
+      if (state.activeId !== jump.taskId || state.view !== 'task' || state.jump?.seq !== jump.seq) return
       const root = scroller.current
       if (!root) return
       const el = jump.kind === 'task' ? null : findTarget(root, jump.id, jump.kind, jump.q)
       if (!el) {
         if (jump.kind !== 'task' && tries++ < 8) return void (timer = setTimeout(run, 150))
         if (jump.kind !== 'task') useStore.getState().toast('没在这个会话里找到这条内容，可能已被压缩')
+        const navigation = pendingNavigation.current
+        if (navigation?.seq === jump.seq) { pendingNavigation.current = null; navigation.resolve(null) }
         useStore.setState({ jump: null })
         return
       }
       stick.current = false
+      readingMessage.current = true
       setShowJump(true)
-      el.scrollIntoView({ block: 'center' })
-      el.classList.remove('flash')
-      void el.offsetWidth
-      el.classList.add('flash')
+      if (jump.kind === 'u') root.scrollTop += el.getBoundingClientRect().top - root.getBoundingClientRect().top - 24
+      else el.scrollIntoView({ block: 'center' })
+      flashMessage(el)
       setHighlight('dc-hit', collectRanges(el, tokensOf(jump.q), 200))
-      setTimeout(() => el.classList.remove('flash'), 2000)
       setTimeout(() => clearHighlight('dc-hit'), 8000)
+      const navigation = pendingNavigation.current
+      if (navigation?.taskId === task.id && navigation.id === jump.id && navigation.seq === jump.seq) {
+        pendingNavigation.current = null
+        navigation.resolve({ taskId: task.id, id: navigation.id, top: root.scrollTop })
+      }
+      readingPositions.set(task.id, { ...readingAnchor(root), follow: false, endId: lastUser?.id })
       useStore.setState({ jump: null })
     }
     timer = setTimeout(run, 80)
     return () => clearTimeout(timer)
-  }, [jump, task, loading, items])
+  }, [jump, task, loading, paging?.loading, items, visible.items, flashMessage])
 
   // 合并历史不另开会话页；定位新会话分隔线，老会话仍直接显示在上方。
   useEffect(() => {
@@ -194,8 +363,7 @@ export function TaskView() {
       setShowJump(true)
       if (el) {
         el.scrollIntoView({ block: 'center' })
-        el.classList.add('flash')
-        setTimeout(() => el.classList.remove('flash'), 2000)
+        flashMessage(el)
       } else {
         root.scrollTop = 0
         if (!sessionJump.sessionId) useStore.getState().toast('本任务尚无会话切换分隔线，已显示完整历史')
@@ -203,7 +371,7 @@ export function TaskView() {
       useStore.setState({ sessionJump: null })
     }, 80)
     return () => clearTimeout(timer)
-  }, [sessionJump, task?.id, loading, items])
+  }, [sessionJump, task?.id, loading, items, flashMessage])
 
   if (!task) return null
   const running = task.state === 'running' || task.state === 'waiting'
@@ -281,9 +449,18 @@ export function TaskView() {
               const near = el.scrollHeight - el.scrollTop - el.clientHeight < 90
               stick.current = near && !readingMessage.current
               setShowJump(!near || readingMessage.current)
+              readingPositions.set(task.id, { ...readingAnchor(el), follow: stick.current, endId })
+              // 只在旧窗口仍挂载时更新待恢复锚点；前插完成后的 scroll 不能重新捕获。
+              if (pendingAnchor.current && anchorWindow.current?.first === visible.items[0]?.id && anchorWindow.current?.last === visible.items.at(-1)?.id) pendingAnchor.current = readingAnchor(el)
+              if (el.scrollTop < 160 && !stick.current && !pendingAnchor.current) void loadOlder()
             }}
           >
             <div className="column" ref={column}>
+              {!paging?.full && (visible.start > 0 || paging?.hasMore || paging?.loading) && (
+                <div className="history-page-controls">
+                  <button className="btn small" disabled={!!paging?.loading || !!historyIssue || !!paging?.failed} onClick={() => void loadOlder(true)}>{paging?.loading ? '正在载入历史页…' : visible.start > 0 ? '显示较早的已读记录' : '载入更早记录'}</button>
+                </div>
+              )}
               {loading && (
                 <div className="loading-hist">
                   <Spinner size={16} /> 正在载入历史记录…
@@ -292,14 +469,30 @@ export function TaskView() {
               {historyIssue && (
                 <div className={cx('notice', historyIssue.level)} role="alert">
                   <span>{historyIssue.message}</span>
-                  <button className="btn small" disabled={loading} onClick={() => void reloadHistory(task.id)}>重试加载历史</button>
+                  <button className="btn small" disabled={loading || !!paging?.loading} onClick={() => void retryHistory(task.id)}>重试加载历史</button>
                 </div>
               )}
-              {!loading && !historyIssue && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
+              {!loading && !paging?.loading && !historyIssue && items.length === 0 && <div className="panel-empty">这个会话还没有可显示的内容</div>}
               <MdCtx.Provider value={mdContext}>
-                <TimelineList items={items} cwd={task.cwd} taskId={task.id} />
+                {sections.map((section, i) => <div key={i}>
+                  {section.gap && <div className="history-page-controls history-page-gap"><span>中间还有 {section.gap.count} 轮未加载</span><button className="btn small" disabled={!!paging?.loading} onClick={() => {
+                    pendingAnchor.current = scroller.current ? readingAnchor(scroller.current) : null
+                    anchorWindow.current = { first: visible.items[0]?.id, last: visible.items.at(-1)?.id }
+                    stick.current = false
+                    readingMessage.current = true
+                    setShowJump(true)
+                    setWindowState({ taskId: task.id, endId: section.gap!.target })
+                    void loadHistoryPage(task.id, { target: { id: section.gap!.target, kind: 'u' } })
+                  }}>载入中间记录</button></div>}
+                  <TimelineList items={section.items} cwd={task.cwd} taskId={task.id} />
+                </div>)}
               </MdCtx.Provider>
-              {showWorking && (
+              {visible.end < visible.total && <div className="history-page-controls"><button className="btn small" onClick={() => {
+                pendingAnchor.current = scroller.current ? readingAnchor(scroller.current) : null
+                anchorWindow.current = { first: visible.items[0]?.id, last: visible.items.at(-1)?.id }
+                setWindowState({ taskId: task.id, endId: allUsers[Math.min(visible.total, visible.end + 30) - 1]?.id })
+              }}>显示较新的已读记录（还有 {visible.total - visible.end} 轮）</button></div>}
+              {showWorking && visible.end === visible.total && (
                 <div className="working">
                   <span className="dots"><i /><i /><i /></span> Claude 正在工作…
                 </div>
@@ -307,7 +500,7 @@ export function TaskView() {
               {task.source === 'terminal' && items.length > 0 && !running && <div className="hint-line">这是在终端中创建的会话 · 在下方继续对话会沿用同一份历史</div>}
             </div>
           </div>
-          {!loading && <MessageNavigator key={task.id} messages={userMessages} scroller={scroller} onNavigate={navigateMessage} />}
+          <MessageNavigator key={task.id} taskId={task.id} messages={userMessages} scroller={scroller} onNavigate={navigateMessage} />
         </div>
         {showJump && (
           <button className="jump" data-tip="回到最新消息并跟随回复" onClick={followLatest}>

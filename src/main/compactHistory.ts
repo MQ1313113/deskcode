@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs'
 import { readdir, lstat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
+import { setImmediate as yieldHistory } from 'node:timers/promises'
 import { homedir } from 'node:os'
 import { loadShellEnv } from './claude'
 
@@ -123,8 +124,10 @@ export async function expandCompactHistory(sid: string, rows: SessionMessage[], 
       const lines = createInterface({ input, crlfDelay: Infinity })
       let malformed = false
       let pendingInvalid = false
+      let parsed = 0
       try {
         for await (const line of lines) {
+          if (++parsed % 128 === 0) await yieldHistory()
           if (!line.trim()) continue
           // 只允许最后一条未写完；中间坏行必须明确提示。
           if (pendingInvalid) malformed = true
