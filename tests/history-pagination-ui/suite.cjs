@@ -22,6 +22,8 @@ const CASE_NAMES = [
   '刷新期间流式前中后与完整事件去重功能回归',
   '冷开默认到底，延迟图片解码持续跟随；用户小幅上翻后不抢位',
   '代码与diff重内容完整原文可达，屏外不集中格式化且长diff不自动计算',
+  '61轮本地输入与历史近页合并后，原生切走切回最近回复和执行统计不减少',
+  '工具详情展开状态跨原生切换和完整历史重载保留，完整读取仍仅挂载最近30轮',
   '离线安全、冻结preload与可信原生交互审计'
 ]
 const SCROLL = '.task-view .scroller', RETRY = '.task-view [role="alert"] button'
@@ -107,7 +109,9 @@ async function runSuite(win, reports, { fixture: f, events }) {
     // 产品策略已由“恢复历史阅读位置”明确改为“普通进入/切回默认最新”；
     // before/after原证据继续写入state-snapshots，不削弱缓存、原文或IPC断言。
     assert.ok(after.height - after.client - after.top <= 3, '普通A-B-A回到最新而非旧阅读位置')
-    assert.ok(after.top > before.top + 100, '确实离开之前的历史阅读位置')
+    assert.ok(before.height - before.client - before.top > 100, '切走之前确实处于历史阅读位置')
+    assert.equal(after.nodes.filter(x => x.id.startsWith('a-u-')).length, 30, '切回只挂载最新30轮，不能跨不同高度窗口比较scrollTop')
+    assert.ok(after.visible.some(x => x.id === 'a-ai-120:0'), '切回最新回复真实可见')
     await shot('03-cached-a-default-bottom')
   })
   await test(3, async () => {
@@ -137,7 +141,10 @@ async function runSuite(win, reports, { fixture: f, events }) {
     await until(() => evaluate(() => window.__taskStateStore.getState().timelines.a.some(x => x.msgId === 'pagination-stream' && x.text === '分页前中后')), '分页后delta继续')
     const s = await snapshot('older-live-dedup'); originalStill(s, previous)
     assert.equal(s.items.filter(x => x.msgId === 'pagination-stream').length, 1); assert.equal(s.items.filter(x => x.text === full.message.content[0].text).length, 1)
-    assert.equal(s.nodes.filter(x => x.text.includes(full.message.content[0].text)).length, 1); assert.equal(s.tasks.find(t => t.id === 'a').state, 'running')
+    // full属于更早页；有界窗口可以暂不挂载，但正文必须保留且能实际定位查看。
+    await evaluate(async id => { await window.__taskStateStore.getState().jumpTo({ taskId: 'a', kind: 'a', id, q: '' }) }, full.uuid + ':0')
+    const located = await targetVisible(full.uuid + ':0', null)
+    assert.equal(located.nodes.filter(x => x.text.includes(full.message.content[0].text)).length, 1); assert.equal(located.tasks.find(t => t.id === 'a').state, 'running')
     await shot('06-older-live-delta')
   })
   await test(6, async () => {
@@ -284,13 +291,79 @@ async function runSuite(win, reports, { fixture: f, events }) {
     await shot('14-heavy-code-diff-originals')
   })
   await test(14, async () => {
+    await seed({ histories: { a: [], b: historyRows('b', 8) } })
+    const disk = []
+    for (let i = 1; i <= 61; i++) {
+      await evaluate(async i => { const ok = await window.__taskStateStore.getState().sendMessage('第' + i + '轮本地输入', [], []); if (!ok) throw new Error('静态回执发送失败') }, i)
+      const answer = assistant('local-ai-' + i, '第' + i + '轮完整执行回复')
+      f.emitEvent('a', answer)
+      f.emitEvent('a', { type: 'result', uuid: 'local-turn-' + i, session_id: 'a', subtype: 'success', num_turns: i })
+      disk.push(user('disk-user-' + i, '第' + i + '轮本地输入'), answer)
+    }
+    await until(() => evaluate(() => window.__taskStateStore.getState().timelines.a?.filter(x => x.kind === 'turn').length === 61), '61轮真实消息事件已发布')
+    const before = await snapshot('local-61-before-merge')
+    f.histories.a = disk
+    await evaluate(async () => { await window.__taskStateStore.getState().loadHistoryPage('a', { refresh: true }) })
+    await settle(); const merged = await snapshot('local-61-after-merge')
+    assert.equal(merged.items.filter(x => x.kind === 'user').length, 61, '共同输出身份关联，不复制临时输入')
+    assert.equal(merged.nodes.filter(x => x.id.startsWith('disk-user-')).length, 30, '仅挂载最近30轮')
+    for (let i = 32; i <= 61; i++) {
+      assert.ok(merged.nodes.some(x => x.id === 'local-ai-' + i + ':0' && x.text.includes('完整执行回复')), '最近回复未被搬出窗口：' + i)
+      assert.equal(merged.items.filter(x => x.kind === 'turn' && x.id === 'local-turn-' + i && x.numTurns === i).length, 1, '对应执行统计身份保留：' + i)
+      assert.equal(await evaluate(i => { const ai = document.querySelector('[data-tid="local-ai-' + i + ':0"]'); return ai?.nextElementSibling?.classList.contains('turn-line') && ai.nextElementSibling.textContent.trim() === i + ' 步' }, i), true, '对应执行统计仍紧接回复显示：' + i)
+    }
+    assert.deepEqual(merged.items.filter(x => x.kind === 'text'), before.items.filter(x => x.kind === 'text'), '已显示完整回复不减少')
+    const count = pageCalls('a').length
+    await click(taskSelector('b')); await settle(); await click(taskSelector('a')); await settle()
+    const after = await snapshot('local-61-return-a')
+    assert.equal(pageCalls('a').length, count); assert.deepEqual(after.items, merged.items)
+    for (let i = 32; i <= 61; i++) assert.ok(after.nodes.some(x => x.id === 'local-ai-' + i + ':0'), '切回后回复仍在DOM：' + i)
+    await shot('15-local-61-switch-preserves-process')
+  })
+  await test(15, async () => {
+    const rows = []
+    for (let i = 1; i <= 120; i++) {
+      const id = 'switch-tool-' + i
+      rows.push(user('switch-user-' + i, '工具轮次' + i), { type: 'assistant', uuid: 'switch-tool-message-' + i, session_id: 'a', message: { id: 'switch-tool-mid-' + i, content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'printf offline', description: '离线完整执行过程' } }] } }, { type: 'user', uuid: 'switch-tool-result-' + i, session_id: 'a', message: { content: [{ type: 'tool_result', tool_use_id: id, content: '第' + i + '轮完整命令结果' }] } }, assistant('switch-answer-' + i, '工具轮次完整回复' + i))
+    }
+    await seed({ histories: { a: rows, b: historyRows('b', 8) } })
+    const selector = '[data-tid="switch-tool-120"] .tool-head'
+    await click(selector); await settle()
+    assert.equal(await evaluate(s => document.querySelector(s)?.getAttribute('aria-expanded'), selector), 'true')
+    const before = await snapshot('expanded-tool-before-switch')
+    for (let i = 0; i < 2; i++) { await click(taskSelector('b')); await settle(); await click(taskSelector('a')); await settle() }
+    assert.equal(await evaluate(s => document.querySelector(s)?.getAttribute('aria-expanded'), selector), 'true', '原生切回保留手动展开')
+    await until(() => evaluate(() => document.querySelector('[data-tid="switch-tool-120"] .tool-body')?.innerText.includes('第120轮完整命令结果')), '完整执行结果可见')
+    assert.deepEqual((await observe()).items, before.items)
+    await evaluate(async () => { await window.__taskStateStore.getState().reloadHistory('a') }); await settle()
+    const full = await snapshot('full-history-still-paged')
+    assert.equal(full.items.filter(x => x.kind === 'user').length, 120)
+    assert.equal(full.nodes.filter(x => x.id.startsWith('switch-user-')).length, 30)
+    assert.equal(full.nodes.filter(x => x.id.startsWith('switch-tool-')).length, 30)
+    assert.equal(await evaluate(s => document.querySelector(s)?.getAttribute('aria-expanded'), selector), 'true')
+    assert.ok(!full.nodes.some(x => x.id === 'switch-user-1'))
+    await shot('16-expanded-tool-and-full-history-paged')
+    const sessions = historyRows('a', 120)
+    for (const row of sessions.slice(2)) row.session_id = 'older-session'
+    sessions.splice(2, 0, { type: 'desk_session', kind: 'fresh', sessionId: 'older-session', at: 2 })
+    await seed({ histories: { a: sessions, b: historyRows('b', 8) } })
+    await evaluate(async () => { await window.__taskStateStore.getState().showSessions('a', 'older-session') })
+    await until(() => evaluate(() => { const el = document.querySelector('[data-session-id="older-session"]'), root = document.querySelector('.task-view .scroller'); if (!el || !root) return false; const r = el.getBoundingClientRect(), s = root.getBoundingClientRect(); return r.bottom > s.top && r.top < s.bottom }), '完整历史旧会话边界实际进入可见区')
+    const oldSession = await snapshot('full-history-old-session-visible')
+    assert.equal(oldSession.items.filter(x => x.kind === 'user').length, 120)
+    assert.ok(oldSession.nodes.some(x => x.id === 'a-u-002'), '会话边界后的早期用户轮已挂载')
+    assert.ok(oldSession.nodes.filter(x => x.id.startsWith('a-u-')).length <= 60, '查看旧会话仍有界挂载')
+    assert.ok(!oldSession.nodes.some(x => x.id === 'a-u-120'), '未恢复全量时间线')
+    await shot('16-full-history-old-session-visible')
+  })
+  await test(16, async () => {
     assert.deepEqual(events.filter(e => e.kind === 'forbidden-operation'), []); assert.deepEqual(n.errors, [])
     assert.equal(await evaluate(() => Object.isFrozen(window.api)), true)
     assert.ok(n.inputs.some(i => i.type === 'wheel')); assert.ok(n.inputs.some(i => i.selector === RETRY)); assert.ok(n.inputs.some(i => /任务.*b/.test(i.selector)))
     assert.ok(n.inputs.every(i => i.trusted && (['keydown', 'input'].includes(i.type) || i.matched)), '全部点击/滚轮为命中目标可信输入；按键/文字为可信原生输入')
     const loadedModules = Object.keys(require.cache), forbiddenModules = loadedModules.filter(p => /[\\/]src[\\/]main[\\/]|[\\/]out[\\/]main[\\/]|[\\/]node_modules[\\/]@anthropic-ai[\\/]/.test(p))
     fs.writeFileSync(path.join(reports, 'module-audit.json'), JSON.stringify({ forbiddenModules, loadedModules }, null, 2) + '\n'); assert.deepEqual(forbiddenModules, [])
-    assert.equal(f.calls.filter(c => c.channel === 'tasks:send').length, 0)
+    assert.ok(audits.some(a => a.calls.filter(c => c.channel === 'tasks:send').length === 61), '发送只在专门场景走明确静态夹具，禁止生产模型')
   })
   fs.writeFileSync(path.join(reports, 'ipc-audit-by-test.json'), JSON.stringify(audits, null, 2) + '\n')
   return n.finish({ version: process.env.DC_PAGINATION_UI_VERSION, scope: '真实生产renderer/CSS/store/preload；独立离线Electron封套和受控historyPage IPC；兼容刷新回归用真实tasks:history；无生产main/SDK/CLI或模型/网络。', caveat: '仅当前Linux主机UI离线验收；不证明后端磁盘、真实SDK、重启恢复或用户Mac性能；不等同于执行旧history UI六项套件。' })

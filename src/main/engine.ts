@@ -494,7 +494,7 @@ export const isBroadDir = (dir: string) => {
   return k === pathKey(homedir()) || k.split('/').filter(Boolean).length < 2
 }
 type CreateTaskParams = { id?: string; cwd: string; text: string; images: ImageAttachment[]; files?: FileAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }
-export function createTask(p: CreateTaskParams): Promise<{ task: TaskListItem; warning?: string }> {
+export function createTask(p: CreateTaskParams): Promise<{ task: TaskListItem; warning?: string; messageId: string }> {
   const id = p.id || randomUUID()
   return withTaskInput(id, () => createTaskUnlocked({ ...p, id }))
 }
@@ -509,7 +509,7 @@ async function validateEffortChoice(cwd: string, model: string, effort: TaskEffo
   const error = effortError(effort, list.source === 'cli' ? effortModelFor(model, list.models) : undefined)
   if (error) throw new Error(error)
 }
-async function createTaskUnlocked(p: CreateTaskParams): Promise<{ task: TaskListItem; warning?: string }> {
+async function createTaskUnlocked(p: CreateTaskParams): Promise<{ task: TaskListItem; warning?: string; messageId: string }> {
   if (!isPermissionMode(p.permissionMode)) throw new Error('无效的权限模式，请选择每次询问、自动接受编辑、计划模式或完全放行。')
   assertDir(p.cwd)
   if (!isTrusted(p.cwd)) throw new Error('UNTRUSTED')
@@ -539,12 +539,13 @@ async function createTaskUnlocked(p: CreateTaskParams): Promise<{ task: TaskList
   touchProject(p.cwd)
   oplog('user', 'task.create', { taskId: id, cwd, detail: `${title} · 模式 ${p.permissionMode}${p.model ? ' · 模型 ' + p.model : ''}${effort ? ' · 推理强度 ' + effort : ''} · 记忆${MEMORY_LABEL[memory]}${cwd !== p.cwd ? '' : ' · 直接在项目文件夹里'}` })
   const rt = await startRuntime(id, cwd, false, p.permissionMode, p.model)
-  try { await pushUser(rt, p.text, p.images, files) } catch (error) {
+  let messageId: string
+  try { messageId = await pushUser(rt, p.text, p.images, files) } catch (error) {
     retireRuntime(rt, '首条消息未通过发送前检查。')
     emit('tasks:changed', null)
     throw error
   }
-  return { task: taskItem(id)!, warning }
+  return { task: taskItem(id)!, warning, messageId }
 }
 const MEMORY_LABEL: Record<MemoryMode, string> = { project: '按项目', task: '按任务', off: '不记' }
 /** 下一条消息会在哪个文件夹里运行（发送前检查是否已信任用）。原文件夹已经不在、也没法改到项目文件夹里继续时返回 null */
@@ -652,7 +653,7 @@ async function sendMessageUnlocked(taskId: string, text: string, images: ImageAt
     if (!commands.some((c) => c.name === 'compact')) throw new Error('当前 Claude Code 未提供原生压缩命令。')
     rt.manualCompact = true
   }
-  try { await pushUser(rt, text, images, files) } catch (error) {
+  try { return await pushUser(rt, text, images, files) } catch (error) {
     rt.manualCompact = false
     throw error
   }
@@ -749,6 +750,7 @@ async function pushUser(rt: Runtime, text: string, images: ImageAttachment[], fi
   rt.turns.enqueue({ uuid, message: { type: 'user', uuid, message: { role: 'user', content: buildContent(text, images, files) }, parent_tool_use_id: null }, files, compact: !!rt.manualCompact })
   dispatchNext(rt)
   syncState(rt)
+  return uuid
 }
 
 /** 运行中补充只在下轮执行：一个 SDK 输入对应一个 result，兼容无 uuid 的旧 CLI。 */

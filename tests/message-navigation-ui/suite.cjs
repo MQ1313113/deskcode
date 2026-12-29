@@ -320,7 +320,10 @@ async function runSuite(win, reports, { fixture: f, events }) {
     await click('.task-view .jump')
     await until(async () => { const s = await state(); return s.scroll.distance <= 3 && !s.jump && s.currentIds[0] === 'clamp:last' }, '原生回底按钮清除阅读 pin 并恢复末条当前项')
     const resumed = await snap('bottom-clamp-explicit-follow', 'clamp:reading')
-    assert.ok(resumed.scroll.top > held.scroll.top + 500, '回底按钮必须实际移动到最新回复')
+    // 回底从阅读双页切回最新单页，窗口高度会变；不能跨窗口比较绝对scrollTop。
+    const latest = await evaluate(id => { const el = document.querySelector('[data-tid="s:' + id + ':0"]'), root = document.querySelector('.task-view .scroller'); return { bottom: el?.getBoundingClientRect().bottom, top: root?.getBoundingClientRect().top, end: root?.getBoundingClientRect().bottom, users: root?.querySelectorAll('.msg-user').length } }, id)
+    assert.equal(latest.users, 30, '回底恢复最近单页，而非继续挂载全部历史')
+    assert.ok(latest.bottom > latest.top && latest.bottom <= latest.end + 3, '回底按钮必须实际显示最新回复尾部')
     let after
     for (let i = 0; i < 5; i++) {
       after = await streamDelta(id, '回底后继续增量', i)

@@ -61,6 +61,8 @@ const TaskPanel = memo(function TaskPanel({ preview, ...props }: { preview: bool
 
 const STATE_LABEL: Record<string, string> = { idle: '空闲', running: '运行中', waiting: '等待你确认', error: '出错' }
 
+const PAGE_TURNS = 30
+
 // 分页会原位提升 toolIndex 指向的工具；渲染层保留不可变快照，避免同引用穿过 Item/TaskPanel memo。
 // 未变化的工具仍复用快照，连续 text delta 不应让全部旧工具重新渲染。
 const toolSnapshots = new WeakMap<typeof EMPTY_ITEMS[number], typeof EMPTY_ITEMS[number]>()
@@ -96,7 +98,7 @@ function findTarget(root: HTMLElement, id: string | undefined, kind: string, q: 
 export function TaskView() {
   const task = useStore(selectActiveTask)
   const sourceItems = useStore((s) => (task ? (s.timelines[task.id] ?? EMPTY_ITEMS) : EMPTY_ITEMS))
-  const items = useMemo(() => sourceItems.map(renderSnapshot), [sourceItems])
+  const items = sourceItems
   const loading = useStore((s) => (task ? !!s.loadingHistory[task.id] : false))
   const historyIssue = useStore((s) => (task ? s.historyIssue[task.id] : undefined))
   const paging = useStore((s) => task ? s.historyPaging[task.id] : undefined)
@@ -146,10 +148,17 @@ export function TaskView() {
   const [title, setTitle] = useState('')
   const messageFlash = useRef<{ element: HTMLElement; timer: ReturnType<typeof setTimeout> } | null>(null)
   const pendingNavigation = useRef<{ taskId: string; id: string; seq?: number; resolve: (receipt: NavigationReceipt | null) => void } | null>(null)
-  const [windowState, setWindowState] = useState<{ taskId?: string; endId?: string }>({})
+  const [windowState, setWindowState] = useState<{ taskId?: string; endId?: string; boundaryId?: string }>({})
   const pendingAnchor = useRef<ReadingPosition | null>(null)
   const anchorWindow = useRef<{ first?: string; last?: string } | null>(null)
   const endId = windowState.taskId === taskId ? windowState.endId : undefined
+  const boundaryId = windowState.taskId === taskId ? windowState.boundaryId : undefined
+  const sessionBoundary = useMemo(() => {
+    if (sessionJump && sessionJump.taskId === taskId) return sessionJump.sessionId
+      ? items.find((item) => item.kind === 'session' && item.sessionId === sessionJump.sessionId)
+      : items.findLast((item) => item.kind === 'session')
+    return boundaryId ? items.find((item) => item.kind === 'session' && item.id === boundaryId) : undefined
+  }, [items, sessionJump, taskId, boundaryId])
   const allUsers = useMemo(() => items.filter((item) => item.kind === 'user'), [items])
   const userMessages: UserMessage[] = useMemo(() => {
     const directory = paging?.users ?? []
@@ -159,18 +168,29 @@ export function TaskView() {
   }, [paging?.users, allUsers])
   const visible = useMemo(() => {
     let focusEnd = endId
+    let boundaryTurn: number | undefined
     if (jump && jump.taskId === taskId && jump.id) {
       const targetId = jump.id
       const contains = (item: typeof items[number]): boolean => item.id === targetId || ((item.kind === 'text' || item.kind === 'thinking') && item.msgId === targetId) || (item.kind === 'tool' && !!item.children?.some(contains))
-      const at = items.findIndex(contains)
+        const at = items.findIndex(contains)
       if (at >= 0) {
         const users = items.filter((item) => item.kind === 'user')
         const turn = items.slice(0, at + 1).filter((item) => item.kind === 'user').length - 1
-        focusEnd = users[Math.min(users.length - 1, Math.max(0, turn) + 30)]?.id
+        focusEnd = users[Math.min(users.length - 1, Math.max(0, turn) + PAGE_TURNS - 1)]?.id
       }
+    } else if (sessionBoundary) {
+      // 分隔线在下一条 user 之前，切窗时属于前一轮；首条 user 之前则属于序言。
+      const at = items.indexOf(sessionBoundary)
+      boundaryTurn = Math.max(0, items.slice(0, at).filter((item) => item.kind === 'user').length - 1)
+      focusEnd = allUsers[Math.min(allUsers.length - 1, boundaryTurn + PAGE_TURNS - 1)]?.id
     }
-    return historyWindow(items, focusEnd, paging?.full ? Math.max(allUsers.length, 60) : 60)
-  }, [items, endId, jump, taskId, historyWindow, paging?.full, allUsers.length])
+    // full 只说明数据已完整读取，不是全量挂载许可；先按原条目的完整组切窗。
+    // 上翻/定位时保留相邻两页缓冲，让前插后的原阅读锚点仍在窗口里。
+    let window = historyWindow(items, focusEnd, focusEnd ? PAGE_TURNS * 2 : PAGE_TURNS)
+    // 后方超长执行组可能扩展 end 并把前邻轮推出60轮缓冲；只扩至边界，不能拆组。
+    if (boundaryTurn !== undefined && window.start > boundaryTurn) window = historyWindow(items, focusEnd, window.end - boundaryTurn)
+    return { ...window, items: window.items.map(renderSnapshot) }
+  }, [items, endId, jump, taskId, historyWindow, sessionBoundary, allUsers])
   const sections = useMemo(() => {
     const ranks = new Map((paging?.users ?? []).map((item, i) => [item.id, i]))
     const parts: { items: typeof items; gap?: { count: number; target: string } }[] = []
@@ -193,9 +213,9 @@ export function TaskView() {
 
   const loadOlder = useCallback(async (manual = false) => {
     const root = scroller.current
-    if (!taskId || !root || paging?.loading || loading || paging?.full) return
+    if (!taskId || !root || paging?.loading || loading) return
     if (!manual && (historyIssue || paging?.failed)) return
-    if (!visible.start && (!paging?.hasMore || !paging.before)) return
+    if (!visible.start && (paging?.full || !paging?.hasMore || !paging.before)) return
     pendingAnchor.current = readingAnchor(root)
     anchorWindow.current = { first: visible.items[0]?.id, last: visible.items.at(-1)?.id }
     stick.current = false
@@ -203,7 +223,7 @@ export function TaskView() {
     scrollMode.current = 'reading'
     setShowJump(true)
     if (visible.start > 0) {
-      const next = Math.max(60, visible.end - 30)
+      const next = Math.max(PAGE_TURNS * 2, visible.end - PAGE_TURNS)
       setWindowState({ taskId, endId: allUsers[next - 1]?.id })
     } else {
       // 固定窗口下沿；前插后保留当前阅读锚点，而不是跟随 loading 变化贴底。
@@ -380,17 +400,31 @@ export function TaskView() {
 
   // 合并历史不另开会话页；定位新会话分隔线，老会话仍直接显示在上方。
   useEffect(() => {
-    if (!sessionJump || sessionJump.taskId !== task?.id || loading) return
-    const timer = setTimeout(() => {
+    if (!sessionJump || sessionJump.taskId !== task?.id || loading || paging?.loading) return
+    let tries = 0
+    let timer: ReturnType<typeof setTimeout>
+    const run = () => {
+      const state = useStore.getState()
+      if (state.activeId !== sessionJump.taskId || state.view !== 'task' || state.sessionJump?.seq !== sessionJump.seq) return
       const root = scroller.current
       if (!root) return
       const boundaries = [...root.querySelectorAll<HTMLElement>('[data-session-id]')]
-      const el = sessionJump.sessionId ? boundaries.find((x) => x.dataset.sessionId === sessionJump.sessionId) : boundaries[boundaries.length - 1]
+      const el = sessionBoundary ? boundaries.find((x) => x.dataset.tid === sessionBoundary.id)
+        : sessionJump.sessionId ? boundaries.find((x) => x.dataset.sessionId === sessionJump.sessionId) : boundaries[boundaries.length - 1]
+      // 已在缓存找到的边界必须先挂载，不能把暂时缺失DOM当作成功滚顶并清掉目标。
+      if (sessionBoundary && !el) {
+        if (tries++ < 8) timer = setTimeout(run, 150)
+        return
+      }
+      pendingAnchor.current = null
+      anchorWindow.current = null
       stick.current = false
       readingMessage.current = true
       scrollMode.current = 'navigation'
       setShowJump(true)
       if (el) {
+        const lastUser = visible.items.findLast((item) => item.kind === 'user')
+        setWindowState({ taskId: sessionJump.taskId, endId: lastUser?.id, boundaryId: sessionBoundary?.id })
         el.scrollIntoView({ block: 'center' })
         flashMessage(el)
       } else {
@@ -400,9 +434,10 @@ export function TaskView() {
       programTop.current = root.scrollTop
       viewportAnchor.current = readingAnchor(root)
       useStore.setState({ sessionJump: null })
-    }, 80)
+    }
+    timer = setTimeout(run, 80)
     return () => clearTimeout(timer)
-  }, [sessionJump, task?.id, loading, items, flashMessage])
+  }, [sessionJump, task?.id, loading, paging?.loading, items, visible.items, sessionBoundary, flashMessage])
 
   if (!task) return null
   const running = task.state === 'running' || task.state === 'waiting'
@@ -537,7 +572,7 @@ export function TaskView() {
             }}
           >
             <div className="column" ref={column}>
-              {!paging?.full && (visible.start > 0 || paging?.hasMore || paging?.loading) && (
+              {(visible.start > 0 || (!paging?.full && (paging?.hasMore || paging?.loading))) && (
                 <div className="history-page-controls">
                   <button className="btn small" disabled={!!paging?.loading || !!historyIssue || !!paging?.failed} onClick={() => void loadOlder(true)}>{paging?.loading ? '正在载入历史页…' : visible.start > 0 ? '显示较早的已读记录' : '载入更早记录'}</button>
                 </div>
@@ -623,7 +658,7 @@ export function TaskView() {
           </div>
         </div>
       </div>
-      {(preview || rightOpen) && <TaskPanel preview={!!preview} taskId={task.id} items={items} cwd={task.cwd} />}
+      {(preview || rightOpen) && <TaskPanel preview={!!preview} taskId={task.id} items={items.map(renderSnapshot)} cwd={task.cwd} />}
     </div>
   )
 }

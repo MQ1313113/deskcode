@@ -68,12 +68,25 @@ function toolResultToText(content: any): string {
   return JSON.stringify(content)
 }
 
+type ToolItem = Extract<TItem, { kind: 'tool' }>
+// 引用随浅拷贝更新，父链保持稳定；同 ID 的根工具与不同父容器中的工具互不覆盖。
+interface ToolRef {
+  item: ToolItem
+  sessionId: string
+  parent?: ToolRef
+  children: Map<string, ToolRef>
+}
+
 export class TimelineBuilder {
   items: TItem[] = []
   private msgId = '' // 当前流式消息 id
   private opts: BuilderOptions
   private toolBlocks = new Map<number, { id: string; parts: string[] }>()
   private toolIndex = new Map<string, TItem & { kind: 'tool' }>()
+  private rootTools = new Map<string, ToolRef>()
+  private toolsById = new Map<string, Set<ToolRef>>()
+  private toolRefs = new WeakMap<ToolItem, ToolRef>()
+  private indexedItems: TItem[] | null = null
   private riskKeys = new Set<string>()
   private sessionId: string
   private statusCompactId = ''
@@ -87,10 +100,85 @@ export class TimelineBuilder {
     this.opts = { ...this.opts, history: on }
   }
 
+  /** 分页只补工具索引，不回放消息或追加展示条目；后续实时结果仍能更新同一工具。 */
+  registerHistoryTools(items: TItem[]) {
+    this.syncVisibleTools()
+    this.indexTools(items, false)
+  }
+
+  private syncToolAlias(id: string) {
+    const refs = this.toolsById.get(id)
+    const ref = this.rootTools.get(id) ?? (refs?.size === 1 ? refs.values().next().value : undefined)
+    // SDK 只提供直接父 ID；多个嵌套父同 ID 时不能凭首项猜父链。
+    if (ref) this.toolIndex.set(id, ref.item)
+    else this.toolIndex.delete(id)
+  }
+
+  private indexTool(item: ToolItem, parent?: ToolRef, visible = false): ToolRef {
+    const tools = parent?.children ?? this.rootTools
+    let ref = tools.get(item.id)
+    if (!ref) {
+      ref = { item, parent, sessionId: this.sessionId, children: new Map() }
+      tools.set(item.id, ref)
+      let refs = this.toolsById.get(item.id)
+      if (!refs) this.toolsById.set(item.id, refs = new Set())
+      refs.add(ref)
+    } else if (visible) ref.item = item
+    this.toolRefs.set(item, ref)
+    this.syncToolAlias(item.id)
+    return ref
+  }
+
+  private indexTools(items: TItem[], visible: boolean) {
+    const markers = items.filter((item) => item.kind === 'session')
+    // 全树包含当前会话 marker 时，marker 之前不能默认为当前会话。
+    const initial = markers.length
+      ? markers.some((item) => item.sessionId === this.sessionId) ? '' : this.opts.sessionId ?? ''
+      : this.sessionId
+    const stack: { items: TItem[]; pos: number; session: string; marked: boolean; parent?: ToolRef }[] = [
+      { items, pos: 0, session: initial, marked: false }
+    ]
+    while (stack.length) {
+      const frame = stack[stack.length - 1]
+      if (frame.pos === frame.items.length) { stack.pop(); continue }
+      const item = frame.items[frame.pos++]
+      if (item.kind === 'session') { frame.session = item.sessionId; frame.marked = true; continue }
+      if (item.kind !== 'tool') continue
+      const session = frame.marked ? frame.session : this.toolRefs.get(item)?.sessionId ?? frame.session
+      if (session !== this.sessionId) continue
+      const ref = this.indexTool(item, frame.parent, visible)
+      if (item.children) stack.push({ items: item.children, pos: 0, session, marked: true, parent: ref })
+    }
+  }
+
+  private syncVisibleTools() {
+    if (this.indexedItems === this.items) return
+    this.indexTools(this.items, true)
+    this.indexedItems = this.items
+  }
+
+  private parentTool(id: string): ToolRef | undefined {
+    const item = this.toolIndex.get(id)
+    const ref = item ? this.toolRefs.get(item) : undefined
+    return ref?.sessionId === this.sessionId ? ref : undefined
+  }
+
+  private findTool(id: string, parent?: string | null): ToolItem | undefined {
+    this.syncVisibleTools()
+    return (parent ? this.parentTool(parent)?.children : this.rootTools)?.get(id)?.item
+  }
+
+  private clearTools() {
+    this.toolIndex.clear()
+    this.rootTools.clear()
+    this.toolsById.clear()
+    this.indexedItems = this.items
+  }
+
   /** 追加一条本地创建的用户消息（实时场景，SDK 不回显用户文本） */
-  addUser(text: string, images: string[] = [], files: FileAttachment[] = [], ts = Date.now()) {
+  addUser(text: string, images: string[] = [], files: FileAttachment[] = [], ts = Date.now(), id = nid('u')) {
     this.riskKeys.clear()
-    this.items = [...this.items, { kind: 'user', id: nid('u'), text, images, files: files.length ? files : undefined, ts }]
+    this.items = [...this.items, { kind: 'user', id, text, images, files: files.length ? files : undefined, ts }]
   }
 
   addNotice(level: 'info' | 'warn' | 'error', text: string) {
@@ -144,7 +232,13 @@ export class TimelineBuilder {
   /** 应用一条 SDK 消息，返回是否有变化 */
   apply(m: any): boolean {
     if (!m || typeof m !== 'object') return false
-    if (!m.parent_tool_use_id && typeof m.session_id === 'string') this.sessionId = m.session_id
+    if (!m.parent_tool_use_id && typeof m.session_id === 'string' && m.session_id !== this.sessionId) {
+      if (this.sessionId) {
+        this.clearTools()
+        this.toolBlocks.clear()
+      } else for (const refs of this.toolsById.values()) for (const ref of refs) ref.sessionId = m.session_id
+      this.sessionId = m.session_id
+    }
     switch (m.type) {
       case 'desk_session':
         if (m.kind !== 'fork' && m.kind !== 'fresh') return false
@@ -153,7 +247,7 @@ export class TimelineBuilder {
         this.sessionId = m.sessionId
         this.statusCompactId = ''
         this.toolBlocks.clear()
-        this.toolIndex.clear()
+        this.clearTools()
         this.items = [...this.items, { kind: 'session', id: `session:${m.sessionId}:${m.at}`, sessionId: m.sessionId, sessionKind: m.kind, ts: m.at }]
         return true
       case 'stream_event':
@@ -173,8 +267,9 @@ export class TimelineBuilder {
 
   // ---------- 内部：容器定位（支持子代理嵌套） ----------
   private container(parent: string | null | undefined): TItem[] {
+    this.syncVisibleTools()
     if (parent) {
-      const t = this.toolIndex.get(parent)
+      const t = this.parentTool(parent)?.item
       if (t) {
         if (!t.children) t.children = []
         return t.children
@@ -186,34 +281,51 @@ export class TimelineBuilder {
   private commit(parent: string | null | undefined) {
     // 触发 React 重渲染：浅拷贝受影响的路径
     if (parent) {
-      const t = this.toolIndex.get(parent)
+      const t = this.parentTool(parent)?.item
       if (t) {
         const copy = { ...t, children: t.children ? [...t.children] : [] }
-        this.replaceTool(copy)
+        this.replaceTool(t, copy)
       }
     }
     this.items = [...this.items]
+    this.indexedItems = this.items
   }
 
-  private replaceTool(copy: TItem & { kind: 'tool' }) {
-    this.toolIndex.set(copy.id, copy)
-    const swap = (arr: TItem[]): boolean => {
-      for (let i = 0; i < arr.length; i++) {
-        const it = arr[i]
-        if (it.kind === 'tool') {
-          if (it.id === copy.id) {
-            arr[i] = copy
-            return true
+  private replaceTool(target: ToolItem, copy: ToolItem): boolean {
+    const ref = this.toolRefs.get(target)
+    if (!ref || ref.sessionId !== this.sessionId || ref.item !== target) return false
+    // 按已选对象寻找路径，绝不从全树按 ID 替换第一个同名工具。
+    const stack: { arr: TItem[]; pos: number; owner?: ToolItem; slot?: number }[] = [{ arr: this.items, pos: 0 }]
+    while (stack.length) {
+      const frame = stack[stack.length - 1]
+      if (frame.pos === frame.arr.length) { stack.pop(); continue }
+      const slot = frame.pos++
+      const item = frame.arr[slot]
+      if (item === target) {
+        let next = [...frame.arr]
+        next[slot] = copy
+        ref.item = copy
+        this.toolRefs.set(copy, ref)
+        this.syncToolAlias(copy.id)
+        for (let i = stack.length - 1; i > 0; i--) {
+          const child = stack[i], outer = stack[i - 1], owner = child.owner!
+          const ancestor: ToolItem = { ...owner, children: next }
+          const ownerRef = this.toolRefs.get(owner)
+          if (ownerRef?.item === owner && ownerRef.sessionId === this.sessionId) {
+            ownerRef.item = ancestor
+            this.toolRefs.set(ancestor, ownerRef)
+            this.syncToolAlias(ancestor.id)
           }
-          if (it.children && swap(it.children)) {
-            arr[i] = { ...it }
-            return true
-          }
+          next = [...outer.arr]
+          next[child.slot!] = ancestor
         }
+        this.items = next
+        this.indexedItems = this.items
+        return true
       }
-      return false
+      if (item.kind === 'tool' && item.children) stack.push({ arr: item.children, pos: 0, owner: item, slot })
     }
-    swap(this.items)
+    return false
   }
 
   // ---------- 流式事件 ----------
@@ -239,9 +351,9 @@ export class TimelineBuilder {
           return true
         }
         if (b?.type === 'tool_use') {
-          if (!this.toolIndex.has(b.id)) {
+          if (!this.findTool(b.id)) {
             const t: TItem & { kind: 'tool' } = { kind: 'tool', id: b.id, name: b.name, input: b.input ?? {}, status: 'running', ts: now, msgId: this.msgId }
-            this.toolIndex.set(b.id, t)
+            this.indexTool(t)
             this.toolBlocks.set(idx, { id: b.id, parts: [] })
             this.items = [...this.items, t]
             return true
@@ -275,12 +387,12 @@ export class TimelineBuilder {
         const block = this.toolBlocks.get(ev.index)
         if (block) {
           this.toolBlocks.delete(ev.index)
-          const tool = this.toolIndex.get(block.id)
+          const tool = this.findTool(block.id)
           if (!tool || tool.status !== 'running' || !block.parts.length) return false
           let input: unknown
           try { input = JSON.parse(block.parts.join('')) } catch { return false }
           if (!input || typeof input !== 'object' || Array.isArray(input)) return false
-          this.replaceTool({ ...tool, input })
+          this.replaceTool(tool, { ...tool, input })
           this.items = [...this.items]
           return true
         }
@@ -314,9 +426,10 @@ export class TimelineBuilder {
       return true
     }
     let changed = false
-    const arr = this.container(parent)
+    let arr = this.container(parent)
 
     blocks.forEach((b, i) => {
+      arr = this.container(parent)
       if (b.type === 'text') {
         const text: string = b.text ?? ''
         if (!text.trim()) {
@@ -348,15 +461,17 @@ export class TimelineBuilder {
         else arr.push(item)
         changed = true
       } else if (b.type === 'tool_use') {
-        const existing = this.toolIndex.get(b.id)
+        // 不知道/歧义父容器的工具消息不能误接到根工具。
+        if (parent && !this.parentTool(parent)) return
+        const existing = this.findTool(b.id, parent)
         if (existing) {
-          for (const [index, block] of this.toolBlocks) if (block.id === b.id) this.toolBlocks.delete(index)
+          if (!parent) for (const [index, block] of this.toolBlocks) if (block.id === b.id) this.toolBlocks.delete(index)
           const copy: TItem & { kind: 'tool' } = { ...existing, name: b.name, input: b.input ?? {} }
-          this.replaceTool(copy)
+          this.replaceTool(existing, copy)
           // 若 existing 位于 arr 内，replaceTool 已处理；否则忽略
         } else {
           const t: TItem & { kind: 'tool' } = { kind: 'tool', id: b.id, name: b.name, input: b.input ?? {}, status: 'running', ts, msgId: mid }
-          this.toolIndex.set(b.id, t)
+          this.indexTool(t, parent ? this.parentTool(parent) : undefined)
           arr.push(t)
         }
         changed = true
@@ -383,7 +498,7 @@ export class TimelineBuilder {
       const images: string[] = []
       for (const b of content) {
         if (b.type === 'tool_result') {
-          const t = this.toolIndex.get(b.tool_use_id)
+          const t = this.findTool(b.tool_use_id, parent)
           if (t) {
             const copy: TItem & { kind: 'tool' } = {
               ...t,
@@ -392,8 +507,7 @@ export class TimelineBuilder {
               resultData: m.tool_use_result ?? m.toolUseResult,
               endTs: ts
             }
-            this.replaceTool(copy)
-            changed = true
+            changed = this.replaceTool(t, copy) || changed
           }
         } else if (b.type === 'text') {
           texts.push(b.text ?? '')
@@ -461,7 +575,11 @@ export class TimelineBuilder {
     ]
     // 收尾：把仍在 running 的工具标为完成/中断（如被打断）
     if (m.subtype === 'error_during_execution') {
-      this.items = this.items.map((x) => (x.kind === 'tool' && x.status === 'running' ? ({ ...x, status: 'error', result: x.result ?? '已中断' } as TItem) : x))
+      this.syncVisibleTools()
+      for (const ref of this.rootTools.values()) {
+        const tool = ref.item
+        if (tool.status === 'running') this.replaceTool(tool, { ...tool, status: 'error', result: tool.result ?? '已中断' })
+      }
     }
     // 流式残留占位清理
     this.items = this.items.filter((x) => !((x.kind === 'text' || x.kind === 'thinking') && x.streaming && !x.final && !x.text.trim()))

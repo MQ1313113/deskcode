@@ -69,7 +69,7 @@ async function fixture(initial = [task(), task('b')]) {
       list: async () => structuredClone(f.initial), pending: async () => [], commands: async () => [], context: async (id) => { f.ancillary.push(['context', id]); return null },
       historyPage: (id, request) => { f.calls.push({ id, request: plain(request) }); return f.request ? f.request(id, request) : Promise.resolve(structuredClone(f.next)) },
       history: async (id) => { f.fullCalls.push(id); return f.history ? f.history(id) : structuredClone(page(1, 120).messages) },
-      runDir: async () => '/offline', send: async () => ({ ok: true }),
+      runDir: async () => '/offline', send: async () => f.sendResult ?? ({ ok: true }),
       recover: async () => ({ ok: true }), compact: async () => ({ ok: true })
     },
     projects: { recent: async () => [], isTrusted: async () => true, state: async () => ({ mine: [], hidden: [], names: {}, missing: [], pinned: [], order: [], prefs: {} }) },
@@ -229,7 +229,7 @@ test('缓存120轮只挂载最多60完整轮；未显示消息仍可定位到窗
   const w = f.window(f.items()); assert.equal(w.items.filter((x) => x.kind === 'user').length, 60); assert.equal(w.start, 60)
   assert.equal(w.items[0].id, 'u61'); assert.equal(w.items.at(-1).id, 'a120:0')
   const tree = renderView(f.store), timeline = walk(tree).find((x) => x.type === 'TimelineList'), nav = walk(tree).find((x) => x.type === 'MessageNavigator')
-  assert.equal(timeline.props.items.filter((x) => x.kind === 'user').length, 60); assert.equal(nav.props.messages.length, 120)
+  assert.equal(timeline.props.items.filter((x) => x.kind === 'user').length, 30); assert.equal(nav.props.messages.length, 120)
   await f.state().jumpTo({ taskId: 'a', id: 'u2', q: '重复正文', kind: 'u' })
   const target = walk(renderView(f.store)).find((x) => x.type === 'TimelineList')
   assert.ok(target.props.items.some((x) => x.id === 'u2')); assert.ok(target.props.items.filter((x) => x.kind === 'user').length <= 60)
@@ -303,6 +303,8 @@ test('Electron 丢失 code 但保留中文过期消息时，重试也必须明�
 
 test('target 旧页与近页之间的未载区间明确显示，点击补载仍使用目标页协议', async () => {
   const f = await fixture(); await f.load(); await f.load(page(1, 30, { targetFound: true }), { target: { id: 'u2', kind: 'u' } })
+  // 普通进入只挂载最近一页；实际定位旧消息后才显示相邻页缓冲及其未载缺口。
+  await f.state().jumpTo({ taskId: 'a', id: 'u2', kind: 'u', q: '重复正文' })
   const tree = renderView(f.store), nodes = walk(tree)
   const gap = nodes.find((node) => node.props?.className?.includes('history-page-gap'))
   assert.ok(gap)
@@ -664,4 +666,112 @@ test('近页未完成就切离，旧任务附带查询不启动且后台页可�
   assert.equal(f.state().activeId, 'b'); assert.ok(f.items('a').length > 0)
   assert.equal(f.ancillary.length, count)
   assert.ok(!f.ancillary.some(x => ['outputs', 'context'].includes(x[0]) && x[1] === 'a'))
+})
+
+// 2026-12-29：以切换前后的整轮执行内容为验收，不只统计 user 数量。
+const mountedItems = (store) => walk(renderView(store)).filter((node) => node.type === 'TimelineList').flatMap((node) => node.props.items)
+
+test('完整历史兼容读取后界面仍只挂载最近30轮，不因full标记渲染全部历史', async () => {
+  const f = await fixture(); await f.state().reloadHistory('a')
+  assert.equal(f.items().filter((item) => item.kind === 'user').length, 120)
+  assert.equal(mountedItems(f.store).filter((item) => item.kind === 'user').length, 30)
+  assert.ok(mountedItems(f.store).some((item) => item.id === 'u120'))
+  assert.ok(!mountedItems(f.store).some((item) => item.id === 'u1'))
+})
+
+test('工具快照不丢完整组边界：61条排队输入的同一执行组不被渲染窗口截断', async () => {
+  const f = await fixture()
+  const rows = [user(1), toolUse('indivisible-group'), ...page(2, 61).messages, toolResult('indivisible-group', '整组最终结果')]
+  await f.load(customPage(rows, directory(61)))
+  const mounted = mountedItems(f.store)
+  assert.equal(mounted.filter((item) => item.kind === 'user').length, 61)
+  assert.ok(mounted.some((item) => item.id === 'indivisible-group' && item.result === '整组最终结果'))
+})
+
+test('切走再切回保留最近整轮的思考、回复、工具结果及统计，不重复请求历史', async () => {
+  const f = await fixture()
+  await f.load(customPage([user(1), assistant('initial', '已有完整回复')]))
+  await f.state().sendMessage('继续执行', [], [])
+  f.emit({ type: 'assistant', uuid: 'live-thinking', session_id: 'a', message: { id: 'live-thinking-mid', content: [{ type: 'thinking', thinking: '完整思考记录' }] } })
+  f.emit(toolUse('switch-process', { command: 'printf offline' }))
+  f.emit(toolResult('switch-process', '完整执行结果'))
+  f.emit(assistant('live-final', '完整最终回复'))
+  f.emit({ type: 'result', uuid: 'live-turn', session_id: 'a', subtype: 'success', num_turns: 28 })
+  f.probe.flushTimelines()
+  const before = plain(mountedItems(f.store)), count = f.calls.filter((call) => call.id === 'a').length
+  await f.state().openTask('b'); await f.state().openTask('a')
+  assert.deepEqual(plain(mountedItems(f.store)), before)
+  assert.equal(f.calls.filter((call) => call.id === 'a').length, count)
+  assert.ok(before.some((item) => item.id === 'switch-process' && item.result === '完整执行结果'))
+  assert.ok(before.some((item) => item.kind === 'thinking' && item.text === '完整思考记录'))
+})
+
+test('已缓存120轮的普通界面最多挂载最近30轮，但每轮完整回复和工具结果保留', async () => {
+  const f = await fixture()
+  const rows = Array.from({ length: 120 }, (_, index) => {
+    const i = index + 1
+    return [user(i), toolUse(`bounded-tool-${i}`), toolResult(`bounded-tool-${i}`, `完整结果${i}`), assistant(i)]
+  }).flat()
+  await f.load(customPage(rows, directory(120)))
+  const mounted = mountedItems(f.store)
+  assert.equal(mounted.filter((item) => item.kind === 'user').length, 30)
+  for (let i = 91; i <= 120; i++) {
+    assert.ok(mounted.some((item) => item.id === `u${i}`))
+    assert.ok(mounted.some((item) => item.id === `bounded-tool-${i}` && item.result === `完整结果${i}`))
+    assert.ok(mounted.some((item) => item.id === `a${i}:0`))
+  }
+  assert.equal(f.items().filter((item) => item.kind === 'tool').length, 120)
+})
+
+test('61轮本地输入与近30轮磁盘回包按共同输出身份关联，最新30轮不能只剩user和turn', async () => {
+  const f = await fixture(), b = f.probe.builderFor('a')
+  for (let i = 1; i <= 61; i++) { b.addUser(`原始输入${i}`); b.apply(assistant(i)); b.apply({ type: 'result', uuid: `turn-${i}`, subtype: 'success' }) }
+  f.probe.flushTimelines(); f.store.setState({ timelines: { a: b.items } })
+  const old = b.items.filter((item) => item.kind === 'text').map((item) => item.id)
+  await f.load(page(32, 61, { users: directory(61) }))
+  const mounted = mountedItems(f.store)
+  for (let i = 32; i <= 61; i++) {
+    assert.ok(mounted.some((item) => item.id === `a${i}:0`), `最新回复${i}必须仍在本轮窗口`)
+    assert.ok(mounted.some((item) => item.id === `turn-${i}`), `本轮统计${i}保留`)
+  }
+  for (const id of old) assert.ok(f.items().some((item) => item.id === id), '已显示回复不减少')
+  assert.equal(f.items().filter((item) => item.kind === 'user').length, 61)
+  assert.equal(mounted.filter((item) => item.kind === 'user').length, 30)
+  const before = plain(mounted)
+  await f.state().openTask('b'); await f.state().openTask('a')
+  assert.deepEqual(plain(mountedItems(f.store)), before)
+})
+
+test('停止的空流式占位不能屏蔽磁盘完整正文及后续完整事件', async () => {
+  const f = await fixture(), b = f.probe.builderFor('a'); b.addUser('输入')
+  f.emit({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm1' } } })
+  f.emit({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } })
+  f.emit({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+  await f.load(customPage([user(1), assistant(1, '完整磁盘回复')]))
+  f.emit(assistant(1, '完整磁盘回复')); f.probe.flushTimelines()
+  assert.equal(f.items().filter((item) => item.kind === 'text' && item.text === '完整磁盘回复').length, 1)
+  assert.ok(!mountedItems(f.store).some((item) => item.kind === 'text' && item.id.startsWith('s:') && !item.text))
+})
+
+test('发送回执使用真实UUID，后续磁盘同身份消息不会复制用户或挪走执行过程', async () => {
+  const f = await fixture(); await f.load(customPage([user(1), assistant(1)]))
+  f.sendResult = { ok: true, messageId: 'u2' }
+  await f.state().sendMessage('相同正文也按身份区分', [], [])
+  f.emit(toolUse('stable-identity-tool')); f.emit(toolResult('stable-identity-tool')); f.emit(assistant(2)); f.emit({ type: 'result', uuid: 'stable-turn', subtype: 'success' }); f.probe.flushTimelines()
+  await f.load(customPage([user(1), assistant(1), user(2), toolUse('stable-identity-tool'), toolResult('stable-identity-tool'), assistant(2)], directory(2), { revision: 'r2' }), { refresh: true })
+  assert.equal(f.items().filter((item) => item.kind === 'user' && item.id === 'u2').length, 1)
+  const at = f.items().findIndex(item => item.id === 'u2'), reply = f.items().findIndex(item => item.id === 'a2:0'), turn = f.items().findIndex(item => item.id === 'stable-turn')
+  assert.ok(at < reply && reply < turn)
+  assert.ok(mountedItems(f.store).some(item => item.id === 'stable-identity-tool' && item.result === '完整结果'))
+})
+
+test('页消息先于发送回执到达，真实UUID已在界面则不再插入第二条本地用户', async () => {
+  const f = await fixture(); await f.load(customPage([user(1), assistant(1)]))
+  const gate = deferred(); f.sendResult = gate.promise
+  const pending = f.state().sendMessage('第二条输入', [], [])
+  await microtasks()
+  await f.load(customPage([user(1), assistant(1), user(2), assistant(2)], directory(2), { revision: 'r2' }), { refresh: true })
+  gate.resolve({ ok: true, messageId: 'u2' }); assert.equal(await pending, true)
+  assert.equal(f.items().filter(item => item.kind === 'user' && item.id === 'u2').length, 1)
+  assert.equal(f.items().filter(item => item.id === 'a2:0').length, 1)
 })

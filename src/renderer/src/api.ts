@@ -109,8 +109,8 @@ export interface Api {
   settings: { get(): Promise<Settings>; set(p: SettingsPatch): Promise<Settings> }
   tasks: {
     list(): Promise<TaskListItem[]>
-    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string } | { ok: false; error: string }>
-    send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string }>
+    create(p: { id: string; cwd: string; text: string; images: ImageAttachment[]; files: FileAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }): Promise<{ ok: true; task: TaskListItem; warning?: string; messageId?: string } | { ok: false; error: string }>
+    send(id: string, text: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<{ ok: boolean; error?: string; messageId?: string }>
     /** 下一条消息会在哪个文件夹里运行；原文件夹已不在、也没法在项目文件夹里继续时为 null */
     runDir(id: string): Promise<string | null>
     interrupt(id: string): Promise<void>

@@ -32,6 +32,7 @@ import { useStore } from '../store'
 import { copyText, cx, fmtDuration, fmtTime, shortPath } from '../utils'
 import { RiskCard } from './SessionControls'
 import { tokensLabel } from './ContextControl'
+import { childToolScope, findToolScope, sessionToolScope, timelineToolScopes, toolExpansion, toolExpansionKey } from '../tool-expansion'
 import '../styles/task.css'
 
 type Tool = Extract<TItem, { kind: 'tool' }>
@@ -197,7 +198,7 @@ function ShownFile({ path, cwd }: { path: string; cwd?: string }) {
   return st.kind === 'image' ? <ImageCard st={st} taskId={taskId} /> : <div className="fchips"><FileChip st={st} taskId={taskId} cwd={cwd} /></div>
 }
 
-function Body({ t, cwd }: { t: Tool; cwd?: string }) {
+function Body({ t, cwd, taskId, scope }: { t: Tool; cwd?: string; taskId?: string; scope: string }) {
   const i = t.input ?? {}
   if (isIntercepted(t)) {
     return (
@@ -287,7 +288,7 @@ function Body({ t, cwd }: { t: Tool; cwd?: string }) {
           {i.prompt && <div className="sub-prompt">{clip(i.prompt, 600)}</div>}
           {t.children && t.children.length > 0 && (
             <div className="nested">
-              <TimelineList items={t.children} cwd={cwd} nested />
+              <TimelineList items={t.children} cwd={cwd} taskId={taskId} scope={childToolScope(scope, t.id)} nested />
             </div>
           )}
           {t.result && <Markdown text={t.result} />}
@@ -307,16 +308,26 @@ function Body({ t, cwd }: { t: Tool; cwd?: string }) {
 
 const AUTO_OPEN = new Set(['Edit', 'MultiEdit', 'Write', 'ExitPlanMode', 'TodoWrite'])
 
-export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: string }) {
+export const ToolCard = memo(function ToolCard({ t, cwd, taskId, scope }: { t: Tool; cwd?: string; taskId?: string; scope: string }) {
   const intercepted = isIntercepted(t)
   const meta = intercepted ? { icon: <Eye size={14} />, verb: '在应用内预览' } : metaOf(t.name)
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
+  // 显式任务身份沿 TimelineList/Item/Body 传递；无任务身份时不写共享缓存。
+  const key = taskId ? toolExpansionKey(taskId, scope, t.id) : undefined
+  const [choice, setChoice] = useState(() => ({ key, open: key ? toolExpansion.read(key) : null as boolean | null }))
+  // 同一个 React 实例换了 identity 时也不能沿用上一张卡片的局部状态。
+  const userOpen = choice.key === key ? choice.open : key ? toolExpansion.read(key) : null
   const { ref, near } = useNearViewport(userOpen === true)
   // 从历史搜索跳转过来时强制展开
-  const forced = useStore((s) => (s.jump?.id === t.id ? s.jump.seq : 0))
+  const forced = useStore((s) => {
+    if (!taskId || s.jump?.taskId !== taskId || s.jump.id !== t.id) return 0
+    const items = s.timelines[taskId]
+    const original = s.tasks.find((task) => task.id === taskId)?.sessions?.find((p) => p.kind === 'original')?.id || taskId
+    // 同任务不同会话可合法使用相同 tool ID；不能把另一会话的卡片一起展开。
+    return !items || findToolScope(items, sessionToolScope(original), t.id) === scope ? s.jump.seq : 0
+  })
   useEffect(() => {
-    if (forced) setUserOpen(true)
-  }, [forced])
+    if (key && forced && toolExpansion.force(key, forced)) setChoice({ key, open: true })
+  }, [key, forced])
   const status = intercepted ? 'done' : t.status
   const auto = (AUTO_OPEN.has(t.name) && t.status !== 'running') || status === 'error' || ((t.name === 'Task' || t.name === 'Agent') && t.status === 'running')
   const open = userOpen ?? auto
@@ -325,7 +336,10 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
   const dur = t.endTs ? fmtDuration(t.endTs - t.ts) : ''
   return (
     <div ref={ref} className={cx('tool', status, open && 'open', intercepted && 'intercepted')} data-tid={t.id} data-render-mode={near ? 'visible' : 'deferred'}>
-      <button className="tool-head" data-tip={open ? '收起工具调用详情' : '查看工具参数与执行结果'} aria-expanded={open} onClick={() => setUserOpen(!open)}>
+      <button className="tool-head" data-tip={open ? '收起工具调用详情' : '查看工具参数与执行结果'} aria-expanded={open} onClick={() => {
+        if (key) toolExpansion.setManual(key, !open)
+        setChoice({ key, open: !open })
+      }}>
         <ChevronRight size={13} className="tool-caret" />
         <span className="tool-icon">{meta.icon}</span>
         <span className="tool-verb">{meta.verb}</span>
@@ -342,7 +356,7 @@ export const ToolCard = memo(function ToolCard({ t, cwd }: { t: Tool; cwd?: stri
       </button>
       {open && (
         <div className="tool-body">
-          {near ? <Body t={t} cwd={cwd} /> : <div className="render-budget-note">接近视口时展示完整工具内容</div>}
+          {near ? <Body t={t} cwd={cwd} taskId={taskId} scope={scope} /> : <div className="render-budget-note">接近视口时展示完整工具内容</div>}
         </div>
       )}
     </div>
@@ -431,7 +445,7 @@ const Turn = memo(function Turn({ it }: { it: Extract<TItem, { kind: 'turn' }> }
   return <div className="turn-line"><span />{parts.join(' · ') || '已完成'}<span /></div>
 })
 
-const Item = memo(function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; taskId?: string }) {
+const Item = memo(function Item({ it, cwd, taskId, scope }: { it: TItem; cwd?: string; taskId?: string; scope: string }) {
   switch (it.kind) {
     case 'user':
       return <UserMsg it={it} taskId={taskId} cwd={cwd} />
@@ -440,7 +454,7 @@ const Item = memo(function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; 
     case 'thinking':
       return <Thinking it={it} />
     case 'tool':
-      return <ToolCard t={it} cwd={cwd} />
+      return <ToolCard t={it} cwd={cwd} taskId={taskId} scope={scope} />
     case 'notice':
       return <Notice it={it} />
     case 'risk':
@@ -454,9 +468,14 @@ const Item = memo(function Item({ it, cwd, taskId }: { it: TItem; cwd?: string; 
   }
 })
 
-export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; cwd?: string; nested?: boolean; taskId?: string }) {
+export function TimelineList({ items, cwd, nested, taskId, scope }: { items: TItem[]; cwd?: string; nested?: boolean; taskId?: string; scope?: string }) {
   const outputs = useStore((s) => (taskId ? s.outputs[taskId] : undefined))
   const home = useStore((s) => s.app.home)
+  const cachedItems = useStore((s) => (!nested && taskId ? s.timelines[taskId] : undefined))
+  const originalSession = useStore((s) => taskId ? s.tasks.find((t) => t.id === taskId)?.sessions?.find((p) => p.kind === 'original')?.id || taskId : '')
+  const initialScope = scope ?? sessionToolScope(originalSession)
+  // 这里只读取缓存中的身份，不扩展 items 的渲染窗口；嵌套列表继承会话与父工具路径。
+  const scopes = useMemo(() => timelineToolScopes(cachedItems ?? items, initialScope, items), [cachedItems, items, initialScope])
   // 每段对话末尾仅展示明确发布的最终清单，过程预览仍留在原工具卡片内。
   const segs = useMemo(() => {
     const m = new Map<number, { start: number; paths: string[] }>()
@@ -472,7 +491,8 @@ export function TimelineList({ items, cwd, nested, taskId }: { items: TItem[]; c
   return (
     <div className={cx('timeline', nested && 'nested-tl')}>
       {items.flatMap((it, i) => {
-        const el = <RenderBudget.Provider key={it.id} value={i >= eagerStart}><Item it={it} cwd={cwd} taskId={taskId} /></RenderBudget.Provider>
+        const itemScope = scopes.get(it) ?? initialScope
+        const el = <RenderBudget.Provider key={JSON.stringify([itemScope, it.kind, it.id])} value={i >= eagerStart}><Item it={it} cwd={cwd} taskId={taskId} scope={itemScope} /></RenderBudget.Provider>
         const seg = segs.get(i)
         return seg ? [el, <OutputsBlock key={`out-${seg.start}`} paths={seg.paths} taskId={taskId!} cwd={cwd!} />] : [el]
       })}

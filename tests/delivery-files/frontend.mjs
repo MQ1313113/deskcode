@@ -54,10 +54,11 @@ const files = await load('src/renderer/src/components/Files.tsx', {
   '../api': { api: { files: { stat: () => { throw new Error('不应访问真实文件 API') } } } },
   '../store': { useStore }, '../utils': utils, '../fileActions': { revealLabel: () => '在文件管理器中显示' }, './ui': {}
 })
+const toolExpansion = await load('src/renderer/src/tool-expansion.ts')
 const timeline = await load('src/renderer/src/components/Timeline.tsx', {
   // 此套件验收交付而非视口：显式令工具可见，保留原工具正文/输出块断言。
   '@shared/files': sharedFiles, './Markdown': { useNearViewport: () => ({ ref: { current: null }, near: true }), RenderBudget: { Provider: 'RenderBudget' } }, './ui': {}, './Files': files,
-  './Services': {}, '../store': { useStore }, '../utils': utils,
+  './Services': {}, '../store': { useStore }, '../utils': utils, '../tool-expansion': toolExpansion,
   './SessionControls': {}, './ContextControl': {}, '../styles/task.css': {}
 })
 const { TimelineBuilder } = await load('src/shared/timeline.ts', {
@@ -295,18 +296,18 @@ test('筛选切换或清单替换后，旧stat缓存中的过程/旧交付不会
 })
 
 test('展开publish工具显示友好路径清单/明确无交付，原show_file仍渲染预览组件', () => {
-  hookValues = [true]
+  hookValues = [{ key: undefined, open: true }]
   const card = timeline.ToolCard({ t: publish('p', ['报告.md', '数据.bin']), cwd })
   const body = walk(card).find((node) => typeof node.type === 'function' && node.type.name === 'Body')
   assert.ok(body)
   const detail = body.type(body.props)
   assert.match(textOf(detail), /报告\.md数据\.bin/)
   assert.equal(walk(detail).filter((node) => node.type === 'li').length, 2)
-  hookValues = [true]
+  hookValues = [{ key: undefined, open: true }]
   const empty = timeline.ToolCard({ t: publish('p', []), cwd })
   const emptyBody = walk(empty).find((node) => typeof node.type === 'function' && node.type.name === 'Body')
   assert.match(textOf(emptyBody.type(emptyBody.props)), /本轮明确无交付文件/)
-  hookValues = [true]
+  hookValues = [{ key: undefined, open: true }]
   const shown = timeline.ToolCard({ t: tool('show', SHOW, { path: '预览.png' }), cwd })
   const showBody = walk(shown).find((node) => typeof node.type === 'function' && node.type.name === 'Body')
   const preview = showBody.type(showBody.props)

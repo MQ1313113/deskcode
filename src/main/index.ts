@@ -298,15 +298,15 @@ function registerIpc() {
   h('tasks:create', async (p: { cwd: string; text: string; images: ImageAttachment[]; permissionMode: PermissionMode; model: string; effort?: TaskEffort; setup?: TaskSetup }) => {
     try {
       const r = await engine.createTask(p)
-      return { ok: true, task: r.task, warning: r.warning }
+      return { ok: true, task: r.task, warning: r.warning, messageId: r.messageId }
     } catch (e: any) {
       return { ok: false, error: String(e?.message ?? e) }
     }
   })
   h('tasks:send', async (id: string, text: string, images: ImageAttachment[], fileList?: FileAttachment[]) => {
     try {
-      await engine.sendMessage(id, text, images, fileList)
-      return { ok: true }
+      const messageId = await engine.sendMessage(id, text, images, fileList)
+      return { ok: true, messageId }
     } catch (e: any) {
       return { ok: false, error: String(e?.message ?? e) }
     }

@@ -341,46 +341,145 @@ function mergePageItem(old: TItem, incoming: TItem, session: string): TItem {
 /** 只做单方向身份合并，不把部分页交给全快照缺失保护，也不重放实时队列。 */
 function mergeHistoryPage(previous: TItem[], incoming: TItem[], users: HistoryUser[], fallback: string, incomingSession: string) {
   const ranks = new Map(users.map((u, i) => [JSON.stringify([u.sessionId, u.id]), i]))
-  const seen = new Map<string, { item: TItem; order: number; index: number }>()
-  const rows: { item: TItem; order: number; index: number }[] = []
-  const placeholders = new Set<string>()
-  const placeholderKey = (item: Extract<TItem, { kind: 'text' | 'thinking' }>, session: string) => JSON.stringify([session, item.kind, item.msgId, /:(\d+)$/.exec(item.id)?.[1]])
-  const add = (list: TItem[], initial: string) => {
+  type Row = { item: TItem; session: string; key: string; owner?: string; rank?: number }
+  const collect = (list: TItem[], initial: string): Row[] => {
     let session = initial
-    const firstUser = list.find((item) => item.kind === 'user')
-    let rank = firstUser ? (ranks.get(JSON.stringify([itemSessions.get(firstUser) ?? initial, firstUser.id])) ?? users.length) - 0.5 : users.length
-    let within = 0
-    for (const item of list) {
-      if (item.kind === 'session') session = item.sessionId
+    let owner: string | undefined
+    const rows: Row[] = list.map(item => {
+      if (item.kind === 'session') { session = item.sessionId; owner = undefined }
       session = itemSessions.get(item) ?? session
       itemSessions.set(item, session)
-      if (item.kind === 'user') { rank = ranks.get(JSON.stringify([session, item.id])) ?? users.length + rows.length; within = 0 }
-      const identity = itemIdentity(item)
-      const key = JSON.stringify([session, item.kind, identity])
-      const order = rank + (within++ / 1000000)
-      const old = seen.get(key)
-      if (old) {
-        old.order = Math.min(old.order, order)
-        mergePageItem(old.item, item, session)
-        if (itemGroups.has(item)) itemGroups.set(old.item, itemGroups.get(item)!)
-        continue
-      }
-      // 正在阅读的实时占位继续收 delta；页快照不能替换其流式状态。
-      if (item.kind === 'text' || item.kind === 'thinking') {
-        const alias = placeholderKey(item, session)
-        if (item.final && placeholders.has(alias)) continue
-        if (item.id.startsWith('s:')) placeholders.add(alias)
-      }
-      const row = { item, order, index: rows.length }
-      seen.set(key, row)
-      rows.push(row)
+      if (item.kind === 'user') owner = JSON.stringify([session, item.id])
+      return { item, session, key: JSON.stringify([session, item.kind, itemIdentity(item)]), owner, rank: owner ? ranks.get(owner) : undefined }
+    })
+    let contextual: { session: string; rank?: number } | undefined
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]
+      if (row.owner) contextual = { session: row.session, rank: row.rank }
+      else if (contextual?.session === row.session) row.rank = contextual.rank
+      else contextual = undefined
+    }
+    return rows
+  }
+  const oldRows = collect(previous, fallback), newRows = collect(incoming, incomingSession)
+  const newByKey = new Map(newRows.map(row => [row.key, row]))
+  const alias = (row: Row) => {
+    if ((row.item.kind !== 'text' && row.item.kind !== 'thinking') || !row.item.msgId) return undefined
+    const block = /:(\d+)$/.exec(row.item.id)?.[1]
+    return block === undefined ? undefined : JSON.stringify([row.session, row.item.kind, row.item.msgId, block])
+  }
+  const finalCandidates = new Map<string, Row[]>()
+  for (const row of newByKey.values()) {
+    const key = alias(row)
+    if (!key || (row.item.kind !== 'text' && row.item.kind !== 'thinking') || !row.item.final) continue
+    const candidates = finalCandidates.get(key) ?? []
+    candidates.push(row)
+    finalCandidates.set(key, candidates)
+  }
+  const finals = new Map([...finalCandidates].filter(([, candidates]) => candidates.length === 1).map(([key, candidates]) => [key, candidates[0]]))
+  const newUsers = new Map(newRows.filter(row => row.item.kind === 'user').map(row => [row.owner!, row]))
+  const oldOwners = new Set(oldRows.filter(row => row.item.kind === 'user').map(row => row.owner!))
+  const evidence = new Map<string, Set<string>>()
+  // 旧宿主/升级前的临时输入没有持久 UUID。只用同 scope 的共同输出作身份证据，绝不按正文猜。
+  for (const row of oldRows) {
+    if (!row.owner || ranks.has(row.owner) || (row.item.kind !== 'text' && row.item.kind !== 'thinking' && row.item.kind !== 'tool')) continue
+    const key = alias(row)
+    const placeholder = row.item.kind !== 'tool' && row.item.id.startsWith('s:') && key ? finals.get(key) : undefined
+    const target = (newByKey.get(row.key) ?? placeholder)?.owner
+    if (target && ranks.has(target) && !oldOwners.has(target)) {
+      const matches = evidence.get(row.owner) ?? new Set<string>()
+      matches.add(target); evidence.set(row.owner, matches)
     }
   }
-  // 原条目优先，保留流式占位、工具 children、异常、临时用户消息及对象身份。
-  add(previous, fallback)
-  add(incoming, incomingSession)
-  rows.sort((a, b) => a.order - b.order || a.index - b.index)
-  return rows.map((row) => row.item)
+  const candidates = new Map<string, string>(), uses = new Map<string, number>()
+  for (const [owner, matches] of evidence) if (matches.size === 1) {
+    const target = [...matches][0]
+    candidates.set(owner, target); uses.set(target, (uses.get(target) ?? 0) + 1)
+  }
+  for (const row of oldRows) {
+    const target = row.owner && candidates.get(row.owner)
+    if (!target || uses.get(target) !== 1) continue
+    if (row.item.kind === 'user') {
+      const canonical = newUsers.get(target)!.item
+      const original = row.item
+      row.item = { ...original, id: canonical.id }
+      itemSessions.set(row.item, row.session)
+      const group = itemGroups.get(original)
+      if (group) itemGroups.set(row.item, group)
+      row.key = JSON.stringify([row.session, 'user', canonical.id])
+    }
+    row.owner = target; row.rank = ranks.get(target)
+  }
+  const protectedAliases = new Set<string>()
+  for (const row of oldRows) {
+    if ((row.item.kind !== 'text' && row.item.kind !== 'thinking') || !row.item.id.startsWith('s:')) continue
+    const key = alias(row), complete = key && finals.get(key)
+    if (!complete) continue // 模糊同块的多个合法 UUID 全保留，不能猜一个或按 alias 全部过滤。
+    if (row.item.streaming === true) { if (key) protectedAliases.add(key); continue }
+    if (complete && complete.item.kind === row.item.kind && complete.item.text && (!row.item.text || complete.item.text.startsWith(row.item.text))) {
+      row.item = complete.item; row.key = complete.key
+      itemSessions.set(row.item, row.session)
+    } else if (key) protectedAliases.add(key) // 短页或不一致正文不能抹掉已有非空正文，也不重复追加同块final。
+  }
+  const seen = new Map(oldRows.map(row => [row.key, row]))
+  const positions = new Map(oldRows.map((row, index) => [row, index]))
+  const ownerStart = new Map<string, number>(), ownerEnd = new Map<string, number>()
+  oldRows.forEach((row, index) => { if (row.owner) { if (!ownerStart.has(row.owner)) ownerStart.set(row.owner, index); ownerEnd.set(row.owner, index) } })
+  // 无共同锚点时用目录寻找下一旧轮次；只排序轻量排名，不重排旧正文。
+  const ranked = oldRows.flatMap((row, index) => row.rank === undefined ? [] : [{ rank: row.rank, index }]).sort((a, b) => a.rank - b.rank)
+  const suffix = new Array<number>(ranked.length)
+  for (let i = ranked.length - 1, earliest = oldRows.length; i >= 0; i--) { earliest = Math.min(earliest, ranked[i].index); suffix[i] = earliest }
+  const afterRank = (rank: number) => {
+    let lo = 0, hi = ranked.length
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (ranked[mid].rank <= rank) lo = mid + 1; else hi = mid }
+    return suffix[lo] ?? oldRows.length
+  }
+  const inserts = new Map<number, Row[]>()
+  let pending: Row[] = [], last: Row | undefined
+  const insert = (next?: Row) => {
+    if (!pending.length) return
+    let floor = 0
+    for (let from = 0; from < pending.length;) {
+      let end = from + 1
+      const first = pending[from]
+      while (end < pending.length && pending[end].owner === first.owner && pending[end].session === first.session) end++
+      let at = next ? (first.owner && first.owner !== next.owner && next.owner ? ownerStart.get(next.owner)! : positions.get(next)!) : -1
+      // 新轮次必须跨过前一旧轮次未出现在页中的尾回复/统计，不能插在最后共同输出之后切开旧轮。
+      const after = last ? (first.owner && first.owner !== last.owner && last.owner ? ownerEnd.get(last.owner)! + 1 : positions.get(last)! + 1) : -1
+      if (at < 0 || (after > 0 && at < after)) at = after > 0 ? after : -1
+      if (at < 0) {
+        const rank = pending.slice(from, end).find(row => row.rank !== undefined)?.rank
+        at = rank === undefined ? oldRows.length : afterRank(rank)
+        while (at > 0 && oldRows[at - 1].item.kind === 'session' && oldRows[at - 1].session !== first.session) at--
+      }
+      at = Math.max(floor, at); floor = at
+      const bucket = inserts.get(at) ?? []
+      for (let i = from; i < end; i++) bucket.push(pending[i])
+      inserts.set(at, bucket); from = end
+    }
+    pending = []
+  }
+  for (const row of newRows) {
+    const old = seen.get(row.key)
+    if (old) {
+      insert(old)
+      mergePageItem(old.item, row.item, row.session)
+      if (itemGroups.has(row.item)) itemGroups.set(old.item, itemGroups.get(row.item)!)
+      last = old
+    } else {
+      const key = alias(row)
+      if ((row.item.kind === 'text' || row.item.kind === 'thinking') && row.item.final && key && protectedAliases.has(key)) continue
+      seen.set(row.key, row); pending.push(row)
+    }
+  }
+  insert()
+  // 原记录的相对顺序不变；分页只能补入缺少条目、提升工具完成态，不能把回复搬出原轮次。
+  const items: TItem[] = []
+  for (let i = 0; i <= oldRows.length; i++) {
+    for (const row of inserts.get(i) ?? []) items.push(row.item)
+    if (i < oldRows.length) items.push(oldRows[i].item)
+  }
+  return items
 }
 
 function historyShape(items: TItem[], sessionId: string, known?: Set<string>) {
@@ -1070,14 +1169,7 @@ export const useStore = create<State>((set, get) => ({
         const b = current ?? pageBuilder
         if (current) {
           // 只注册活动会话缺少的工具索引；不回放 stream_event/result/user，且不改 msgId/toolBlocks。
-          const register = (list: TItem[], parent?: string) => {
-            for (const item of list) {
-              if (item.kind !== 'tool') continue
-              if (!hasHistoryTarget(current.items, item.id)) current.apply({ type: 'assistant', session_id: sessionId, parent_tool_use_id: parent, message: { id: item.msgId, content: [{ type: 'tool_use', id: item.id, name: item.name, input: item.input }] } })
-              if (item.children) register(item.children, item.id)
-            }
-          }
-          for (const item of pageBuilder.items) if (itemSessions.get(item) === sessionId) register([item])
+          for (const item of pageBuilder.items) if (itemSessions.get(item) === sessionId) current.registerHistoryTools([item])
         }
         const oldItems = current?.items ?? get().timelines[id] ?? []
         b.items = mergeHistoryPage(oldItems, pageBuilder.items, page.users, sessionId, firstSession)
@@ -1266,6 +1358,7 @@ export const useStore = create<State>((set, get) => ({
     // IPC 返回之前 SDK 已可能发出事件；预先登记构建器，但成功前不跳转或清空输入。
     const b = new TimelineBuilder()
     b.addUser(p.text, p.images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), p.files)
+    const firstUser = b.items[b.items.length - 1]
     builders.set(id, b)
     let r: Awaited<ReturnType<typeof api.tasks.create>>
     const stateRevision = taskStateOrder.beginCreate(id)
@@ -1281,6 +1374,7 @@ export const useStore = create<State>((set, get) => ({
       get().toast(r.error === 'UNTRUSTED' ? '该目录尚未被信任' : r.error)
       return false
     }
+    if (r.messageId) b.items = b.items.map(item => item === firstUser ? { ...firstUser, id: r.messageId! } : item)
     loaded.add(id)
     scheduleFlush(id)
     const item = { ...r.task, permissionMode: normalizePermissionMode(r.task.permissionMode) }
@@ -1326,9 +1420,11 @@ export const useStore = create<State>((set, get) => ({
     const current = get().tasks.find((x) => x.id === id)
     if (!current || builders.get(id) !== b || !taskStateOrder.sameSession(stateRequest, current)) return true
     const preceding = b.items
-    b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files)
-    // 真实 SDK 在 IPC 回包前可能已开始输出，用户消息仍须排在该轮输出之前。
-    b.items = [...preceding.slice(0, insertionAt), b.items[b.items.length - 1], ...preceding.slice(insertionAt)]
+    if (!r.messageId || !preceding.some(item => item.kind === 'user' && item.id === r.messageId)) {
+      b.addUser(text, images.map((i) => i.preview ?? `data:${i.mediaType};base64,${i.data}`), files, Date.now(), r.messageId)
+      // 真实 SDK 在 IPC 回包前可能已开始输出，用户消息仍须排在该轮输出之前。
+      b.items = [...preceding.slice(0, insertionAt), b.items[b.items.length - 1], ...preceding.slice(insertionAt)]
+    }
     dirty.delete(id)
     set((s) => {
       const follow = s.view === 'task' && s.activeId === id

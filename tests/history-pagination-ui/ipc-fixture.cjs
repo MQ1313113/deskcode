@@ -4,6 +4,7 @@ const { readContract, validateRequest, validatePage } = require('./contract.cjs'
 const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value))
 const user = (uuid, text, id = 'a') => ({ type: 'user', uuid, session_id: id, timestamp: '2024-12-12T12:00:00.000Z', message: { role: 'user', content: text } })
 const assistant = (uuid, text, id = 'a') => ({ type: 'assistant', uuid, session_id: id, message: { id: 'msg-' + uuid, role: 'assistant', content: [{ type: 'text', text }] } })
+const visibleInput = m => m.type === 'user' && !m.parent_tool_use_id && (typeof m.message?.content === 'string' ? !!m.message.content.trim() : Array.isArray(m.message?.content) && m.message.content.some(p => p.type === 'image' || (p.type === 'text' && p.text?.trim())))
 function historyRows(id = 'a', turns = 120, { long = false } = {}) {
   const rows = []
   for (let i = 1; i <= turns; i++) {
@@ -24,7 +25,7 @@ function makeFixture({ root, version, userData }) {
     let key = f.currentRevision.get(id)
     if (!key || refresh) {
       key = 'offline-revision-' + (++f.revisionSeq)
-      const rows = clone(f.histories[id] || []), starts = rows.map((m, i) => m.type === 'user' && !m.parent_tool_use_id ? i : -1).filter(i => i >= 0)
+      const rows = clone(f.histories[id] || []), starts = rows.map((m, i) => visibleInput(m) ? i : -1).filter(i => i >= 0)
       const users = starts.map(i => {
         const m = rows[i], content = m.message?.content, parts = Array.isArray(content) ? content : []
         return { kind: 'user', id: m.uuid, text: (typeof content === 'string' ? content : parts.filter(p => p.type === 'text').map(p => p.text).join('\n')).slice(0, 240), images: parts.filter(p => p.type === 'image').length, files: 0, ts: Date.parse(m.timestamp || '') || 1734000000000, sessionId: m.session_id || id }
@@ -109,6 +110,8 @@ function makeFixture({ root, version, userData }) {
       return snapshot
     },
     'tasks:history': async id => { const snapshot = clone(f.histories[id] || []), gate = f.historyGates.get(id); if (gate && !gate.entered) { gate.entered = true; gate.snapshot = snapshot; return gate.promise }; return snapshot },
+    // 明确静态回执，仅驱动真实renderer的本地输入条目；不执行生产main或模型。
+    'tasks:send': () => ({ ok: true }),
     'tasks:runDir': id => f.tasks.find(t => t.id === id)?.cwd || null, 'tasks:context': () => null, 'tasks:pending': () => [], 'tasks:commands': () => [],
     'ui:activeTask': id => { const t = f.tasks.find(t => t.id === id); if (t) t.unread = false },
     'projects:recent': () => [{ path: f.cwd, name: 'trusted-offline-project', trusted: true, exists: true, lastUsed: 1734000000000 }],
